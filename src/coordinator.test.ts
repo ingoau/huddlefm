@@ -5730,6 +5730,58 @@ test("agentAdd adds several in order and says which it couldn't", async () => {
   await test.coordinator.endFromSlack();
 });
 
+test("agentAdd checks each reference's own permission", async () => {
+  const song = (id: string) => ({
+    sourceInput: `https://example.com/${id}`,
+    canonicalUrl: `https://example.com/${id}`,
+    sourceId: id,
+    title: `Song ${id}`,
+    artist: "Artist",
+  });
+  let albumResolved = false;
+  const tracks = {
+    resolve: async (reference: string) => {
+      if (reference !== "bulkref_album") return song("a");
+      albumResolved = true;
+      return [song("b"), song("c")];
+    },
+    referencedTitle: (reference: string) =>
+      reference === "bulkref_album" ? "Album" : undefined,
+    prepare: async () => "track.opus",
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  Reflect.set(test.coordinator, "current", {
+    id: "now",
+    requesterId: "host",
+    sourceId: "now",
+    title: "Now",
+    artist: "Artist",
+    status: "ready",
+  });
+  // A guest may add songs but not albums: the song goes in, the album
+  // doesn't, and an album alone is refused outright.
+  expect(
+    await test.coordinator.agentAdd("guest", ["trackref_a", "bulkref_album"]),
+  ).toMatchObject({
+    ok: true,
+    added: [{ title: "Song a" }],
+    failed: [
+      {
+        reference: "bulkref_album",
+        title: "Album",
+        error: "You do not have permission to add that.",
+      },
+    ],
+  });
+  expect(await test.coordinator.agentAdd("guest", "bulkref_album")).toEqual({
+    ok: false,
+    error: "You do not have permission to add that.",
+  });
+  expect(albumResolved).toBe(false);
+  await test.coordinator.endFromSlack();
+});
+
 test("agentAdd reports failure when preparation removes the track", async () => {
   const tracks = {
     resolve: async () => {

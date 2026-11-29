@@ -1610,7 +1610,10 @@ export class Coordinator {
     options: { awaitPreparation?: boolean; withVideoMode?: boolean } = {},
   ) {
     throwIfAborted(signal);
-    const list = typeof references === "string" ? [references] : references;
+    // A result added twice would be the same song twice, so once is enough.
+    const list = [
+      ...new Set(typeof references === "string" ? [references] : references),
+    ];
     if (!list.length)
       return { ok: false as const, error: "There is nothing to add." };
     if (!this.canUsePlayer(userId))
@@ -1618,16 +1621,21 @@ export class Coordinator {
         ok: false as const,
         error: "Join the huddle before using the player.",
       };
-    const capability = list.some((reference) =>
-      reference.startsWith("bulkref_"),
-    )
-      ? "add-bulk"
-      : "add";
-    if (!this.can(userId, capability))
-      return {
-        ok: false as const,
-        error: "You do not have permission to add that.",
-      };
+    // Each needs its own permission: one song takes add, an album or
+    // playlist add-bulk, and neither stands in for the other.
+    const refused = "You do not have permission to add that.";
+    const allows = (selection: TrackMetadata | TrackMetadata[] | string) =>
+      this.can(
+        userId,
+        (
+          typeof selection === "string"
+            ? selection.startsWith("bulkref_")
+            : Array.isArray(selection)
+        )
+          ? "add-bulk"
+          : "add",
+      );
+    if (!list.some(allows)) return { ok: false as const, error: refused };
     if (this.inactive())
       return { ok: false as const, error: "This session is not active." };
     // Like the add dialog's button: the host switches to video mode first,
@@ -1653,20 +1661,23 @@ export class Coordinator {
     }
     const resolved = await Promise.all(
       list.map(async (reference) => {
+        // A result is known until it resolves, so a failure can name it.
+        const failure = (
+          error: string,
+          title = this.tracks.referencedTitle(reference),
+        ) => ({ reference, ...(title ? { title } : {}), error });
+        if (!allows(reference)) return failure(refused);
+        let selection: TrackMetadata | TrackMetadata[];
         try {
-          return {
-            reference,
-            selection: await this.resolveReference(reference),
-          };
+          selection = await this.resolveReference(reference);
         } catch (error) {
-          // A result is only forgotten once it's added, so it's still known.
-          const title = this.tracks.referencedTitle(reference);
-          return {
-            reference,
-            ...(title ? { title } : {}),
-            error: message(error),
-          };
+          return failure(message(error));
         }
+        if (allows(selection)) return { reference, selection };
+        return failure(
+          refused,
+          Array.isArray(selection) ? undefined : selection.title,
+        );
       }),
     );
     throwIfAborted(signal);
@@ -1686,15 +1697,9 @@ export class Coordinator {
                 .join("\n"),
       };
     const tracks = selections.flat();
-    const needed = selections.some(Array.isArray) ? "add-bulk" : "add";
-    if (!this.can(userId, needed))
-      return {
-        ok: false as const,
-        error: "You do not have permission to add that.",
-      };
     const committed = await this.enqueue(async () => {
       throwIfAborted(signal);
-      if (this.inactive() || !this.can(userId, needed)) return;
+      if (this.inactive() || !selections.every(allows)) return;
       const heldAutoplay = this.takeQueuedAutoplay();
       let pending: { entry: Entry; controller: AbortController }[] = [];
       try {
@@ -1756,9 +1761,7 @@ export class Coordinator {
       rollback,
     );
     if (options.awaitPreparation !== false)
-      return settled.then((result) =>
-        result.ok ? { ...result, ...failures } : result,
-      );
+      return settled.then((result) => ({ ...result, ...failures }));
     // Downloads can take minutes, so a caller that opts out gets its answer
     // once the songs are queued; a song that later fails to prepare leaves the
     // queue with a `queue.removed` event instead.
