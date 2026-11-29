@@ -33,6 +33,8 @@ export function fonts() {
           import.meta.dir,
         ),
         "Inter",
+        // Without a weight, a face matches every weight.
+        { weight },
       );
     } catch {}
   const available = fallbackFamilies.filter((family) =>
