@@ -56,6 +56,26 @@ export class TrackError extends Error {
   }
 }
 
+/**
+ * A track longer than the server allows, found before it downloads. Its
+ * message says how long it is and what the limit is.
+ */
+export class TrackTooLongError extends TrackError {
+  constructor(message: string) {
+    super(message);
+    this.name = "TrackTooLongError";
+  }
+}
+
+/** Whether a track was turned down for running longer than the limit. */
+export function isTooLong(error: unknown) {
+  return (
+    error instanceof TrackTooLongError ||
+    (error instanceof TrackError &&
+      error.message === "Track exceeds the duration limit")
+  );
+}
+
 export function isExpectedTrackFailure(error: unknown) {
   return error instanceof TrackError && error.expected;
 }
@@ -161,7 +181,10 @@ const lastingFailures = new Set([
 
 /** Whether a song that failed this way will fail every time it's tried. */
 export function isLastingFailure(error: unknown) {
-  return error instanceof TrackError && lastingFailures.has(error.message);
+  return (
+    isTooLong(error) ||
+    (error instanceof TrackError && lastingFailures.has(error.message))
+  );
 }
 
 export function extractorFailure(stderr: string) {
@@ -1625,7 +1648,7 @@ export class TrackCatalog {
         `That video is longer than ${formatLimit(this.video.durationSeconds)}, the limit on this server`,
       );
     if (!video && track.duration > this.limits.durationSeconds)
-      throw new TrackError(
+      throw new TrackTooLongError(
         `That track is ${formatClock(track.duration)} long, more than ${formatLimit(this.limits.durationSeconds)}, the limit on this server`,
       );
   }

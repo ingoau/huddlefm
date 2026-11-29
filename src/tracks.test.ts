@@ -28,7 +28,9 @@ import {
   integratedLoudness as summaryLoudness,
   isExpectedTrackFailure,
   isLastingFailure,
+  isTooLong,
   TrackError,
+  TrackTooLongError,
   levelingGain,
   looksLikeFilenameTitle,
   metadataKind,
@@ -458,6 +460,13 @@ test("tells a failure that will happen again from one that may not", () => {
   expect(
     isLastingFailure(new TrackError("Track exceeds the duration limit")),
   ).toBe(true);
+  // However the limit is worded, too long is too long.
+  const tooLong = new TrackTooLongError("That track is 1:00:00 long");
+  expect(isLastingFailure(tooLong)).toBe(true);
+  expect(isTooLong(tooLong)).toBe(true);
+  expect(isTooLong(new TrackError("Track exceeds the download limit"))).toBe(
+    false,
+  );
   // A bot check or a blocked download may work in an hour.
   expect(
     isLastingFailure(
@@ -627,7 +636,9 @@ test("turns down an autoplay pick yt-dlp or the duration limit refuses", async (
   // A search that says it's too long is enough; yt-dlp isn't asked.
   await expect(
     catalog.checkPlayable({ ...song, duration: 5_000 }),
-  ).rejects.toThrow("Track exceeds the duration limit");
+  ).rejects.toThrow(
+    "That track is 1:23:20 long, more than 20 minutes, the limit on this server",
+  );
   // Only YouTube songs are extracted to check them.
   await catalog.checkPlayable({
     ...song,

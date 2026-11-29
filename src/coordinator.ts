@@ -54,6 +54,7 @@ import {
   parseHttpUrl,
   TrackCatalog,
   isLastingFailure,
+  isTooLong,
   TrackError,
   trackFailureDetail,
   trackKind,
@@ -5404,7 +5405,7 @@ export class Coordinator {
         // Picks are only checked like this in music mode, so a duration
         // refusal is music's limit.
         if (isLastingFailure(error))
-          (message(error) === "Track exceeds the duration limit"
+          (isTooLong(error)
             ? this.autoplayTooLong
             : this.autoplayUnplayable
           ).add(sourceId);
