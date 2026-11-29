@@ -1187,6 +1187,45 @@ test("requests high-resolution YouTube Music artwork", async () => {
   );
 });
 
+test("the agent's search results leave out songs too long to add", async () => {
+  const catalog = testCatalog();
+  const song = (index: number, duration: number) => ({
+    videoId: `abcdefghij${index}`,
+    name: `Song ${index} with a title long enough that the dropdown would have cut it off`,
+    artist: { name: "Artist" },
+    album: { name: "Album" },
+    duration,
+    thumbnails: [{ url: "art" }],
+  });
+  Reflect.set(catalog, "music", {
+    searchSongs: async () => [
+      song(0, 3_600),
+      ...Array.from({ length: 5 }, (_, index) => song(index + 1, 200)),
+    ],
+  });
+
+  // The dropdown still shows the first five, long or not.
+  const options = await catalog.suggestions("Song");
+  expect(options).toHaveLength(5);
+  expect(options[0]!.text.text).toStartWith("Song 0");
+
+  // The agent gets five it can add, whole titles and lengths.
+  const results = await catalog.searchResults("Song");
+  expect(results).toHaveLength(5);
+  expect(results[0]).toEqual({
+    kind: "song",
+    title:
+      "Song 1 with a title long enough that the dropdown would have cut it off",
+    artist: "Artist",
+    album: "Album",
+    duration: "3:20",
+    reference: expect.stringMatching(/^trackref_/),
+  });
+  expect(await catalog.resolve(results[0]!.reference)).toMatchObject({
+    sourceId: "abcdefghij1",
+  });
+});
+
 test("only accepts video IDs from getUpNexts runtime data", async () => {
   const catalog = testCatalog();
   Reflect.set(catalog, "music", {
@@ -1899,7 +1938,7 @@ test("video mode allows longer videos and says how long is too long", async () =
   const remember = (track: TrackMetadata) =>
     Reflect.apply(Reflect.get(catalog, "remember"), catalog, [track]) as string;
   await expect(catalog.resolve(remember(long))).rejects.toThrow(
-    "Track exceeds the duration limit",
+    "That track is 40:00 long, more than 20 minutes, the limit on this server",
   );
   expect(await catalog.resolve(remember(long), true)).toEqual(long);
   await expect(

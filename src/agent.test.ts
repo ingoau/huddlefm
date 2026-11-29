@@ -62,6 +62,64 @@ test("agentCommandResult fails when a coordinator tool reports an error", () => 
   ).toEqual({ ok: false, text: "Nothing is playing." });
 });
 
+test("agentCommandResult shows the agent's reply once something worked", () => {
+  // It tried a song that was too long, then added another.
+  expect(
+    agentCommandResult({
+      text: "That mix was too long, so I added Song instead.",
+      steps: [
+        {
+          toolResults: [
+            { toolName: "search_tracks", output: { ok: true, results: [] } },
+          ],
+        },
+        {
+          toolResults: [
+            {
+              toolName: "add_tracks",
+              output: { ok: false, error: "That track is too long" },
+            },
+          ],
+        },
+        {
+          toolResults: [
+            {
+              toolName: "add_tracks",
+              output: { ok: true, added: [{ title: "Song" }] },
+            },
+          ],
+        },
+      ],
+    }),
+  ).toEqual({
+    ok: true,
+    text: "That mix was too long, so I added Song instead.",
+  });
+});
+
+test("agentCommandResult shows the last error when only looking worked", () => {
+  expect(
+    agentCommandResult({
+      text: "Added it.",
+      steps: [
+        {
+          toolResults: [
+            { toolName: "search_tracks", output: { ok: true, results: [] } },
+            {
+              toolName: "add_tracks",
+              output: { ok: false, error: "Track selection expired" },
+            },
+            {
+              toolName: "add_tracks",
+              output: { ok: false, error: "That track is too long" },
+            },
+          ],
+        },
+      ],
+    }),
+  ).toEqual({ ok: false, text: "That track is too long" });
+});
+
 test("the tools follow the mode, like the player does", () => {
   const tools = (videoMode: boolean) =>
     agentTools(
@@ -73,13 +131,13 @@ test("the tools follow the mode, like the player does", () => {
   const music = tools(false);
   expect(music.jump_to).toBeUndefined();
   expect(music.set_captions).toBeUndefined();
-  expect(fields(music.add_tracks!)).toEqual(["reference", "withVideoMode"]);
+  expect(fields(music.add_tracks!)).toEqual(["references", "withVideoMode"]);
   expect(fields(music.update_settings!)).toContain("autoplayMode");
   expect(fields(music.update_settings!)).toContain("mode");
   const video = tools(true);
   expect(video.jump_to).toBeDefined();
   expect(video.set_captions).toBeDefined();
-  expect(fields(video.add_tracks!)).toEqual(["reference"]);
+  expect(fields(video.add_tracks!)).toEqual(["references"]);
   for (const field of ["displayMode", "autoplayMode", "transitionMode"])
     expect(fields(video.update_settings!)).not.toContain(field);
   // Autoplay in video mode is related videos, on or off.

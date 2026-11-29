@@ -51,6 +51,7 @@ import {
   removePreparedMedia,
   parseBulkLinkList,
   normalizeToken,
+  parseHttpUrl,
   TrackCatalog,
   isLastingFailure,
   TrackError,
@@ -1549,7 +1550,30 @@ export class Coordinator {
     };
   }
 
+  /** Search results as the add dialog labels them, for integrations. */
   async agentSearch(userId: string, query: string, signal?: AbortSignal) {
+    return this.searchAs(userId, signal, async (allowed) =>
+      (await this.tracks.suggestions(query, allowed, this.videoMode)).map(
+        (option) => ({ label: option.text.text, reference: option.value }),
+      ),
+    );
+  }
+
+  /**
+   * Search results for the AI agent: whole names and how long each runs,
+   * without any too long to add.
+   */
+  async agentSearchTracks(userId: string, query: string, signal?: AbortSignal) {
+    return this.searchAs(userId, signal, (allowed) =>
+      this.tracks.searchResults(query, allowed, this.videoMode),
+    );
+  }
+
+  private async searchAs<Result>(
+    userId: string,
+    signal: AbortSignal | undefined,
+    search: (allowed: { songs: boolean; bulk: boolean }) => Promise<Result[]>,
+  ) {
     throwIfAborted(signal);
     if (!this.canUsePlayer(userId))
       return {
@@ -1566,38 +1590,39 @@ export class Coordinator {
         error: "You do not have permission to add tracks.",
       };
     try {
-      const options = await this.tracks.suggestions(
-        query,
-        allowed,
-        this.videoMode,
-      );
+      const results = await search(allowed);
       throwIfAborted(signal);
-      return {
-        ok: true as const,
-        results: options.map((option) => ({
-          label: option.text.text,
-          reference: option.value,
-        })),
-      };
+      return { ok: true as const, results };
     } catch (error) {
       throwIfAborted(signal);
       return { ok: false as const, error: message(error) };
     }
   }
 
+  /**
+   * Adds search results or links, in the order given. One that can't be
+   * added is listed in `failed` with why, and the rest are still added.
+   */
   async agentAdd(
     userId: string,
-    reference: string,
+    references: string | readonly string[],
     signal?: AbortSignal,
     options: { awaitPreparation?: boolean; withVideoMode?: boolean } = {},
   ) {
     throwIfAborted(signal);
+    const list = typeof references === "string" ? [references] : references;
+    if (!list.length)
+      return { ok: false as const, error: "There is nothing to add." };
     if (!this.canUsePlayer(userId))
       return {
         ok: false as const,
         error: "Join the huddle before using the player.",
       };
-    const capability = reference.startsWith("bulkref_") ? "add-bulk" : "add";
+    const capability = list.some((reference) =>
+      reference.startsWith("bulkref_"),
+    )
+      ? "add-bulk"
+      : "add";
     if (!this.can(userId, capability))
       return {
         ok: false as const,
@@ -1626,19 +1651,42 @@ export class Coordinator {
         };
       else askHost = true;
     }
-    let selection: TrackMetadata | TrackMetadata[];
-    try {
-      selection = await this.tracks.resolve(reference, this.videoMode);
-    } catch (error) {
-      try {
-        selection = await this.tracks.resolveUrl(reference, this.videoMode);
-      } catch (urlError) {
-        return { ok: false as const, error: message(urlError) };
-      }
-    }
+    const resolved = await Promise.all(
+      list.map(async (reference) => {
+        try {
+          return {
+            reference,
+            selection: await this.resolveReference(reference),
+          };
+        } catch (error) {
+          // A result is only forgotten once it's added, so it's still known.
+          const title = this.tracks.referencedTitle(reference);
+          return {
+            reference,
+            ...(title ? { title } : {}),
+            error: message(error),
+          };
+        }
+      }),
+    );
     throwIfAborted(signal);
-    const tracks = Array.isArray(selection) ? selection : [selection];
-    const needed = Array.isArray(selection) ? "add-bulk" : "add";
+    const failed = resolved.flatMap((item) => ("error" in item ? [item] : []));
+    const selections = resolved.flatMap(
+      (item): (TrackMetadata | TrackMetadata[])[] =>
+        "selection" in item && item.selection ? [item.selection] : [],
+    );
+    if (!selections.length)
+      return {
+        ok: false as const,
+        error:
+          failed.length === 1
+            ? failed[0]!.error
+            : failed
+                .map((item) => `${item.title ?? item.reference}: ${item.error}`)
+                .join("\n"),
+      };
+    const tracks = selections.flat();
+    const needed = selections.some(Array.isArray) ? "add-bulk" : "add";
     if (!this.can(userId, needed))
       return {
         ok: false as const,
@@ -1700,13 +1748,17 @@ export class Coordinator {
       throwIfAborted(signal);
     }
     signal?.addEventListener("abort", abortPreparations, { once: true });
+    const failures = failed.length ? { failed } : {};
     const settled = this.settleAgentAdd(
       committed,
       signal,
       abortPreparations,
       rollback,
     );
-    if (options.awaitPreparation !== false) return settled;
+    if (options.awaitPreparation !== false)
+      return settled.then((result) =>
+        result.ok ? { ...result, ...failures } : result,
+      );
     // Downloads can take minutes, so a caller that opts out gets its answer
     // once the songs are queued; a song that later fails to prepare leaves the
     // queue with a `queue.removed` event instead.
@@ -1724,7 +1776,22 @@ export class Coordinator {
         artist: entry.artist,
       })),
       ...(committed.omitted ? { omitted: committed.omitted } : {}),
+      ...failures,
     };
+  }
+
+  /**
+   * The track or tracks a search result stands for, or else a link's. Only
+   * a link is read as one, so a result that can't be added says why rather
+   * than that it isn't a link.
+   */
+  private async resolveReference(reference: string) {
+    try {
+      return await this.tracks.resolve(reference, this.videoMode);
+    } catch (error) {
+      if (!parseHttpUrl(reference)) throw error;
+      return this.tracks.resolveUrl(reference, this.videoMode);
+    }
   }
 
   private async settleAgentAdd(
