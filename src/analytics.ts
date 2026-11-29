@@ -83,7 +83,7 @@ export class Analytics {
       host,
       disableGeoip: true,
       personProfiles: "always",
-      before_send: (event) =>
+      beforeSend: (event) =>
         event
           ? {
               ...event,
@@ -171,11 +171,10 @@ export class Analytics {
       if (error.stack) sanitized.stack = redactSecrets(error.stack);
     }
     this.send((client) =>
-      client.captureException(
-        sanitized,
-        context.distinctId ?? this.systemId,
-        this.contextProperties(context),
-      ),
+      client.captureException(sanitized, {
+        distinctId: context.distinctId ?? this.systemId,
+        properties: this.contextProperties(context),
+      }),
     );
   }
 

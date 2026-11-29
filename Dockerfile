@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-venv \
   && /opt/yt-dlp/bin/pip install --no-cache-dir --upgrade "pip>=26.3" \
   && /opt/yt-dlp/bin/pip install --no-cache-dir --upgrade --pre "yt-dlp[default]" \
     "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}" \
-    "requests>=2.34.2" "urllib3>=2.8.0" "certifi>=2026.10.23" \
+    "requests>=2.34.2" "urllib3>=2.8.0" "certifi>=2026.11.20" \
   && apt-get purge -y --auto-remove python3-venv python3.13-venv \
     python3-pip-whl python3-setuptools-whl \
   && rm -rf /var/lib/apt/lists/*
