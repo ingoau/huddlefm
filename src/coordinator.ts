@@ -1876,7 +1876,6 @@ export class Coordinator {
       throwIfAborted(signal);
     }
     signal?.addEventListener("abort", abortPreparations, { once: true });
-    const failures = failed.length ? { failed } : {};
     const settled = this.settleAgentAdd(
       committed,
       signal,
@@ -1884,7 +1883,12 @@ export class Coordinator {
       rollback,
     );
     if (options.awaitPreparation !== false)
-      return settled.then((result) => ({ ...result, ...failures }));
+      return settled.then((result) => {
+        // Those that couldn't be found first, then those that couldn't be
+        // downloaded.
+        const all = [...failed, ...(result.failed ?? [])];
+        return { ...result, ...(all.length ? { failed: all } : {}) };
+      });
     // Downloads can take minutes, so a caller that opts out gets its answer
     // once the songs are queued; a song that later fails to prepare leaves the
     // queue with a `queue.removed` event instead.
@@ -1902,7 +1906,7 @@ export class Coordinator {
         artist: entry.artist,
       })),
       ...(committed.omitted ? { omitted: committed.omitted } : {}),
-      ...failures,
+      ...(failed.length ? { failed } : {}),
     };
   }
 
@@ -1931,22 +1935,38 @@ export class Coordinator {
     rollback: () => Promise<void>,
   ) {
     try {
-      await Promise.all(
+      const errors = await Promise.all(
         committed.pending.map(({ entry, controller }) =>
           this.prepareManual(entry, controller),
         ),
       );
       throwIfAborted(signal);
       return await this.enqueue(async () => {
+        // One that prepared while nothing was playing has started already.
+        const added = ({ entry }: { entry: Entry }) =>
+          this.queue.includes(entry) || this.current === entry;
         const remaining = committed.pending
-          .map(({ entry }) => entry)
-          .filter((entry) => this.queue.includes(entry));
+          .filter(added)
+          .map(({ entry }) => entry);
+        const failed = committed.pending.flatMap((item, index) =>
+          added(item)
+            ? []
+            : [
+                {
+                  title: item.entry.title,
+                  error: errors[index]
+                    ? message(errors[index])
+                    : "Could not prepare that track.",
+                },
+              ],
+        );
         if (!remaining.length) {
           this.restoreQueuedAutoplay(committed.heldAutoplay);
           await this.render();
           return {
             ok: false as const,
             error: "Could not prepare that track.",
+            failed,
           };
         }
         await this.destroyQueuedAutoplay(committed.heldAutoplay);
@@ -1957,6 +1977,7 @@ export class Coordinator {
             artist: track.artist,
           })),
           ...(committed.omitted ? { omitted: committed.omitted } : {}),
+          ...(failed.length ? { failed } : {}),
         };
       });
     } catch (error) {
@@ -4930,7 +4951,11 @@ export class Coordinator {
     );
   }
 
-  private async prepareManual(entry: Entry, controller: AbortController) {
+  /** Prepares a track someone added. Gives the error when it failed. */
+  private async prepareManual(
+    entry: Entry,
+    controller: AbortController,
+  ): Promise<unknown> {
     const startedAt = Date.now();
     this.log.info(
       {
@@ -4963,7 +4988,7 @@ export class Coordinator {
     } catch (error) {
       // Agent cancellation owns cleanup via rollbackAgentAdd; skip failure
       // notices, audits, and queue/store mutation here.
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return error;
       this.logTrackFailure(
         {
           event: "track_preparation_failed",
@@ -4990,7 +5015,9 @@ export class Coordinator {
         }
         this.scheduleAutoplay();
       });
+      return error;
     }
+    return undefined;
   }
 
   // Prepares a track for the mode the session is in: audio for music, and

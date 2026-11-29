@@ -5889,6 +5889,41 @@ test("agentAdd checks each reference's own permission", async () => {
   await test.coordinator.endFromSlack();
 });
 
+test("agentAdd counts a song that started playing, and says why another didn't download", async () => {
+  const song = (id: string) => ({
+    sourceInput: `https://example.com/${id}`,
+    canonicalUrl: `https://example.com/${id}`,
+    sourceId: id,
+    title: `Song ${id}`,
+    artist: "Artist",
+    duration: 120,
+  });
+  const tracks = {
+    resolve: async (reference: string) =>
+      song(reference.replace("trackref_", "")),
+    prepare: async (track: { sourceId: string }) => {
+      if (track.sourceId === "b") throw new Error("private video");
+      return "track.opus";
+    },
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  // Nothing is playing, so the first to download starts straight away.
+  const result = await test.coordinator.agentAdd("host", [
+    "trackref_a",
+    "trackref_b",
+  ]);
+  expect(result).toMatchObject({
+    ok: true,
+    added: [{ title: "Song a" }],
+    failed: [{ title: "Song b", error: "private video" }],
+  });
+  expect(Reflect.get(test.coordinator, "current")).toMatchObject({
+    title: "Song a",
+  });
+  await test.coordinator.endFromSlack();
+});
+
 test("agentAdd reports failure when preparation removes the track", async () => {
   const tracks = {
     resolve: async () => {
