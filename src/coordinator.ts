@@ -51,8 +51,10 @@ import {
   removePreparedMedia,
   parseBulkLinkList,
   normalizeToken,
+  parseHttpUrl,
   TrackCatalog,
   isLastingFailure,
+  isTooLong,
   TrackError,
   trackFailureDetail,
   trackKind,
@@ -1671,7 +1673,30 @@ export class Coordinator {
     };
   }
 
+  /** Search results as the add dialog labels them, for integrations. */
   async agentSearch(userId: string, query: string, signal?: AbortSignal) {
+    return this.searchAs(userId, signal, async (allowed) =>
+      (await this.tracks.suggestions(query, allowed, this.videoMode)).map(
+        (option) => ({ label: option.text.text, reference: option.value }),
+      ),
+    );
+  }
+
+  /**
+   * Search results for the AI agent: whole names and how long each runs,
+   * without any too long to add.
+   */
+  async agentSearchTracks(userId: string, query: string, signal?: AbortSignal) {
+    return this.searchAs(userId, signal, (allowed) =>
+      this.tracks.searchResults(query, allowed, this.videoMode),
+    );
+  }
+
+  private async searchAs<Result>(
+    userId: string,
+    signal: AbortSignal | undefined,
+    search: (allowed: { songs: boolean; bulk: boolean }) => Promise<Result[]>,
+  ) {
     throwIfAborted(signal);
     if (!this.canUsePlayer(userId))
       return {
@@ -1688,43 +1713,52 @@ export class Coordinator {
         error: "You do not have permission to add tracks.",
       };
     try {
-      const options = await this.tracks.suggestions(
-        query,
-        allowed,
-        this.videoMode,
-      );
+      const results = await search(allowed);
       throwIfAborted(signal);
-      return {
-        ok: true as const,
-        results: options.map((option) => ({
-          label: option.text.text,
-          reference: option.value,
-        })),
-      };
+      return { ok: true as const, results };
     } catch (error) {
       throwIfAborted(signal);
       return { ok: false as const, error: message(error) };
     }
   }
 
+  /**
+   * Adds search results or links, in the order given. One that can't be
+   * added is listed in `failed` with why, and the rest are still added.
+   */
   async agentAdd(
     userId: string,
-    reference: string,
+    references: string | readonly string[],
     signal?: AbortSignal,
     options: { awaitPreparation?: boolean; withVideoMode?: boolean } = {},
   ) {
     throwIfAborted(signal);
+    // A result added twice would be the same song twice, so once is enough.
+    const list = [
+      ...new Set(typeof references === "string" ? [references] : references),
+    ];
+    if (!list.length)
+      return { ok: false as const, error: "There is nothing to add." };
     if (!this.canUsePlayer(userId))
       return {
         ok: false as const,
         error: "Join the huddle before using the player.",
       };
-    const capability = reference.startsWith("bulkref_") ? "add-bulk" : "add";
-    if (!this.can(userId, capability))
-      return {
-        ok: false as const,
-        error: "You do not have permission to add that.",
-      };
+    // Each needs its own permission: one song takes add, an album or
+    // playlist add-bulk, and neither stands in for the other.
+    const refused = "You do not have permission to add that.";
+    const allows = (selection: TrackMetadata | TrackMetadata[] | string) =>
+      this.can(
+        userId,
+        (
+          typeof selection === "string"
+            ? selection.startsWith("bulkref_")
+            : Array.isArray(selection)
+        )
+          ? "add-bulk"
+          : "add",
+      );
+    if (!list.some(allows)) return { ok: false as const, error: refused };
     if (this.inactive())
       return { ok: false as const, error: "This session is not active." };
     // Like the add dialog's button: the host switches to video mode first,
@@ -1748,27 +1782,47 @@ export class Coordinator {
         };
       else askHost = true;
     }
-    let selection: TrackMetadata | TrackMetadata[];
-    try {
-      selection = await this.tracks.resolve(reference, this.videoMode);
-    } catch (error) {
-      try {
-        selection = await this.tracks.resolveUrl(reference, this.videoMode);
-      } catch (urlError) {
-        return { ok: false as const, error: message(urlError) };
-      }
-    }
+    const resolved = await Promise.all(
+      list.map(async (reference) => {
+        // A result is known until it resolves, so a failure can name it.
+        const failure = (
+          error: string,
+          title = this.tracks.referencedTitle(reference),
+        ) => ({ reference, ...(title ? { title } : {}), error });
+        if (!allows(reference)) return failure(refused);
+        let selection: TrackMetadata | TrackMetadata[];
+        try {
+          selection = await this.resolveReference(reference);
+        } catch (error) {
+          return failure(message(error));
+        }
+        if (allows(selection)) return { reference, selection };
+        return failure(
+          refused,
+          Array.isArray(selection) ? undefined : selection.title,
+        );
+      }),
+    );
     throwIfAborted(signal);
-    const tracks = Array.isArray(selection) ? selection : [selection];
-    const needed = Array.isArray(selection) ? "add-bulk" : "add";
-    if (!this.can(userId, needed))
+    const failed = resolved.flatMap((item) => ("error" in item ? [item] : []));
+    const selections = resolved.flatMap(
+      (item): (TrackMetadata | TrackMetadata[])[] =>
+        "selection" in item && item.selection ? [item.selection] : [],
+    );
+    if (!selections.length)
       return {
         ok: false as const,
-        error: "You do not have permission to add that.",
+        error:
+          failed.length === 1
+            ? failed[0]!.error
+            : failed
+                .map((item) => `${item.title ?? item.reference}: ${item.error}`)
+                .join("\n"),
       };
+    const tracks = selections.flat();
     const committed = await this.enqueue(async () => {
       throwIfAborted(signal);
-      if (this.inactive() || !this.can(userId, needed)) return;
+      if (this.inactive() || !selections.every(allows)) return;
       const heldAutoplay = this.takeQueuedAutoplay();
       let pending: { entry: Entry; controller: AbortController }[] = [];
       try {
@@ -1828,7 +1882,13 @@ export class Coordinator {
       abortPreparations,
       rollback,
     );
-    if (options.awaitPreparation !== false) return settled;
+    if (options.awaitPreparation !== false)
+      return settled.then((result) => {
+        // Those that couldn't be found first, then those that couldn't be
+        // downloaded.
+        const all = [...failed, ...(result.failed ?? [])];
+        return { ...result, ...(all.length ? { failed: all } : {}) };
+      });
     // Downloads can take minutes, so a caller that opts out gets its answer
     // once the songs are queued; a song that later fails to prepare leaves the
     // queue with a `queue.removed` event instead.
@@ -1846,7 +1906,22 @@ export class Coordinator {
         artist: entry.artist,
       })),
       ...(committed.omitted ? { omitted: committed.omitted } : {}),
+      ...(failed.length ? { failed } : {}),
     };
+  }
+
+  /**
+   * The track or tracks a search result stands for, or else a link's. Only
+   * a link is read as one, so a result that can't be added says why rather
+   * than that it isn't a link.
+   */
+  private async resolveReference(reference: string) {
+    try {
+      return await this.tracks.resolve(reference, this.videoMode);
+    } catch (error) {
+      if (!parseHttpUrl(reference)) throw error;
+      return this.tracks.resolveUrl(reference, this.videoMode);
+    }
   }
 
   private async settleAgentAdd(
@@ -1860,22 +1935,38 @@ export class Coordinator {
     rollback: () => Promise<void>,
   ) {
     try {
-      await Promise.all(
+      const errors = await Promise.all(
         committed.pending.map(({ entry, controller }) =>
           this.prepareManual(entry, controller),
         ),
       );
       throwIfAborted(signal);
       return await this.enqueue(async () => {
+        // One that prepared while nothing was playing has started already.
+        const added = ({ entry }: { entry: Entry }) =>
+          this.queue.includes(entry) || this.current === entry;
         const remaining = committed.pending
-          .map(({ entry }) => entry)
-          .filter((entry) => this.queue.includes(entry));
+          .filter(added)
+          .map(({ entry }) => entry);
+        const failed = committed.pending.flatMap((item, index) =>
+          added(item)
+            ? []
+            : [
+                {
+                  title: item.entry.title,
+                  error: errors[index]
+                    ? message(errors[index])
+                    : "Could not prepare that track.",
+                },
+              ],
+        );
         if (!remaining.length) {
           this.restoreQueuedAutoplay(committed.heldAutoplay);
           await this.render();
           return {
             ok: false as const,
             error: "Could not prepare that track.",
+            failed,
           };
         }
         await this.destroyQueuedAutoplay(committed.heldAutoplay);
@@ -1886,6 +1977,7 @@ export class Coordinator {
             artist: track.artist,
           })),
           ...(committed.omitted ? { omitted: committed.omitted } : {}),
+          ...(failed.length ? { failed } : {}),
         };
       });
     } catch (error) {
@@ -4859,7 +4951,11 @@ export class Coordinator {
     );
   }
 
-  private async prepareManual(entry: Entry, controller: AbortController) {
+  /** Prepares a track someone added. Gives the error when it failed. */
+  private async prepareManual(
+    entry: Entry,
+    controller: AbortController,
+  ): Promise<unknown> {
     const startedAt = Date.now();
     this.log.info(
       {
@@ -4892,7 +4988,7 @@ export class Coordinator {
     } catch (error) {
       // Agent cancellation owns cleanup via rollbackAgentAdd; skip failure
       // notices, audits, and queue/store mutation here.
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return error;
       this.logTrackFailure(
         {
           event: "track_preparation_failed",
@@ -4919,7 +5015,9 @@ export class Coordinator {
         }
         this.scheduleAutoplay();
       });
+      return error;
     }
+    return undefined;
   }
 
   // Prepares a track for the mode the session is in: audio for music, and
@@ -5334,7 +5432,7 @@ export class Coordinator {
         // Picks are only checked like this in music mode, so a duration
         // refusal is music's limit.
         if (isLastingFailure(error))
-          (message(error) === "Track exceeds the duration limit"
+          (isTooLong(error)
             ? this.autoplayTooLong
             : this.autoplayUnplayable
           ).add(sourceId);

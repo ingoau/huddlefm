@@ -28,7 +28,9 @@ import {
   integratedLoudness as summaryLoudness,
   isExpectedTrackFailure,
   isLastingFailure,
+  isTooLong,
   TrackError,
+  TrackTooLongError,
   levelingGain,
   looksLikeFilenameTitle,
   metadataKind,
@@ -458,6 +460,13 @@ test("tells a failure that will happen again from one that may not", () => {
   expect(
     isLastingFailure(new TrackError("Track exceeds the duration limit")),
   ).toBe(true);
+  // However the limit is worded, too long is too long.
+  const tooLong = new TrackTooLongError("That track is 1:00:00 long");
+  expect(isLastingFailure(tooLong)).toBe(true);
+  expect(isTooLong(tooLong)).toBe(true);
+  expect(isTooLong(new TrackError("Track exceeds the download limit"))).toBe(
+    false,
+  );
   // A bot check or a blocked download may work in an hour.
   expect(
     isLastingFailure(
@@ -627,7 +636,9 @@ test("turns down an autoplay pick yt-dlp or the duration limit refuses", async (
   // A search that says it's too long is enough; yt-dlp isn't asked.
   await expect(
     catalog.checkPlayable({ ...song, duration: 5_000 }),
-  ).rejects.toThrow("Track exceeds the duration limit");
+  ).rejects.toThrow(
+    "That track is 1:23:20 long, more than 20 minutes, the limit on this server",
+  );
   // Only YouTube songs are extracted to check them.
   await catalog.checkPlayable({
     ...song,
@@ -1287,6 +1298,45 @@ test("requests high-resolution YouTube Music artwork", async () => {
       artwork: "https://yt3.googleusercontent.com/cover=w1200-h1200-l90-rj",
     }),
   );
+});
+
+test("the agent's search results leave out songs too long to add", async () => {
+  const catalog = testCatalog();
+  const song = (index: number, duration: number) => ({
+    videoId: `abcdefghij${index}`,
+    name: `Song ${index} with a title long enough that the dropdown would have cut it off`,
+    artist: { name: "Artist" },
+    album: { name: "Album" },
+    duration,
+    thumbnails: [{ url: "art" }],
+  });
+  Reflect.set(catalog, "music", {
+    searchSongs: async () => [
+      song(0, 3_600),
+      ...Array.from({ length: 5 }, (_, index) => song(index + 1, 200)),
+    ],
+  });
+
+  // The dropdown still shows the first five, long or not.
+  const options = await catalog.suggestions("Song");
+  expect(options).toHaveLength(5);
+  expect(options[0]!.text.text).toStartWith("Song 0");
+
+  // The agent gets five it can add, whole titles and lengths.
+  const results = await catalog.searchResults("Song");
+  expect(results).toHaveLength(5);
+  expect(results[0]).toEqual({
+    kind: "song",
+    title:
+      "Song 1 with a title long enough that the dropdown would have cut it off",
+    artist: "Artist",
+    album: "Album",
+    duration: "3:20",
+    reference: expect.stringMatching(/^trackref_/),
+  });
+  expect(await catalog.resolve(results[0]!.reference)).toMatchObject({
+    sourceId: "abcdefghij1",
+  });
 });
 
 test("only accepts video IDs from getUpNexts runtime data", async () => {
@@ -2001,7 +2051,7 @@ test("video mode allows longer videos and says how long is too long", async () =
   const remember = (track: TrackMetadata) =>
     Reflect.apply(Reflect.get(catalog, "remember"), catalog, [track]) as string;
   await expect(catalog.resolve(remember(long))).rejects.toThrow(
-    "Track exceeds the duration limit",
+    "That track is 40:00 long, more than 20 minutes, the limit on this server",
   );
   expect(await catalog.resolve(remember(long), true)).toEqual(long);
   await expect(

@@ -5770,6 +5770,160 @@ test("agentAdd restores autoplay when aborted during preparation", async () => {
   await test.coordinator.endFromSlack();
 });
 
+test("agentAdd says why a search result can't be added, not that it isn't a link", async () => {
+  let urlTried = false;
+  const tracks = {
+    resolve: async () => {
+      throw new Error("That track is 1:00:00 long, more than 20 minutes");
+    },
+    resolveUrl: async () => {
+      urlTried = true;
+      throw new Error("Only absolute HTTP or HTTPS URLs are supported");
+    },
+    referencedTitle: () => "Lofi mix",
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  expect(await test.coordinator.agentAdd("host", "trackref_mix")).toEqual({
+    ok: false,
+    error: "That track is 1:00:00 long, more than 20 minutes",
+  });
+  expect(urlTried).toBe(false);
+  await test.coordinator.endFromSlack();
+});
+
+test("agentAdd adds several in order and says which it couldn't", async () => {
+  const song = (id: string) => ({
+    sourceInput: `https://example.com/${id}`,
+    canonicalUrl: `https://example.com/${id}`,
+    sourceId: id,
+    title: `Song ${id}`,
+    artist: "Artist",
+    duration: 120,
+  });
+  const tracks = {
+    resolve: async (reference: string) => {
+      if (reference === "trackref_long") throw new Error("Too long");
+      // The second resolves first, and still queues second.
+      if (reference === "trackref_a")
+        await new Promise((done) => setTimeout(done, 5));
+      return song(reference.replace("trackref_", ""));
+    },
+    referencedTitle: () => "Long mix",
+    prepare: async () => "track.opus",
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  Reflect.set(test.coordinator, "current", {
+    id: "now",
+    requesterId: "host",
+    sourceId: "now",
+    title: "Now",
+    artist: "Artist",
+    status: "ready",
+  });
+  const result = await test.coordinator.agentAdd("host", [
+    "trackref_a",
+    "trackref_long",
+    "trackref_b",
+  ]);
+  expect(result).toMatchObject({
+    ok: true,
+    added: [{ title: "Song a" }, { title: "Song b" }],
+    failed: [
+      { reference: "trackref_long", title: "Long mix", error: "Too long" },
+    ],
+  });
+  await test.coordinator.endFromSlack();
+});
+
+test("agentAdd checks each reference's own permission", async () => {
+  const song = (id: string) => ({
+    sourceInput: `https://example.com/${id}`,
+    canonicalUrl: `https://example.com/${id}`,
+    sourceId: id,
+    title: `Song ${id}`,
+    artist: "Artist",
+  });
+  let albumResolved = false;
+  const tracks = {
+    resolve: async (reference: string) => {
+      if (reference !== "bulkref_album") return song("a");
+      albumResolved = true;
+      return [song("b"), song("c")];
+    },
+    referencedTitle: (reference: string) =>
+      reference === "bulkref_album" ? "Album" : undefined,
+    prepare: async () => "track.opus",
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  Reflect.set(test.coordinator, "current", {
+    id: "now",
+    requesterId: "host",
+    sourceId: "now",
+    title: "Now",
+    artist: "Artist",
+    status: "ready",
+  });
+  // A guest may add songs but not albums: the song goes in, the album
+  // doesn't, and an album alone is refused outright.
+  expect(
+    await test.coordinator.agentAdd("guest", ["trackref_a", "bulkref_album"]),
+  ).toMatchObject({
+    ok: true,
+    added: [{ title: "Song a" }],
+    failed: [
+      {
+        reference: "bulkref_album",
+        title: "Album",
+        error: "You do not have permission to add that.",
+      },
+    ],
+  });
+  expect(await test.coordinator.agentAdd("guest", "bulkref_album")).toEqual({
+    ok: false,
+    error: "You do not have permission to add that.",
+  });
+  expect(albumResolved).toBe(false);
+  await test.coordinator.endFromSlack();
+});
+
+test("agentAdd counts a song that started playing, and says why another didn't download", async () => {
+  const song = (id: string) => ({
+    sourceInput: `https://example.com/${id}`,
+    canonicalUrl: `https://example.com/${id}`,
+    sourceId: id,
+    title: `Song ${id}`,
+    artist: "Artist",
+    duration: 120,
+  });
+  const tracks = {
+    resolve: async (reference: string) =>
+      song(reference.replace("trackref_", "")),
+    prepare: async (track: { sourceId: string }) => {
+      if (track.sourceId === "b") throw new Error("private video");
+      return "track.opus";
+    },
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  // Nothing is playing, so the first to download starts straight away.
+  const result = await test.coordinator.agentAdd("host", [
+    "trackref_a",
+    "trackref_b",
+  ]);
+  expect(result).toMatchObject({
+    ok: true,
+    added: [{ title: "Song a" }],
+    failed: [{ title: "Song b", error: "private video" }],
+  });
+  expect(Reflect.get(test.coordinator, "current")).toMatchObject({
+    title: "Song a",
+  });
+  await test.coordinator.endFromSlack();
+});
+
 test("agentAdd reports failure when preparation removes the track", async () => {
   const tracks = {
     resolve: async () => {

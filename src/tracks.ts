@@ -56,6 +56,26 @@ export class TrackError extends Error {
   }
 }
 
+/**
+ * A track longer than the server allows, found before it downloads. Its
+ * message says how long it is and what the limit is.
+ */
+export class TrackTooLongError extends TrackError {
+  constructor(message: string) {
+    super(message);
+    this.name = "TrackTooLongError";
+  }
+}
+
+/** Whether a track was turned down for running longer than the limit. */
+export function isTooLong(error: unknown) {
+  return (
+    error instanceof TrackTooLongError ||
+    (error instanceof TrackError &&
+      error.message === "Track exceeds the duration limit")
+  );
+}
+
 export function isExpectedTrackFailure(error: unknown) {
   return error instanceof TrackError && error.expected;
 }
@@ -161,7 +181,10 @@ const lastingFailures = new Set([
 
 /** Whether a song that failed this way will fail every time it's tried. */
 export function isLastingFailure(error: unknown) {
-  return error instanceof TrackError && lastingFailures.has(error.message);
+  return (
+    isTooLong(error) ||
+    (error instanceof TrackError && lastingFailures.has(error.message))
+  );
 }
 
 export function extractorFailure(stderr: string) {
@@ -751,6 +774,27 @@ type CollectionReference =
   | { type: "playlist"; id: string; url: string }
   | { type: "navidrome-share"; url: string };
 
+/** A search result as the AI agent sees it. */
+export type SearchResult = {
+  kind: "song" | "video" | "album" | "playlist" | "share" | "link";
+  /** The whole title, or a link's address. */
+  title: string;
+  artist?: string;
+  album?: string;
+  /** How long it runs, as on a clock, when that's known before adding it. */
+  duration?: string;
+  reference: string;
+};
+
+/** A search result before it's remembered. */
+type Found = {
+  /** As the add dialog's dropdown shows it. */
+  label: string;
+  value: TrackMetadata | CollectionReference | string;
+  seconds?: number;
+  result: Omit<SearchResult, "duration" | "reference">;
+};
+
 export class TrackCatalog {
   private music = new YTMusic();
   private references = new Map<
@@ -889,42 +933,96 @@ export class TrackCatalog {
     log.info({ event: "closed" }, "Track catalog closed");
   }
 
+  /** Search results or a link's options, as the add dialog's dropdown. */
   async suggestions(
     query: string,
     allowed = { songs: true, bulk: false },
     video = false,
   ) {
+    const found = await this.find(query, allowed, video, () => true);
+    return found.map((item) => option(item.label, this.remember(item.value)));
+  }
+
+  /**
+   * The same results for the AI agent: whole names and how long each runs
+   * rather than a dropdown's labels, leaving out anything too long to add.
+   */
+  async searchResults(
+    query: string,
+    allowed = { songs: true, bulk: false },
+    video = false,
+  ): Promise<SearchResult[]> {
+    const limit = video
+      ? this.video.durationSeconds
+      : this.limits.durationSeconds;
+    const found = await this.find(
+      query,
+      allowed,
+      video,
+      ({ seconds }) => !seconds || seconds <= limit,
+    );
+    return found.map(({ value, seconds, result }) => ({
+      ...result,
+      ...(seconds ? { duration: formatClock(seconds) } : {}),
+      reference: this.remember(value),
+    }));
+  }
+
+  /**
+   * What a query finds, each group cut to its length after `keep` has had its
+   * say, so leaving some out lets more of the rest in.
+   */
+  private async find(
+    query: string,
+    allowed: { songs: boolean; bulk: boolean },
+    video: boolean,
+    keep: (item: Found) => boolean,
+  ): Promise<Found[]> {
     const startedAt = Date.now();
     const completed = (
       inputType: string,
-      options: ReturnType<typeof option>[],
+      groups: [items: Found[], length: number][],
       extra = {},
     ) => {
+      const found = groups.flatMap(([items, length]) =>
+        items.filter(keep).slice(0, length),
+      );
       log.debug(
         {
           event: "suggestions_completed",
           inputType,
-          count: options.length,
+          count: found.length,
           ...extra,
           durationMs: Date.now() - startedAt,
         },
         "Track suggestions completed",
       );
-      return options;
+      return found;
     };
     const url = parseHttpUrl(query);
     if (!url && video) {
       const videos = allowed.songs ? await this.searchVideos(query) : [];
       return completed(
         "video_search",
-        videos.slice(0, 8).map((track) => {
-          // The length and channel stay; a long title gives way, at a word.
-          const suffix = ` — ${track.artist}${track.duration ? ` · ${formatClock(track.duration)}` : ""}`;
-          return option(
-            `${shorten(track.title, Math.max(20, 75 - [...suffix].length))}${suffix}`,
-            this.remember(track),
-          );
-        }),
+        [
+          [
+            videos.map((track) => {
+              // The length and channel stay; a long title gives way, at a word.
+              const suffix = ` — ${track.artist}${track.duration ? ` · ${formatClock(track.duration)}` : ""}`;
+              return {
+                label: `${shorten(track.title, Math.max(20, 75 - [...suffix].length))}${suffix}`,
+                value: track,
+                seconds: track.duration,
+                result: {
+                  kind: "video",
+                  title: track.title,
+                  artist: track.artist,
+                },
+              };
+            }),
+            8,
+          ],
+        ],
         { songsAllowed: allowed.songs },
       );
     }
@@ -936,60 +1034,80 @@ export class TrackCatalog {
       return completed(
         "search",
         [
-          ...songs
-            .slice(0, 5)
-            .map((song) =>
-              option(
-                `${song.name} — ${song.artist.name}${song.album ? ` · ${song.album.name}` : ""}`,
-                this.remember(songMetadata(song)),
-              ),
-            ),
-          ...albums
-            .slice(0, 5)
-            .map((album) =>
-              option(
-                `Add album: ${album.name} — ${album.artist.name}`,
-                this.remember({ type: "album", id: album.albumId }),
-              ),
-            ),
+          [
+            songs.map((song) => {
+              const track = songMetadata(song);
+              return {
+                label: `${song.name} — ${song.artist.name}${song.album ? ` · ${song.album.name}` : ""}`,
+                value: track,
+                seconds: track.duration,
+                result: {
+                  kind: "song",
+                  title: song.name,
+                  artist: song.artist.name,
+                  ...(song.album ? { album: song.album.name } : {}),
+                },
+              };
+            }),
+            5,
+          ],
+          [
+            albums.map((album) => ({
+              label: `Add album: ${album.name} — ${album.artist.name}`,
+              value: { type: "album", id: album.albumId },
+              result: {
+                kind: "album",
+                title: album.name,
+                artist: album.artist.name,
+              },
+            })),
+            5,
+          ],
         ],
         { songsAllowed: allowed.songs, bulkAllowed: allowed.bulk },
       );
     }
     await assertPublicUrl(url);
+    const link = (href: string): Found => ({
+      label: `Link: ${href}`,
+      value: href,
+      result: { kind: "link", title: href },
+    });
     const share = navidromeShare(url);
     if (share) {
       const href = share.pageUrl.href;
       return completed("navidrome_share_url", [
-        ...(allowed.songs
-          ? [option(`Link: ${href}`, this.remember(href))]
-          : []),
-        ...(allowed.bulk
-          ? [
-              option(
-                `Add share: ${href}`,
-                this.remember({ type: "navidrome-share", url: href }),
-              ),
-            ]
-          : []),
+        [
+          [
+            ...(allowed.songs ? [link(href)] : []),
+            ...(allowed.bulk
+              ? [
+                  {
+                    label: `Add share: ${href}`,
+                    value: { type: "navidrome-share", url: href } as const,
+                    result: { kind: "share", title: href } as const,
+                  },
+                ]
+              : []),
+          ],
+          Infinity,
+        ],
       ]);
     }
     const id = youtubePlaylistId(url);
-    const playlist =
+    const playlist: Found[] =
       id && allowed.bulk
         ? [
-            option(
-              `Add playlist: ${url.href}`,
-              this.remember({ type: "playlist", id, url: url.href }),
-            ),
+            {
+              label: `Add playlist: ${url.href}`,
+              value: { type: "playlist", id, url: url.href },
+              result: { kind: "playlist", title: url.href },
+            },
           ]
         : [];
     if (!allowed.songs || url.pathname.replace(/\/$/, "") === "/playlist")
-      return completed("playlist_url", playlist);
-    return completed("url", [
-      option(`Link: ${url.href}`, this.remember(url.href)),
-      ...playlist,
-    ]);
+      return completed("playlist_url", [[playlist, Infinity]]);
+    return completed("url", [[[link(url.href), ...playlist], Infinity]]);
   }
 
   /**
@@ -1530,7 +1648,9 @@ export class TrackCatalog {
         `That video is longer than ${formatLimit(this.video.durationSeconds)}, the limit on this server`,
       );
     if (!video && track.duration > this.limits.durationSeconds)
-      throw new TrackError("Track exceeds the duration limit");
+      throw new TrackTooLongError(
+        `That track is ${formatClock(track.duration)} long, more than ${formatLimit(this.limits.durationSeconds)}, the limit on this server`,
+      );
   }
 
   /** The longest a track may run, given the mode it is prepared in. */
@@ -3447,7 +3567,7 @@ function option(label: string, value: string) {
   };
 }
 
-function parseHttpUrl(input: string) {
+export function parseHttpUrl(input: string) {
   try {
     const url = new URL(input.trim());
     return url.protocol === "http:" || url.protocol === "https:"

@@ -132,10 +132,12 @@ function openRouterModel() {
 // The tools match the mode the session is in, as the Slack controls do: video
 // mode has Jump to and captions, and no music settings.
 const addSchema = z.object({
-  reference: z
-    .string()
+  references: z
+    .array(z.string().min(1))
     .min(1)
-    .describe("Reference value from search_tracks, or a media URL"),
+    .describe(
+      "References from search_tracks, or media URLs, in the order to queue them",
+    ),
   withVideoMode: z
     .boolean()
     .optional()
@@ -235,9 +237,11 @@ export function agentTools(coordinator: Coordinator, userId: string) {
       (signal) => coordinator.agentStatus(userId, signal),
     ),
     search_tracks: tool({
-      description: video
-        ? "Search YouTube (and resolve media URLs) for videos. Use the returned reference values with add_tracks."
-        : "Search YouTube Music (and resolve media URLs) for songs, albums, or playlists. Use the returned reference values with add_tracks. Results are songs; links can be videos.",
+      description: `${
+        video
+          ? "Search YouTube (and resolve media URLs) for videos."
+          : "Search YouTube Music (and resolve media URLs) for songs and albums. Results are songs; links can be videos."
+      } Each result has its kind, title, artist and duration where known, and a reference to pass to add_tracks. Results too long for this server are left out.`,
       inputSchema: z.object({
         query: z
           .string()
@@ -245,19 +249,19 @@ export function agentTools(coordinator: Coordinator, userId: string) {
           .describe("Song, artist, album, playlist name, or media URL"),
       }),
       execute: async ({ query }, { abortSignal }) =>
-        coordinator.agentSearch(userId, query, abortSignal),
+        coordinator.agentSearchTracks(userId, query, abortSignal),
     }),
     add_tracks: tool({
-      description: video
-        ? "Add a search result or media URL reference to the queue. Prefer a reference from search_tracks."
-        : "Add a search result or media URL reference to the queue. Prefer a reference from search_tracks. A video link plays as audio unless withVideoMode is set.",
+      description: `Add one or more search results or media URLs to the queue, in the order given. Prefer references from search_tracks. If some can't be added, the rest still are, and failed says why for each.${
+        video ? "" : " A video link plays as audio unless withVideoMode is set."
+      }`,
       inputSchema: video
         ? (addSchema.omit({
             withVideoMode: true,
           }) as unknown as typeof addSchema)
         : addSchema,
-      execute: async ({ reference, withVideoMode }, { abortSignal }) =>
-        coordinator.agentAdd(userId, reference, abortSignal, {
+      execute: async ({ references, withVideoMode }, { abortSignal }) =>
+        coordinator.agentAdd(userId, references, abortSignal, {
           withVideoMode,
         }),
     }),
@@ -384,9 +388,15 @@ export function isAgentBusy(userId: string) {
 type AgentGeneration = {
   readonly text?: string;
   readonly steps: ReadonlyArray<{
-    readonly toolResults: ReadonlyArray<{ readonly output: unknown }>;
+    readonly toolResults: ReadonlyArray<{
+      readonly toolName?: string;
+      readonly output: unknown;
+    }>;
   }>;
 };
+
+// Tools that only look, so their working doesn't mean anything was done.
+const lookingTools = new Set(["get_status", "search_tracks"]);
 
 function isFailedToolOutcome(
   output: unknown,
@@ -400,22 +410,40 @@ function isFailedToolOutcome(
   );
 }
 
+function isWorkingToolOutcome(output: unknown) {
+  return (
+    typeof output === "object" &&
+    output !== null &&
+    "ok" in output &&
+    output.ok === true
+  );
+}
+
+/**
+ * What to tell the user, and whether it worked. When something changed, the
+ * agent's own reply says what, even if a step on the way failed and it tried
+ * again. When nothing did, the last error is shown as the tools gave it, so
+ * a reply can't claim a change that never happened.
+ */
 export function agentCommandResult(result: AgentGeneration) {
-  const failedToolOutcome = result.steps
-    .flatMap((step) => step.toolResults)
+  const toolResults = result.steps.flatMap((step) => step.toolResults);
+  const failure = toolResults
     .map((toolResult) => toolResult.output)
-    .find(isFailedToolOutcome);
-  if (failedToolOutcome) {
-    const error = failedToolOutcome.error;
-    return {
-      ok: false as const,
-      text:
-        typeof error === "string" && error.trim()
-          ? error
-          : "I couldn't complete that request. Try again in a moment.",
-    };
-  }
-  return { ok: true as const, text: result.text?.trim() || "Done." };
+    .findLast(isFailedToolOutcome);
+  const reply = result.text?.trim();
+  if (!failure) return { ok: true as const, text: reply || "Done." };
+  const error =
+    typeof failure.error === "string" && failure.error.trim()
+      ? failure.error
+      : "I couldn't complete that request. Try again in a moment.";
+  const changed = toolResults.some(
+    (toolResult) =>
+      !lookingTools.has(toolResult.toolName ?? "") &&
+      isWorkingToolOutcome(toolResult.output),
+  );
+  return changed
+    ? { ok: true as const, text: reply || error }
+    : { ok: false as const, text: error };
 }
 
 export async function runAgentCommand(options: {
@@ -479,7 +507,9 @@ export async function runAgentCommand(options: {
       instructions: `You are HuddleFM, a Slack huddle music bot assistant.
 The user @mentioned you in the huddle thread (player controls may live in a companion channel). Help them control this listening session. Reply briefly; your reply is shown privately to them.
 Use tools for any playback, queue, search, settings, or session scrobbling change. Respect tool errors about permissions — the user only has the same access as the Slack UI buttons.
-Be concise. After taking actions, briefly confirm what changed. Do not invent track ids; search or read status first. Session scrobbling only works after the user has connected Last.fm or ListenBrainz in Settings.
+Be concise. After taking actions, briefly confirm what changed. Do not invent track ids; search or read status first.
+For a vague request like a genre, mood or vibe ("lofi", "something chill"), add a few fitting songs rather than long mixes or streams, in one add_tracks call.
+If an add fails, read the error and try another result that fits instead of giving up. In your reply, say what was added and what wasn't, and why. Session scrobbling only works after the user has connected Last.fm or ListenBrainz in Settings.
 Do not use emojis.
 ${
   options.coordinator.videoMode
