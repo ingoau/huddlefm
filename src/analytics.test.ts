@@ -13,8 +13,12 @@ function fakeClient() {
     capture(event) {
       events.push(event);
     },
-    captureException(error, distinctId, properties) {
-      exceptions.push({ error, distinctId, properties });
+    captureException(error, options) {
+      exceptions.push({
+        error,
+        distinctId: options?.distinctId,
+        properties: options?.properties,
+      });
     },
     setPersonProperties(message) {
       people.push(message);

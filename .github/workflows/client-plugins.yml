@@ -19,8 +19,8 @@ on:
 env:
   # The Taut and Slick commits the plugins are checked and built against.
   # Bump one to pick up changes to that mod's plugin API or bundler.
-  TAUT_REF: d36f37b2929ce26106f97ce94c460de17269b6da
-  SLICK_REF: 22f132927ae5dcde4a52164234aa50210780ed26
+  TAUT_REF: 21815f59cef56dc975056dc4df8cbb7070e304c1
+  SLICK_REF: cdac26c2108e6e766bb5e3734456a8e36926776f
 
 jobs:
   taut:
@@ -29,8 +29,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: jeremy46231/taut
           ref: ${{ env.TAUT_REF }}
@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: taut/package-lock.json
       - run: npm ci --no-audit --no-fund
@@ -70,8 +70,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: 3kh0/slick
           ref: ${{ env.SLICK_REF }}
@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
         working-directory: slick
@@ -116,11 +116,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 27
       # build.sh fetches Morphe, Kotlin, R8 and the Android platform at fixed,
       # checksummed versions, the same as Slick Android's build
       - run: bash clients/morphe/build.sh
