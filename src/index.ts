@@ -1,4 +1,7 @@
-import { rm } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { createConnection, createServer as createNetServer } from "node:net";
+import { join as joinPath } from "node:path";
 import {
   capture as captureAnalytics,
   captureAudit,
@@ -28,6 +31,17 @@ import { controlDenied } from "./local-control.ts";
 import { flushLogs, logger } from "./logger.ts";
 import { LyricsCatalog } from "./lyrics.ts";
 import {
+  MediaHostClient,
+  MediaHostUnavailableError,
+  pipeSockets,
+} from "./media-host/client.ts";
+import {
+  appSocketName,
+  proxySocketName,
+  mediaCodeHash,
+  type HostedSession,
+} from "./media-host/protocol.ts";
+import {
   NativeMediaSession,
   type MediaMessage,
 } from "./native-media/session.ts";
@@ -39,6 +53,7 @@ import {
   roomOwnsThread,
   verifySlackIdentity,
   type ChimeBootstrap,
+  type JoinedHuddle,
 } from "./slack-huddle.ts";
 import {
   integrationReply,
@@ -56,6 +71,9 @@ import { WorkspaceAdmins } from "./workspace-admins.ts";
 import { openPersonalSettingsAction, UserSettings } from "./user-settings.ts";
 
 const resumeTtlMs = 3 * 60_000;
+// Media on a media host plays on through a restart for as long as the host
+// waits for the app (MEDIA_HOST_ORPHAN_MINUTES, 10 by default).
+const hostedResumeTtlMs = 10 * 60_000;
 const log = logger.child({ component: "app" });
 process.on("uncaughtExceptionMonitor", (err) => {
   log.fatal({ event: "uncaught_exception", err }, "Uncaught exception");
@@ -111,7 +129,81 @@ store.pruneListeningMemory(
 );
 const scrobbling = new ScrobbleDispatcher(store, config);
 scrobbling.start();
-const saved = store.resumableSessions(Date.now(), resumeTtlMs);
+// With a media host, the media of the sessions that were playing when the
+// app went down may still be playing there, to be attached to again.
+const mediaHost = config.mediaHostDir
+  ? new MediaHostClient(config.mediaHostDir, config.port, () => {
+      // Streams go through the app's public network proxy, which the media
+      // host reaches through proxySocket.
+      try {
+        const port = Number(new URL(catalog.streamProxy).port) || undefined;
+        if (port) serveProxySocket(port);
+        return port;
+      } catch {
+        return undefined;
+      }
+    })
+  : undefined;
+const hosted = new Map<string, HostedSession>();
+// Until the host has said what it runs, no session is restored: rejoining
+// would put the bot in beside its own music.
+let hostedListed = !mediaHost;
+let hostedListing: Promise<HostedSession[]> | undefined;
+
+/** Reads what the media host runs into `hosted`; returns the untagged. */
+function listHosted(waitMs: number) {
+  hostedListing ??= (async () => {
+    const listed = await mediaHost!.waitForList(waitMs);
+    const appCode = await mediaCodeHash();
+    const stray: HostedSession[] = [];
+    for (const session of listed.sessions)
+      if (session.tag && !hosted.has(session.tag.owner))
+        hosted.set(session.tag.owner, session);
+      else stray.push(session);
+    hostedListed = true;
+    log.info(
+      {
+        event: "media_host_connected",
+        sessions: listed.sessions.length,
+        hostCode: listed.code,
+        appCode,
+      },
+      "Media host connected",
+    );
+    if (listed.code !== appCode)
+      log.warn(
+        { event: "media_host_outdated", hostCode: listed.code, appCode },
+        "The media host runs other media code than this image; update it when no sessions are active",
+      );
+    return stray;
+  })().finally(() => {
+    hostedListing = undefined;
+  });
+  return hostedListing;
+}
+
+const strayHosted: HostedSession[] = [];
+if (mediaHost)
+  try {
+    strayHosted.push(...(await listHosted(15_000)));
+  } catch (error) {
+    log.error(
+      { event: "media_host_unavailable", err: error },
+      "Could not reach the media host; sessions are restored once it answers",
+    );
+  }
+const saved = store.resumableSessions(
+  Date.now(),
+  resumeTtlMs,
+  new Set(hosted.keys()),
+);
+// Media no saved session is waiting for leaves its huddle.
+for (const [owner, session] of hosted)
+  if (!saved.sessions.some((resumable) => resumable.id === owner)) {
+    hosted.delete(owner);
+    strayHosted.push(session);
+  }
+for (const session of strayHosted) void closeHosted(session.sessionId);
 log.info(
   {
     event: "resumable_sessions_loaded",
@@ -311,6 +403,12 @@ type Runtime = {
   media: NativeMediaSession;
   coordinator?: Coordinator;
   mediaState?: { type: string; details?: unknown };
+  /** What media attached again after a restart said before its session resumed. */
+  held?: MediaMessage[];
+  /** Its media host stopped; see mediaHostLost. */
+  hostLost?: boolean;
+  /** Its coordinator is still starting or resuming. */
+  starting?: boolean;
   joinGate?: Gate;
   leaveGate?: Gate;
 };
@@ -481,6 +579,88 @@ function runtimeForToken(token: string) {
 
 function notFound() {
   return new Response("Not found", { status: 404 });
+}
+
+let proxySocketServer: ReturnType<typeof createNetServer> | undefined;
+
+/** Passes the media host's connections on to the public network proxy. */
+function serveProxySocket(port: number) {
+  if (proxySocketServer || !config.mediaHostDir) return;
+  const path = joinPath(config.mediaHostDir, proxySocketName);
+  rmSync(path, { force: true });
+  proxySocketServer = createNetServer((connection) =>
+    pipeSockets(connection, createConnection({ host: "127.0.0.1", port })),
+  );
+  proxySocketServer.on("error", (error) =>
+    log.error(
+      { event: "proxy_socket_failed", err: error },
+      "Could not serve the network proxy to the media host",
+    ),
+  );
+  proxySocketServer.listen(path);
+}
+
+function closeHosted(sessionId: string) {
+  return mediaHost?.closeSession(sessionId).catch((error) =>
+    log.warn(
+      {
+        event: "media_host_close_failed",
+        mediaSessionId: sessionId,
+        err: error,
+      },
+      "Could not end a media process on the media host",
+    ),
+  );
+}
+
+/** A saved session's huddle, for media attached to again after a restart. */
+function savedRoom(
+  saved: SavedSession,
+  bootstrap: ChimeBootstrap,
+  participantIds: string[],
+): JoinedHuddle {
+  return {
+    huddleCallId: saved.callId,
+    huddleId: saved.huddleId,
+    huddleCreatorId: saved.creatorId,
+    participantIds,
+    uiChannelId: saved.channelId,
+    uiThreadTs: saved.threadTs,
+    ...(saved.sourceChannelId
+      ? { sourceChannelId: saved.sourceChannelId }
+      : {}),
+    ...(saved.huddleThreadTs ? { huddleThreadTs: saved.huddleThreadTs } : {}),
+    ...(saved.companionChannelId
+      ? { companionChannelId: saved.companionChannelId }
+      : {}),
+    chimeMeeting: bootstrap.meeting,
+    chimeAttendee: bootstrap.attendee,
+  };
+}
+
+/** Attaches to media still playing on the media host; undefined when gone. */
+async function attachHosted(channelId: string, hostedSession: HostedSession) {
+  const runtime: Runtime = {
+    sourceChannelId: channelId,
+    callId: "",
+    bootstrap: hostedSession.bootstrap,
+    media: createMediaSession(() => runtime),
+    held: [],
+  };
+  const attached = await runtime.media
+    .attach(runtime.bootstrap.sessionId)
+    .catch((error) => {
+      log.warn(
+        {
+          event: "media_attach_failed",
+          mediaSessionId: runtime.bootstrap.sessionId,
+          err: error,
+        },
+        "Could not attach to media on the media host",
+      );
+      return false;
+    });
+  if (attached) return runtime;
 }
 
 async function discardRuntime(runtime: Runtime) {
@@ -695,6 +875,8 @@ async function joinHuddle(
   restored?: SavedSession,
   resumeActorId?: string,
   autoJoined = false,
+  // Media for the restored session that played on, attached to again.
+  reattach?: { runtime: Runtime; participantIds: string[] },
 ) {
   if (shuttingDown) throw new Error("HuddleFM is shutting down");
   if (
@@ -744,12 +926,14 @@ async function joinHuddle(
       // Only an invitation has anything to decline.
       if (callId && inviteFreeWilly)
         await slackHuddle.decline(channelId, callId).catch(() => {});
-      await slackApp
-        .dm(
-          inviterUserId,
-          `I couldn’t prepare a controls channel, so I didn’t join the huddle: ${safeError(error)}`,
-        )
-        .catch(() => {});
+      // A restore is tried again, and says so itself if it gives up.
+      if (!restored)
+        await slackApp
+          .dm(
+            inviterUserId,
+            `I couldn’t prepare a controls channel, so I didn’t join the huddle: ${safeError(error)}`,
+          )
+          .catch(() => {});
       log.warn(
         {
           event: "controls_channel_prepare_failed",
@@ -766,71 +950,99 @@ async function joinHuddle(
       });
       return { declined: true };
     }
-    const joined =
-      callId && inviteFreeWilly
-        ? await slackHuddle.joinInvited(channelId, callId, inviteFreeWilly)
-        : await slackHuddle.join(channelId);
-    // Joining by channel takes whatever huddle is there now, which may not
-    // be the one asked for if it ended in the meantime.
-    if (callId && joined.huddleCallId !== callId)
-      throw new Error("The huddle ended before HuddleFM could join it");
-    const huddleThreadTs = joined.uiThreadTs;
-    preparedParticipantIds = [inviterUserId, ...joined.participantIds].filter(
-      (userId) => !config.excludedUserIds.has(userId),
-    );
-    if (companionChannelId) {
-      await companions.activate(companionChannelId, preparedParticipantIds);
-      joined.uiChannelId = companionChannelId;
-      joined.uiThreadTs = "";
-      joined.companionChannelId = companionChannelId;
-    }
-    joined.sourceChannelId = channelId;
-    joined.huddleThreadTs = huddleThreadTs;
-    if (runtimeForCall(joined.huddleCallId))
-      throw new Error("HuddleFM is already active in this huddle");
-    const bootstrap = {
-      sessionId: crypto.randomUUID(),
-      meeting: joined.chimeMeeting,
-      attendee: joined.chimeAttendee,
-      initialVolume: restored?.volume ?? config.initialVolume,
-      duckingMode: restored?.duckingMode ?? config.duckingMode,
-      lyricsOffsetMs: config.lyricsOffsetMs,
-      bridgeToken: crypto.randomUUID(),
-      video: {
-        maxHeight: config.video.maxHeight,
-        maxFps: config.video.maxFps,
-      },
-    };
-    runtime = {
-      sourceChannelId: channelId,
-      callId: joined.huddleCallId,
-      bootstrap,
-      media: createMediaSession(() => runtime),
-    };
-    runtimes.set(bootstrap.sessionId, runtime);
-    log.debug(
-      {
-        event: "runtime_created",
-        mediaSessionId: bootstrap.sessionId,
-        channelId,
-        callId: joined.huddleCallId,
-      },
-      "Media runtime created",
-    );
-    try {
-      await joinMedia(runtime);
+    const reattached = restored ? reattach?.runtime : undefined;
+    let joined: JoinedHuddle;
+    if (reattached && restored && reattach) {
+      runtime = reattached;
+      runtimes.set(runtime.bootstrap.sessionId, runtime);
+      joined = savedRoom(restored, runtime.bootstrap, reattach.participantIds);
+      runtime.callId = joined.huddleCallId;
+      joined.sourceChannelId ??= channelId;
+      preparedParticipantIds = [inviterUserId, ...joined.participantIds].filter(
+        (userId) => !config.excludedUserIds.has(userId),
+      );
+      if (companionChannelId) {
+        await companions.activate(companionChannelId, preparedParticipantIds);
+        joined.uiChannelId = companionChannelId;
+        joined.uiThreadTs = "";
+        joined.companionChannelId = companionChannelId;
+      }
       log.info(
         {
-          event: "media_joined",
-          mediaSessionId: bootstrap.sessionId,
-          durationMs: Date.now() - startedAt,
+          event: "media_reattached",
+          mediaSessionId: runtime.bootstrap.sessionId,
+          sessionId: restored.id,
         },
-        "Media joined Chime",
+        "Attached to media that played on through the restart",
       );
-    } catch (error) {
-      await discardRuntime(runtime);
-      throw error;
+    } else {
+      joined =
+        callId && inviteFreeWilly
+          ? await slackHuddle.joinInvited(channelId, callId, inviteFreeWilly)
+          : await slackHuddle.join(channelId);
+      // Joining by channel takes whatever huddle is there now, which may not
+      // be the one asked for if it ended in the meantime.
+      if (callId && joined.huddleCallId !== callId)
+        throw new Error("The huddle ended before HuddleFM could join it");
+      const huddleThreadTs = joined.uiThreadTs;
+      preparedParticipantIds = [inviterUserId, ...joined.participantIds].filter(
+        (userId) => !config.excludedUserIds.has(userId),
+      );
+      if (companionChannelId) {
+        await companions.activate(companionChannelId, preparedParticipantIds);
+        joined.uiChannelId = companionChannelId;
+        joined.uiThreadTs = "";
+        joined.companionChannelId = companionChannelId;
+      }
+      joined.sourceChannelId = channelId;
+      joined.huddleThreadTs = huddleThreadTs;
+      if (runtimeForCall(joined.huddleCallId))
+        throw new Error("HuddleFM is already active in this huddle");
+      const bootstrap = {
+        sessionId: crypto.randomUUID(),
+        meeting: joined.chimeMeeting,
+        attendee: joined.chimeAttendee,
+        initialVolume: restored?.volume ?? config.initialVolume,
+        duckingMode: restored?.duckingMode ?? config.duckingMode,
+        lyricsOffsetMs: config.lyricsOffsetMs,
+        bridgeToken: crypto.randomUUID(),
+        video: {
+          maxHeight: config.video.maxHeight,
+          maxFps: config.video.maxFps,
+        },
+      };
+      runtime = {
+        sourceChannelId: channelId,
+        callId: joined.huddleCallId,
+        bootstrap,
+        media: createMediaSession(() => runtime),
+      };
+      runtimes.set(bootstrap.sessionId, runtime);
+      log.debug(
+        {
+          event: "runtime_created",
+          mediaSessionId: bootstrap.sessionId,
+          channelId,
+          callId: joined.huddleCallId,
+        },
+        "Media runtime created",
+      );
+      try {
+        await joinMedia(runtime);
+        log.info(
+          {
+            event: "media_joined",
+            mediaSessionId: bootstrap.sessionId,
+            durationMs: Date.now() - startedAt,
+          },
+          "Media joined Chime",
+        );
+      } catch (error) {
+        await discardRuntime(runtime);
+        throw error;
+      }
     }
+    const bootstrap = runtime.bootstrap;
     const coordinator = (runtime.coordinator = new Coordinator(
       joined,
       inviterUserId,
@@ -844,6 +1056,8 @@ async function joinHuddle(
       bootstrap.bridgeToken,
       (message) => void runtime?.media.send(message),
       async () => {
+        // Media that is gone has nothing to say on its way out.
+        if (!runtime!.media.connected) return discardRuntime(runtime!);
         const gate = (runtime!.leaveGate = Promise.withResolvers<void>());
         const timer = setTimeout(gate.resolve, 5_000);
         try {
@@ -879,9 +1093,25 @@ async function joinHuddle(
       jellyfin,
     ));
     coordinator.autoJoined = autoJoined;
+    runtime.media.tag({ owner: coordinator.id });
+    // A media host lost meanwhile is dealt with once this is done.
+    runtime.starting = true;
     try {
-      if (restored) await coordinator.resume(resumeActorId);
+      if (reattached) {
+        await coordinator.resume(resumeActorId, true);
+        // What the media did while the app was down, then where it is now.
+        const held = runtime.held ?? [];
+        runtime.held = undefined;
+        for (const message of held) handleMediaMessage(runtime, message);
+        void coordinator.requestMediaStatus();
+      } else if (restored) await coordinator.resume(resumeActorId);
       else await coordinator.start();
+      runtime.starting = false;
+      // The media host stopped while the session was starting.
+      if (runtime.hostLost) {
+        runtime.hostLost = false;
+        void mediaHostLost(runtime);
+      }
       store.setSessionParticipants(
         coordinator.id,
         coordinator.participantIds(),
@@ -891,7 +1121,12 @@ async function joinHuddle(
         properties: { mediaSessionId: bootstrap.sessionId },
       });
     } catch (error) {
-      await discardRuntime(runtime);
+      runtime.starting = false;
+      // Media attached to again stays on the media host for the next attempt.
+      if (reattached) {
+        runtimes.delete(runtime.bootstrap.sessionId);
+        await runtime.media.detach();
+      } else await discardRuntime(runtime);
       throw error;
     }
     log.info(
@@ -960,12 +1195,31 @@ async function joinHuddle(
 }
 
 async function restoreSession(saved: SavedSession) {
+  // Throws MediaHostUnavailableError while the host is restarting.
+  if (mediaHost && hostedListed) await mediaHost.list();
+  if (!hostedListed) {
+    // Throws while the host is still unreachable, so this is tried again.
+    const stray = await listHosted(2_000);
+    for (const [owner, session] of hosted)
+      if (!pendingRestores.has(owner)) {
+        hosted.delete(owner);
+        stray.push(session);
+      }
+    for (const session of stray) void closeHosted(session.sessionId);
+  }
+  // Media that played on through the restart, on the media host.
+  let hostedSession = hosted.get(saved.id);
   const abandon = async (event: string, analytics: string, message: string) => {
+    if (hostedSession) {
+      hosted.delete(saved.id);
+      await closeHosted(hostedSession.sessionId);
+    }
     await abandonSession(saved.id);
+    await endSavedPlayer(saved);
     log.info({ event, sessionId: saved.id }, message);
     captureAnalytics(analytics, { sessionId: saved.id });
   };
-  if (Date.now() >= saved.resumeUntil)
+  if (!hostedSession && Date.now() >= saved.resumeUntil)
     return abandon(
       "restore_expired",
       "session.restore_expired",
@@ -978,19 +1232,129 @@ async function restoreSession(saved: SavedSession) {
       "session.restore_huddle_ended",
       "Expired session because its huddle ended",
     );
-  await joinHuddle(
-    saved.sourceChannelId ?? saved.channelId,
-    saved.hostId ?? saved.creatorId,
-    room.callId,
-    undefined,
-    saved,
-  );
-  pendingRestores.delete(saved.id);
+  // Another huddle in the same place: the media is in one that ended.
+  if (hostedSession && room.callId !== saved.callId) {
+    hosted.delete(saved.id);
+    await closeHosted(hostedSession.sessionId);
+    hostedSession = undefined;
+  }
+  const reattached = hostedSession
+    ? await attachHosted(
+        saved.sourceChannelId ?? saved.channelId,
+        hostedSession,
+      )
+    : undefined;
+  if (hostedSession && !reattached) {
+    // Media that could not be attached to must not play on beside the new.
+    hosted.delete(saved.id);
+    await closeHosted(hostedSession.sessionId);
+    // Only media still playing kept the session past its deadline.
+    if (Date.now() >= saved.resumeUntil)
+      return abandon(
+        "restore_expired",
+        "session.restore_expired",
+        "Expired interrupted session",
+      );
+  }
+  try {
+    const result = await joinHuddle(
+      saved.sourceChannelId ?? saved.channelId,
+      saved.hostId ?? saved.creatorId,
+      room.callId,
+      undefined,
+      saved,
+      undefined,
+      false,
+      reattached
+        ? { runtime: reattached, participantIds: room.participantIds }
+        : undefined,
+    );
+    // Counted as a failed attempt, so retrying or giving up ends it properly.
+    if ("declined" in result)
+      throw new Error("Could not prepare the session's controls channel");
+  } catch (error) {
+    // Media attached to again stays on the media host for the next attempt.
+    if (reattached?.held) {
+      const id = reattached.bootstrap.sessionId;
+      if (runtimes.get(id) === reattached) runtimes.delete(id);
+      await reattached.media.detach();
+    }
+    throw error;
+  }
+  hosted.delete(saved.id);
+  // A media host lost as it finished queued the session again.
+  if (pendingRestores.get(saved.id) === saved) pendingRestores.delete(saved.id);
   log.info(
     { event: "restore_completed", sessionId: saved.id },
     "Interrupted session restored",
   );
   captureAnalytics("session.restore_completed", { sessionId: saved.id });
+}
+
+// The player of a session that could not be restored, which would otherwise
+// keep its controls, or say HuddleFM is updating, with nothing behind them.
+async function endSavedPlayer(saved: {
+  id: string;
+  channelId: string;
+  uiTs: string;
+}) {
+  if (!saved.uiTs) return;
+  await slackApp
+    .update(saved.channelId, saved.uiTs, "HuddleFM session ended", [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: "This session ended while HuddleFM was restarting.",
+        },
+      },
+    ])
+    .catch((error) =>
+      log.warn(
+        {
+          event: "ended_player_update_failed",
+          sessionId: saved.id,
+          err: error,
+        },
+        "Could not update the player of a session that ended",
+      ),
+    );
+}
+
+/**
+ * The media host stopped, or crashed, with a session's media: the session is
+ * saved with the usual restart notice and rejoined once a host is back.
+ */
+async function mediaHostLost(runtime: Runtime) {
+  if (runtime.hostLost) return;
+  runtime.hostLost = true;
+  runtime.leaveGate?.resolve();
+  runtime.joinGate?.reject(
+    new MediaHostUnavailableError("The media host stopped"),
+  );
+  const coordinator = runtime.coordinator;
+  // Shutting down saves it anyway, a join under way fails and is retried,
+  // and a session still starting is dealt with once it has.
+  if (shuttingDown || !coordinator || runtime.starting) return;
+  log.warn(
+    {
+      event: "media_host_lost",
+      sessionId: coordinator.id,
+      mediaSessionId: runtime.bootstrap.sessionId,
+    },
+    "The media host stopped; restoring the session once it is back",
+  );
+  const suspended = await coordinator.suspendForRestart(
+    Date.now() + hostedResumeTtlMs,
+  );
+  if (runtimes.get(runtime.bootstrap.sessionId) === runtime)
+    runtimes.delete(runtime.bootstrap.sessionId);
+  if (!suspended || shuttingDown) return;
+  const saved = store.savedSession(coordinator.id);
+  if (!saved) return;
+  restoreFailures.delete(saved.id);
+  pendingRestores.set(saved.id, saved);
+  restoreTimer ??= setInterval(() => void retryRestores(), 5_000);
 }
 
 async function retryRestores() {
@@ -1001,6 +1365,18 @@ async function retryRestores() {
       restoring.add(saved.id);
       const task = restoreSession(saved)
         .catch(async (error) => {
+          // Waiting on the media host, as it restarts, is no failed attempt
+          // until the session's time is up.
+          if (
+            error instanceof MediaHostUnavailableError &&
+            Date.now() < saved.resumeUntil
+          ) {
+            log.info(
+              { event: "restore_waiting_for_media_host", sessionId: saved.id },
+              "Waiting for the media host to restore a session",
+            );
+            return;
+          }
           const failures = (restoreFailures.get(saved.id) ?? 0) + 1;
           restoreFailures.set(saved.id, failures);
           log.warn(
@@ -1014,7 +1390,13 @@ async function retryRestores() {
           );
           if (failures < maxRestoreAttempts) return;
           pendingRestores.delete(saved.id);
+          const hostedSession = hosted.get(saved.id);
+          if (hostedSession) {
+            hosted.delete(saved.id);
+            await closeHosted(hostedSession.sessionId);
+          }
           await abandonSession(saved.id);
+          await endSavedPlayer(saved);
           log.error(
             { event: "restore_abandoned", sessionId: saved.id, err: error },
             "Gave up restoring interrupted session",
@@ -1478,6 +1860,44 @@ async function autoJoinHuddle(
   );
 }
 
+/** The audio, stream and artwork routes the media processes fetch. */
+async function mediaRoutes(
+  request: Request,
+  server: { timeout(request: Request, seconds: number): void },
+) {
+  const url = new URL(request.url);
+  const token = url.searchParams.get("token") ?? "";
+  const runtime = runtimeForToken(token);
+  if (url.pathname.startsWith("/audio/")) {
+    const path = runtime?.coordinator?.audioPath(url.pathname.slice(7), token);
+    return path && (await Bun.file(path).exists())
+      ? fileResponse(Bun.file(path), request, { "cache-control": "no-store" })
+      : notFound();
+  }
+  if (url.pathname.startsWith("/stream/")) {
+    const stream = url.pathname.slice(8);
+    // ffmpeg stops reading for a while once it is far enough ahead, which
+    // is not a dead connection; nothing else is let off the timeout.
+    if (relay.has(stream)) server.timeout(request, 0);
+    return relay.handle(request, stream);
+  }
+  if (url.pathname.startsWith("/artwork/")) {
+    const path = runtime?.coordinator?.artworkPath(
+      url.pathname.slice(9),
+      token,
+    );
+    return path && (await Bun.file(path).exists())
+      ? new Response(Bun.file(path), {
+          headers: {
+            "cache-control": "no-store",
+            "content-type": "image/jpeg",
+          },
+        })
+      : notFound();
+  }
+  return notFound();
+}
+
 const server = Bun.serve({
   hostname: config.bindAddress,
   port: config.port,
@@ -1592,43 +2012,28 @@ const server = Bun.serve({
       },
     },
   },
-  async fetch(request, server) {
-    const url = new URL(request.url);
-    const token = url.searchParams.get("token") ?? "";
-    const runtime = runtimeForToken(token);
-    if (url.pathname.startsWith("/audio/")) {
-      const path = runtime?.coordinator?.audioPath(
-        url.pathname.slice(7),
-        token,
-      );
-      return path && (await Bun.file(path).exists())
-        ? fileResponse(Bun.file(path), request, { "cache-control": "no-store" })
-        : notFound();
-    }
-    if (url.pathname.startsWith("/stream/")) {
-      const stream = url.pathname.slice(8);
-      // ffmpeg stops reading for a while once it is far enough ahead, which
-      // is not a dead connection; nothing else is let off the timeout.
-      if (relay.has(stream)) server.timeout(request, 0);
-      return relay.handle(request, stream);
-    }
-    if (url.pathname.startsWith("/artwork/")) {
-      const path = runtime?.coordinator?.artworkPath(
-        url.pathname.slice(9),
-        token,
-      );
-      return path && (await Bun.file(path).exists())
-        ? new Response(Bun.file(path), {
-            headers: {
-              "cache-control": "no-store",
-              "content-type": "image/jpeg",
-            },
-          })
-        : notFound();
-    }
-    return notFound();
-  },
+  fetch: mediaRoutes,
 });
+// A media host's processes reach the media routes through this socket, which
+// the host serves on its own loopback.
+const appSocket = config.mediaHostDir
+  ? joinPath(config.mediaHostDir, appSocketName)
+  : undefined;
+if (appSocket) {
+  await mkdir(config.mediaHostDir!, { recursive: true });
+  await rm(appSocket, { force: true });
+}
+// A stream's reader stops for a while once it is far enough ahead, and the
+// per-request timeout does not reach a Unix socket's requests, so it has no
+// idle timeout. Bun's types leave idleTimeout out for Unix sockets, but it
+// applies.
+const mediaServer = appSocket
+  ? Bun.serve({
+      unix: appSocket,
+      fetch: mediaRoutes,
+      ...({ idleTimeout: 0 } as object),
+    })
+  : undefined;
 
 /** The media process for a new runtime, which reports through handleMediaMessage. */
 function createMediaSession(current: () => Runtime | undefined) {
@@ -1644,11 +2049,20 @@ function createMediaSession(current: () => Runtime | undefined) {
         runtime.bootstrap.bridgeToken,
       );
     },
+    mediaHost,
   );
 }
 
 /** Handles an event from a runtime's media backend, whichever it is. */
 function handleMediaMessage(runtime: Runtime, message: MediaMessage) {
+  if (message.type === "media_host_lost") {
+    void mediaHostLost(runtime);
+    return;
+  }
+  if (runtime.held) {
+    runtime.held.push(message);
+    return;
+  }
   const ownSession = message.sessionId === runtime.bootstrap.sessionId;
   // Client mods' messages say nothing about the media connection.
   if (message.type === "data_message") {
@@ -1733,6 +2147,7 @@ companions.start();
 for (const sessionId of saved.expiredIds) {
   companions.abandonSession(sessionId);
 }
+for (const player of saved.expiredPlayers) void endSavedPlayer(player);
 started.resolve();
 // Huddle member events ride the private realtime gateway, which drops them
 // whenever its socket cycles, so periodically and after every reconnect the
@@ -1989,7 +2404,7 @@ for (const session of store.restorableSessions())
 for (const session of saved.sessions) pendingRestores.set(session.id, session);
 await retryRestores();
 if (pendingRestores.size)
-  restoreTimer = setInterval(() => void retryRestores(), 5_000);
+  restoreTimer ??= setInterval(() => void retryRestores(), 5_000);
 log.info(
   {
     event: "ready",
@@ -2067,17 +2482,34 @@ async function shutdownSteps() {
   await canvasUpdate;
   log.debug({ event: "shutdown_restore_wait" }, "Waiting for session restores");
   await Promise.allSettled([...restoreWork]);
-  const resumeUntil = Date.now() + resumeTtlMs;
+  const resumeUntil =
+    Date.now() + (mediaHost ? hostedResumeTtlMs : resumeTtlMs);
   log.info(
-    { event: "shutdown_suspending_sessions", activeSessions: runtimes.size },
+    {
+      event: "shutdown_suspending_sessions",
+      activeSessions: runtimes.size,
+      detaching: Boolean(mediaHost),
+    },
     "Suspending active sessions",
   );
   await Promise.allSettled(
-    [...runtimes.values()].map(
-      (runtime) =>
-        runtime.coordinator?.suspendForRestart(resumeUntil) ??
-        runtime.media.close(),
-    ),
+    [...runtimes.values()].map(async (runtime) => {
+      const coordinator = runtime.coordinator;
+      if (!coordinator) return runtime.media.close();
+      // On a media host the music plays on, and this app attaches to it
+      // again once it is back.
+      // Media whose host went is restored by rejoining instead.
+      const detach = runtime.media.hosted && runtime.media.connected;
+      // The host keeps what the media says from now on for the next app.
+      if (detach) runtime.media.hold();
+      const suspended = await coordinator.suspendForRestart(
+        resumeUntil,
+        detach,
+      );
+      if (!detach) return;
+      if (suspended) await runtime.media.detach();
+      else await runtime.media.close();
+    }),
   );
   // Suspended sessions are no longer active, so this clears them from the
   // canvas rather than leaving them listed as playing while the bot is down.
@@ -2088,6 +2520,7 @@ async function shutdownSteps() {
   }
   log.debug({ event: "shutdown_server" }, "Stopping server");
   server.stop();
+  mediaServer?.stop();
   log.debug({ event: "shutdown_slack_app" }, "Stopping Slack app");
   await slackApp.stop();
   log.debug(

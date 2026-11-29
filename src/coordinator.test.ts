@@ -12,7 +12,7 @@ import {
   type RoomSkip,
   type SavedSession,
 } from "./store.ts";
-import type { TrackCatalog } from "./tracks.ts";
+import { TrackError, type TrackCatalog } from "./tracks.ts";
 import { ScrobbleDispatcher } from "./scrobbling.ts";
 import { parseIntegrationActionValue } from "./integration.ts";
 import { addedBy, parseLikeValue } from "./coordinator-ui.ts";
@@ -200,6 +200,9 @@ function setup(
   const lyrics =
     lyricsOverride ??
     ({ get: async () => undefined } as unknown as LyricsCatalog);
+  // Autoplay checks the picks a search found; most fakes have none to refuse.
+  if (!("checkPlayable" in tracks))
+    Object.assign(tracks, { checkPlayable: async () => {} });
   const coordinator = new Coordinator(
     {
       huddleCallId: "call",
@@ -968,6 +971,110 @@ test("suspends with a restart notice and restores playback", async () => {
     { sessionId: "saved", huddleId: "huddle" },
   ]);
   await second.coordinator.endFromSlack();
+});
+
+function pausedSaved(): SavedSession {
+  return {
+    id: "saved",
+    huddleId: "huddle",
+    callId: "call",
+    channelId: "channel",
+    threadTs: "1.0",
+    uiTs: "player",
+    revision: 2,
+    creatorId: "creator",
+    hostId: "host",
+    state: "paused",
+    volume: 0.4,
+    autoplay: "off",
+    loopMode: "off",
+    transitionMode: "none",
+    displayMode: "lyrics",
+    anchorEnabled: true,
+    playbackSeconds: 42,
+    listenedSeconds: 84,
+    mediaMode: "music",
+    captions: false,
+    watchedSeconds: 0,
+    resumeUntil: 600_000,
+    permissions: ["add"],
+    tracks: [
+      {
+        id: "track",
+        requesterId: "host",
+        sourceInput: "package.json",
+        canonicalUrl: "package.json",
+        sourceId: "source",
+        title: "Track",
+        artist: "Artist",
+        status: "playing",
+        filePath: "package.json",
+      },
+    ],
+  };
+}
+
+test("suspends with the media playing on, and says the player is updating", async () => {
+  const result = setup();
+  await result.coordinator.start();
+  const posts = result.posted.length;
+  expect(await result.coordinator.suspendForRestart(600_000, true)).toBe(true);
+  expect(result.posted.length).toBe(posts);
+  expect(result.media).not.toContainEqual({ type: "leave" });
+  expect(result.suspensions).toEqual([
+    [
+      result.coordinator.id,
+      expect.objectContaining({ state: "ready" }),
+      600_000,
+    ],
+  ]);
+  const player = JSON.stringify(result.updates.at(-1));
+  expect(player).toContain("Updating HuddleFM");
+  expect(player).not.toContain('"type":"actions"');
+});
+
+test("picks up media that played on through a restart without starting it again", async () => {
+  const result = setup(undefined, undefined, pausedSaved());
+  await result.coordinator.resume("restorer", true);
+  expect(result.media).not.toContainEqual(
+    expect.objectContaining({ type: "play" }),
+  );
+  expect(result.media).not.toContainEqual({ type: "seek", seconds: 42 });
+  expect(result.media).not.toContainEqual(
+    expect.objectContaining({ type: "display_mode" }),
+  );
+  await result.coordinator.requestMediaStatus();
+  expect(result.media.slice(-2)).toEqual([
+    { type: "status" },
+    { type: "announce" },
+  ]);
+  // Paused before the restart, but the media says it is playing.
+  await result.coordinator.mediaEvent("status", {
+    entryId: "track",
+    seconds: 50,
+    playing: true,
+  });
+  expect(result.media.at(-1)).toEqual({ type: "pause" });
+  // Only the status asked for is acted on.
+  const sent = result.media.length;
+  await result.coordinator.mediaEvent("status", {
+    entryId: "other",
+    playing: true,
+  });
+  expect(result.media.length).toBe(sent);
+  await result.coordinator.endFromSlack();
+});
+
+test("starts the song again when attached media lost it", async () => {
+  const result = setup(undefined, undefined, pausedSaved());
+  await result.coordinator.resume("restorer", true);
+  await result.coordinator.requestMediaStatus();
+  await result.coordinator.mediaEvent("status", { playing: false });
+  expect(result.media).toContainEqual(
+    expect.objectContaining({ type: "play", entryId: "track" }),
+  );
+  expect(result.media).toContainEqual({ type: "seek", seconds: 42 });
+  await result.coordinator.endFromSlack();
 });
 
 test("a Next click during first-track preparation does not skip it", async () => {
@@ -7943,6 +8050,9 @@ test("settings selects offer an initial option Slack can match", async () => {
 function playSomethingSetup(
   candidates: { sourceId: string; title: string }[],
   popular: () => Promise<{ sourceId: string; title: string }[]>,
+  checkPlayable: (track: {
+    sourceId: string;
+  }) => Promise<void> = async () => {},
 ) {
   const calls: Record<string, unknown>[] = [];
   const catalog = huddleMixCatalog(candidates, calls);
@@ -7960,6 +8070,7 @@ function playSomethingSetup(
       resolveVideoId: async () => {
         throw new Error("play something should use cached metadata");
       },
+      checkPlayable,
       popularTracks: async () =>
         (await popular()).map((track) => ({
           sourceInput: `https://music.youtube.com/watch?v=${track.sourceId}`,
@@ -8033,6 +8144,119 @@ test("Play something turns on huddle mix and plays its pick", async () => {
   expect(test.calls[0]).toMatchObject({ userIds: ["host", "guest"] });
   expect(playSomethingButton(test.updates.at(-1))).toBeFalse();
   expect(test.ephemeral).toEqual([]);
+  await test.coordinator.endFromSlack();
+});
+
+test("autoplay passes over a pick that can't play before queuing it", async () => {
+  const checked: string[] = [];
+  const test = playSomethingSetup(
+    [
+      { sourceId: "restricted1", title: "Restricted" },
+      { sourceId: "playable001", title: "Playable" },
+    ],
+    async () => {
+      throw new Error("the mix had a playable pick, so no fallback");
+    },
+    async (track) => {
+      checked.push(track.sourceId);
+      if (track.sourceId === "restricted1")
+        throw new TrackError("That video is age-restricted");
+    },
+  );
+  await test.coordinator.start();
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => Boolean(Reflect.get(test.coordinator, "current")));
+  expect(Reflect.get(test.coordinator, "current")).toMatchObject({
+    sourceId: "playable001",
+    automatic: true,
+  });
+  expect(checked).toEqual(["restricted1", "playable001"]);
+  const events = test.audit.map((value) => (value as unknown[])[0]);
+  // Nobody saw the refused pick, so it was never queued or failed.
+  expect(
+    events.filter((event) => event === "track.autoplay_added"),
+  ).toHaveLength(1);
+  expect(events).not.toContain("track.failed");
+  expect(test.audit).toContainEqual([
+    "autoplay.candidate_rejected",
+    undefined,
+    expect.objectContaining({
+      sourceId: "restricted1",
+      autoplayMode: "huddle",
+      reason: "That video is age-restricted",
+    }),
+  ]);
+  // It won't play this session, so it isn't checked again.
+  expect(Reflect.get(test.coordinator, "autoplayUnplayable")).toEqual(
+    new Set(["restricted1"]),
+  );
+  await test.coordinator.endFromSlack();
+});
+
+test("autoplay keeps a song too long for music out only in music mode", async () => {
+  const test = playSomethingSetup(
+    [
+      { sourceId: "longsong001", title: "Long" },
+      { sourceId: "playable001", title: "Playable" },
+    ],
+    async () => [],
+    async (track) => {
+      if (track.sourceId === "longsong001")
+        throw new TrackError("Track exceeds the duration limit");
+    },
+  );
+  await test.coordinator.start();
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => Boolean(Reflect.get(test.coordinator, "current")));
+  expect(Reflect.get(test.coordinator, "autoplayTooLong")).toEqual(
+    new Set(["longsong001"]),
+  );
+  // Video mode's longer limit may allow it.
+  expect(Reflect.get(test.coordinator, "autoplayUnplayable")).toEqual(
+    new Set(),
+  );
+  await test.coordinator.endFromSlack();
+});
+
+test("autoplay checks a pick again for the next song when its check failed for a while", async () => {
+  const checked: string[] = [];
+  let timedOut = false;
+  const test = playSomethingSetup(
+    [
+      { sourceId: "flaky000001", title: "Flaky" },
+      { sourceId: "playable001", title: "Playable" },
+    ],
+    async () => [],
+    async (track) => {
+      checked.push(track.sourceId);
+      if (track.sourceId === "flaky000001" && !timedOut) {
+        timedOut = true;
+        throw new Error("The operation timed out.");
+      }
+    },
+  );
+  await test.coordinator.start();
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => Boolean(Reflect.get(test.coordinator, "current")));
+  const first = Reflect.get(test.coordinator, "current") as {
+    id: string;
+    sourceId: string;
+  };
+  expect(first.sourceId).toBe("playable001");
+  await test.coordinator.mediaEvent("track_ended", { entryId: first.id });
+  await until(() =>
+    Boolean(
+      (Reflect.get(test.coordinator, "current") as { sourceId?: string })
+        ?.sourceId === "flaky000001",
+    ),
+  );
+  expect(checked).toEqual(["flaky000001", "playable001", "flaky000001"]);
   await test.coordinator.endFromSlack();
 });
 
