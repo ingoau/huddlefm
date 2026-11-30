@@ -414,6 +414,8 @@ async function runCommand(
     case "skip": {
       const result = await coordinator.agentSkip(userId);
       if (!result.ok) return failure(result);
+      if ("voted" in result)
+        return { ok: true, text: result.message ?? "Voted to skip." };
       return {
         ok: true,
         text: result.nowPlaying

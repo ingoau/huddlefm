@@ -160,7 +160,7 @@ export const scrobbleServiceLabels: Record<ScrobbleService, string> = {
 };
 const presetLabels: Record<keyof typeof permissionPresets, string> = {
   default: "Default",
-  "add-only": "Add songs only",
+  restrictive: "Restrictive",
   "host-only": "Host only",
   collaborative: "Collaborative",
 };

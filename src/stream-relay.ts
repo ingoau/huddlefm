@@ -1,4 +1,5 @@
 import { logger } from "./logger.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "stream-relay" });
 
@@ -200,10 +201,7 @@ export class StreamRelay {
         const response = await fetcher(`${upstream.url}&range=${from}-${to}`, {
           headers: upstream.headers,
           proxy,
-          signal: AbortSignal.any([
-            signal,
-            AbortSignal.timeout(chunkTimeoutMs),
-          ]),
+          signal: timeoutSignal("stream_relay.chunk", chunkTimeoutMs, signal),
         });
         if (!response.ok) throw new Error(`YouTube HTTP ${response.status}`);
         const bytes = new Uint8Array(await response.arrayBuffer());

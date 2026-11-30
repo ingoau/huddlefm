@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { encodeMessages } from "../../src/native-media/data-channel.ts";
 import { seal, sealingKeys, sharedKey } from "../../src/plugin-seal.ts";
-import { HuddleFMClient, type DataMessage } from "./protocol.ts";
+import { HuddleFMClient, skipVoteCount, type DataMessage } from "./protocol.ts";
 
 const self = "U0SELF";
 const bot = { attendee: "bot-attendee", external: "slack-R1-U0BOT" };
@@ -293,5 +293,32 @@ describe("HuddleFM client", () => {
     expect(sent).toEqual([]);
     receive({ type: "resync", to: self });
     expect(sent).toEqual([{ type: "sync", v: 1 }]);
+  });
+});
+
+describe("skipVoteCount", () => {
+  test("counts the vote to skip, lit once the user has voted", () => {
+    const votes = { userIds: ["U0OTHER", self], needed: 3 };
+    expect(skipVoteCount(votes, self)).toEqual({
+      count: 2,
+      needed: 3,
+      text: "2/3",
+      mine: true,
+    });
+    expect(skipVoteCount(votes, "U0THIRD")?.mine).toBe(false);
+    expect(skipVoteCount(votes, undefined)?.mine).toBe(false);
+  });
+
+  test("shows nothing while nobody has voted", () => {
+    expect(skipVoteCount(null, self)).toBeUndefined();
+    expect(skipVoteCount(undefined, self)).toBeUndefined();
+    expect(skipVoteCount({ userIds: [], needed: 2 }, self)).toBeUndefined();
+  });
+
+  test("the client keeps the vote from the bot's state", () => {
+    const { huddlefm, receive } = client();
+    const skipVotes = { userIds: [self], needed: 2 };
+    receive(state(1, { session: { id: "s", state: "playing", skipVotes } }));
+    expect(huddlefm.state.get()?.session.skipVotes).toEqual(skipVotes);
   });
 });

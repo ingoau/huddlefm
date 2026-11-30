@@ -6,12 +6,13 @@
 import { clock, isLink } from "./format.ts";
 import type { MenuItem, Platform } from "./kit.ts";
 import { logoUrl } from "./logo.ts";
-import type {
-  Result,
-  SessionState,
-  SettingField,
-  Track,
-  You,
+import {
+  skipVoteCount,
+  type Result,
+  type SessionState,
+  type SettingField,
+  type Track,
+  type You,
 } from "./protocol.ts";
 import { Store } from "./store.ts";
 
@@ -76,6 +77,7 @@ function can(you: You | undefined, capability: string) {
 const abilities: Record<string, string> = {
   add: "add songs",
   "add-bulk": "add albums and playlists",
+  "vote-skip": "vote to skip",
   skip: "skip songs or seek",
   pause: "pause or resume",
   volume: "change the volume",
@@ -87,16 +89,18 @@ const abilities: Record<string, string> = {
 /**
  * Whether the user may do what a control does, and if not, why: the
  * control stays, greyed out, so it's clear it's there and who to ask. Until
- * the bot says what they may do, everything is allowed.
+ * the bot says what they may do, everything is allowed. Given several
+ * permissions, any of them allows it, and the last is the one to ask for.
  */
-function usePermission(platform: Platform, capability: string) {
+function usePermission(platform: Platform, capability: string | string[]) {
   const you = platform.client.you.use();
   const state = platform.client.state.use();
   const hostId = state?.session.hostId ?? "";
   const host = platform.useUserName(hostId);
   const self = platform.selfUserId();
-  const allowed = !you || can(you, capability);
-  const ability = abilities[capability] ?? "do that";
+  const capabilities = [capability].flat();
+  const allowed = !you || capabilities.some((each) => can(you, each));
+  const ability = abilities[capabilities.at(-1) ?? ""] ?? "do that";
   // the bot only lets those it sees in the huddle use it
   const why = allowed
     ? undefined
@@ -123,6 +127,42 @@ function guarded(
 
 function run(platform: Platform, command: Command) {
   return platform.client.command(command).then(say);
+}
+
+/** Who may press Next: whoever may skip, or vote to. */
+const NEXT = ["skip", "vote-skip"];
+
+/**
+ * What Next does for the user: "Vote to skip" when they may only vote,
+ * and otherwise "Next".
+ */
+function useNextLabel(platform: Platform) {
+  const you = platform.client.you.use();
+  return you && !can(you, "skip") && can(you, "vote-skip")
+    ? "Vote to skip"
+    : "Next";
+}
+
+/**
+ * How the vote to skip stands, as "2/3" beside Next, lit once the user has
+ * voted. Nothing while nobody has voted.
+ */
+function SkipVotes({ platform }: { platform: Platform }) {
+  const state = platform.client.state.use();
+  const votes = skipVoteCount(state?.session.skipVotes, platform.selfUserId());
+  if (!votes) return null;
+  return (
+    <platform.kit.Tooltip
+      tip={`${votes.count} of ${votes.needed} votes to skip${votes.mine ? ", with yours" : ""}`}
+      delay={300}
+    >
+      <span
+        className={`huddlefm-votes${votes.mine ? " huddlefm-votes--mine" : ""}`}
+      >
+        {votes.text}
+      </span>
+    </platform.kit.Tooltip>
+  );
 }
 
 function Artwork(props: {
@@ -206,7 +246,8 @@ function Control(props: {
   platform: Platform;
   label: string;
   icon: string;
-  capability: string;
+  /** any of them allows it */
+  capability: string | string[];
   command: Command;
   size?: "small" | "medium";
   className?: string;
@@ -254,17 +295,22 @@ export function PlayerBar(props: {
   const track = state?.nowPlaying;
   const playing = state?.session.state === "playing";
   const pause = usePermission(platform, "pause");
-  const skip = usePermission(platform, "skip");
+  const skip = usePermission(platform, NEXT);
+  const next = useNextLabel(platform);
   const label = track
     ? `${track.title}${track.artist ? ` by ${track.artist}` : ""}`
     : "HuddleFM";
-  // a refused command opens the panel, which says why
+  // a refused command opens the panel, which says why; how one that worked
+  // went, as a vote to skip, shows on the bar itself, so isn't left waiting
+  // for the panel to open later, out of date
   const runHere = (
     permission: { allowed: boolean; why?: string },
     command: Command,
   ) =>
     guarded(platform, permission, command).then((ok) => {
-      if (!ok && ref.current && !props.expanded) props.open(ref.current);
+      if (props.expanded) return;
+      if (ok) notice.set(undefined);
+      else if (ref.current) props.open(ref.current);
     });
 
   if (!state || props.compact)
@@ -333,14 +379,15 @@ export function PlayerBar(props: {
             onClick={() => runHere(pause, { type: "toggle" })}
           />
           <IconButton
-            label="Next"
-            tip={tip("Next", skip.why)}
+            label={next}
+            tip={tip(next, skip.why)}
             icon="next-filled"
             size="small"
             className="huddlefm-bar__control"
             disabled={!skip.allowed}
             onClick={() => runHere(skip, { type: "skip" })}
           />
+          <SkipVotes platform={platform} />
         </>
       )}
     </div>
@@ -550,6 +597,7 @@ function NowPlaying(props: {
   const track = state.nowPlaying;
   const playing = state.session.state === "playing";
   const add = usePermission(platform, "add");
+  const next = useNextLabel(platform);
   // music mode's turns on autoplay, a setting
   const playSomething = usePermission(
     platform,
@@ -631,11 +679,12 @@ function NowPlaying(props: {
         <PlayButton platform={platform} playing={playing} />
         <Control
           platform={platform}
-          label="Next"
+          label={next}
           icon="next-filled"
-          capability="skip"
+          capability={NEXT}
           command={{ type: "skip" }}
         />
+        <SkipVotes platform={platform} />
         <Volume platform={platform} volume={state.session.volume} />
       </div>
     </section>

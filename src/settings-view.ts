@@ -131,7 +131,23 @@ const undraftedBlocks = new Set(["listenbrainz_token", "permission_preset"]);
 
 // Inputs whose block IDs change when Settings refills them, which the form
 // reads back under their usual ID.
-const versionedBlocks = ["permissions", "permission_preset"];
+const versionedBlocks = [
+  "permissions",
+  "permissions_playback",
+  "permission_preset",
+];
+
+// Slack takes at most 10 options in one set of checkboxes, so the
+// permissions are two: the queue's, and playback's and the session's, which
+// the form reads back as one.
+const playbackPermissions = new Set([
+  "vote-skip",
+  "skip",
+  "pause",
+  "volume",
+  "configure-settings",
+  "end-session",
+]);
 
 function versionedBlockId(blockId: string, revision: number) {
   return revision ? `${blockId}.${revision}` : blockId;
@@ -173,6 +189,10 @@ export function compactForm(state: unknown): FormState {
       (form[blockId] ??= {})[actionId] = input;
     }
   }
+  const playback = form.permissions_playback?.selected?.selected_options;
+  const queue = form.permissions?.selected?.selected_options;
+  if (playback && queue) queue.push(...playback);
+  delete form.permissions_playback;
   return form;
 }
 
@@ -640,25 +660,42 @@ function settingInput(field: SettingField, revision: number) {
         options,
       );
     case "multi": {
-      const all = field.options.map((option) => ({
-        text: plain(option.label),
-        value: option.value,
-      }));
-      return input(
-        field.id === "permissions"
-          ? versionedBlockId(field.id, revision)
-          : field.id,
-        field.label,
-        {
-          type: "checkboxes",
-          action_id: id,
-          options: all,
-          initial_options: all.filter((option) =>
-            field.value.includes(option.value),
-          ),
-        },
-        options,
-      );
+      const checkboxes = (blockId: string, label: string, values: string[]) => {
+        const all = field.options
+          .filter((option) => values.includes(option.value))
+          .map((option) => ({
+            text: plain(option.label),
+            value: option.value,
+          }));
+        return input(
+          blockId,
+          label,
+          {
+            type: "checkboxes",
+            action_id: id,
+            options: all,
+            initial_options: all.filter((option) =>
+              field.value.includes(option.value),
+            ),
+          },
+          options,
+        );
+      };
+      const values = field.options.map((option) => option.value);
+      if (field.id !== "permissions")
+        return [checkboxes(field.id, field.label, values)];
+      return [
+        checkboxes(
+          versionedBlockId(field.id, revision),
+          `${field.label}, with the queue`,
+          values.filter((value) => !playbackPermissions.has(value)),
+        ),
+        checkboxes(
+          versionedBlockId("permissions_playback", revision),
+          `${field.label}, with playback and the session`,
+          values.filter((value) => playbackPermissions.has(value)),
+        ),
+      ];
     }
   }
 }
@@ -681,7 +718,7 @@ function settingBlocks(
       ...(field.kind === "multi" && field.presets
         ? [presetInput(field.presets, revision)]
         : []),
-      settingInput(field, revision),
+      ...[settingInput(field, revision)].flat(),
     ]);
 }
 

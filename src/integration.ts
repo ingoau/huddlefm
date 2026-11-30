@@ -54,7 +54,10 @@ export type IntegrationCommandType = (typeof integrationCommandTypes)[number];
 
 export const integrationGrantTimeoutMs = 5 * 60_000;
 
-const capabilitySet = new Set<string>(capabilities);
+// Voting to skip is for people in the huddle, which a bot never is.
+const capabilitySet = new Set<string>(
+  capabilities.filter((capability) => capability !== "vote-skip"),
+);
 const eventSet = new Set<string>(integrationEvents);
 const commandSet = new Set<string>(integrationCommandTypes);
 
@@ -245,7 +248,13 @@ export function eventGroup(event: string): IntegrationEvent | undefined {
 
 export function mapAgentError(message: string) {
   if (message.includes("Join the huddle")) return "not_granted";
-  if (message.includes("do not have permission")) return "missing_permission";
+  if (
+    message.includes("do not have permission") ||
+    // as missingPermission() in the coordinator says who may
+    message.startsWith("Only the host") ||
+    /^You can’t .+ in this session\.$/.test(message)
+  )
+    return "missing_permission";
   if (message.includes("Nothing is playing")) return "nothing_playing";
   if (message.toLowerCase().includes("queue") && message.includes("full"))
     return "queue_full";

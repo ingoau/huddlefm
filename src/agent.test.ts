@@ -155,7 +155,7 @@ test("the agent offers each permission preset", () => {
     .permissionPreset as z.ZodOptional<z.ZodEnum>;
   expect(preset.unwrap().options).toEqual([
     "default",
-    "add-only",
+    "restrictive",
     "host-only",
     "collaborative",
   ]);

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import type { AuditLog } from "./audit-log.ts";
+import { RejoinCancelled, RejoinGiveUp } from "./auto-rejoin.ts";
 import { Coordinator } from "./coordinator.ts";
 import type { LyricsCatalog } from "./lyrics.ts";
 import type { SlackAppAdapter } from "./slack-app.ts";
@@ -146,6 +147,9 @@ function setup(
       },
       endSession: (...args: unknown[]) => {
         sessions.push({ status: "ended", args });
+      },
+      expireSession: (id: string) => {
+        sessions.push({ status: "expired", id });
       },
       setEndMessage: () => {},
       sessionSaves: () => [],
@@ -783,7 +787,9 @@ test("shuffle needs the manage-queue permission", async () => {
     userId: "guest",
   });
 
-  expect(result.ephemeral).toEqual(["You do not have permission for that."]);
+  expect(result.ephemeral).toEqual([
+    "Only the host (Display host) can manage the queue in this session.",
+  ]);
   expect(queueIds(result.coordinator)).toEqual(["a", "b", "c"]);
   expect(result.usage).not.toContain("shuffled");
   expect(result.queueOrders).toEqual([]);
@@ -807,7 +813,7 @@ test("agentShuffle shuffles under the manage-queue permission", async () => {
 
   expect(await result.coordinator.agentShuffle("listener")).toEqual({
     ok: false,
-    error: "You do not have permission for that.",
+    error: "Only the host (Display host) can manage the queue in this session.",
   });
   expect(queueIds(result.coordinator)).toEqual(["a", "b", "c"]);
 
@@ -1312,7 +1318,9 @@ test("gates album and playlist additions behind add-bulk", async () => {
   await test.coordinator.action(guest);
   expect(searches).toEqual([{ songs: true, bulk: false }]);
   expect(prepared).toBe(0);
-  expect(test.ephemeral).toContain("You do not have permission for that.");
+  expect(test.ephemeral).toContain(
+    "Only the host (Display host) can add albums, playlists and link lists in this session.",
+  );
 
   await test.coordinator.action({
     ...interaction(test.coordinator, "save_settings", "", "view_submission"),
@@ -1729,7 +1737,7 @@ test("hides bulk add without add-bulk and rejects bulk submission", async () => 
     },
   });
   expect(resolved).toEqual([]);
-  expect(test.ephemeral.at(-1)).toContain("permission");
+  expect(test.ephemeral.at(-1)).toContain("Only the host");
   await test.coordinator.endFromSlack();
 });
 
@@ -1853,7 +1861,14 @@ test("communism mode lets everyone do everything but take over as host", async (
   expect(test.sessions).not.toContainEqual({ communism: true });
   expect(test.ephemeral.at(-1)).toBe("Only the host can start communism mode.");
   expect(await test.coordinator.agentStatus("guest")).toMatchObject({
-    yourCapabilities: ["add", "remove-own", "skip", "pause", "volume"],
+    yourCapabilities: [
+      "add",
+      "remove-own",
+      "vote-skip",
+      "skip",
+      "pause",
+      "volume",
+    ],
   });
 
   await start("host");
@@ -2624,7 +2639,7 @@ test("the configured manager can save and clear the channel's defaults", async (
     anchorEnabled: true,
     progressBar: true,
     communism: false,
-    permissions: ["add", "remove-own", "skip", "pause", "volume"],
+    permissions: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
   });
   expect(result.sessions).not.toContainEqual({ autoplay: "huddle" });
   const saved = result.updatedModals.at(-1)![2];
@@ -5181,10 +5196,18 @@ test("collaborative preset grants everything except destructive permissions", as
     private_metadata: string;
     blocks: { block_id?: string; element?: Record<string, any> }[];
   };
-  const ticked = view.blocks
-    .find((block) => block.block_id === "permissions.1")!
-    .element!.initial_options.map((option: { value: string }) => option.value);
-  expect(ticked).toContain("manage-queue");
+  // The permissions come as two lists, as Slack takes at most 10 checkboxes.
+  const tickedIn = (blockId: string) =>
+    view.blocks
+      .find((block) => block.block_id === blockId)!
+      .element!.initial_options.map(
+        (option: { value: string }) => option.value,
+      ) as string[];
+  const queueTicked = tickedIn("permissions.1");
+  const playbackTicked = tickedIn("permissions_playback.1");
+  const ticked = [...queueTicked, ...playbackTicked];
+  expect(queueTicked).toContain("manage-queue");
+  expect(playbackTicked).toContain("volume");
   expect(ticked).not.toContain("clear");
   expect(
     view.blocks.find((block) => block.block_id === "permission_preset.1"),
@@ -5197,7 +5220,12 @@ test("collaborative preset grants everything except destructive permissions", as
     state: {
       "permissions.1": {
         selected: {
-          selected_options: ticked.map((value: string) => ({ value })),
+          selected_options: queueTicked.map((value) => ({ value })),
+        },
+      },
+      "permissions_playback.1": {
+        selected: {
+          selected_options: playbackTicked.map((value) => ({ value })),
         },
       },
     },
@@ -5227,7 +5255,7 @@ test("collaborative preset grants everything except destructive permissions", as
   await test.coordinator.endFromSlack();
 });
 
-test("the add-only preset lets everyone else add songs and remove their own", async () => {
+test("the restrictive preset lets everyone else add songs, remove their own and vote to skip", async () => {
   const test = setup();
   await test.coordinator.start();
   await pressInSettings(
@@ -5237,30 +5265,31 @@ test("the add-only preset lets everyone else add songs and remove their own", as
     {},
     "host",
     { tab: "host" },
-    "add-only",
+    "restrictive",
   );
   const view = test.updatedModals.at(-1)![2] as {
     blocks: { block_id?: string; element?: Record<string, any> }[];
   };
-  expect(
+  const tickedIn = (blockId: string) =>
     view.blocks
-      .find((block) => block.block_id === "permissions.1")!
+      .find((block) => block.block_id === blockId)!
       .element!.initial_options.map(
         (option: { value: string }) => option.value,
-      ),
-  ).toEqual(["add", "remove-own"]);
+      );
+  expect(tickedIn("permissions.1")).toEqual(["add", "remove-own"]);
+  expect(tickedIn("permissions_playback.1")).toEqual(["vote-skip"]);
 
   // As the agent picks it, too.
   expect(
     await test.coordinator.agentUpdateSettings("host", {
-      permissionPreset: "add-only",
+      permissionPreset: "restrictive",
     }),
   ).toMatchObject({ ok: true });
   expect([
     ...(Reflect.get(test.coordinator, "allowed") as Set<string>),
-  ]).toEqual(["add", "remove-own"]);
+  ]).toEqual(["add", "remove-own", "vote-skip"]);
   expect(await test.coordinator.agentStatus("guest")).toMatchObject({
-    yourCapabilities: ["add", "remove-own"],
+    yourCapabilities: ["add", "remove-own", "vote-skip"],
   });
   await test.coordinator.endFromSlack();
 });
@@ -5359,7 +5388,7 @@ test("agent controls enforce the same permissions as the Slack UI", async () => 
   const denied = await result.coordinator.agentSkip("listener");
   expect(denied).toEqual({
     ok: false,
-    error: "You do not have permission for that.",
+    error: "Only the host (Display host) can skip or seek in this session.",
   });
 
   const outsider = await result.coordinator.agentStatus("stranger");
@@ -5390,7 +5419,8 @@ test("agent controls enforce the same permissions as the Slack UI", async () => 
   });
   expect(await result.coordinator.agentChangeVolume("listener", -10)).toEqual({
     ok: false,
-    error: "You do not have permission for that.",
+    error:
+      "Only the host (Display host) can change the volume in this session.",
   });
 
   const scrobblingDenied = result.coordinator.agentSetSessionScrobbling(
@@ -6531,7 +6561,8 @@ test("integration control requires host approval and grants without huddle membe
   });
   expect(await test.coordinator.agentSetVolume("Ubot", 20)).toMatchObject({
     ok: false,
-    error: "You do not have permission for that.",
+    error:
+      "Only the host (Display host) can change the volume in this session.",
   });
 
   await test.coordinator.handleIntegrationCommand(
@@ -8353,7 +8384,9 @@ test("Play something needs the configure-settings permission", async () => {
     ...interaction(test.coordinator, "play_something"),
     userId: "guest",
   });
-  expect(test.ephemeral).toEqual(["You do not have permission for that."]);
+  expect(test.ephemeral).toEqual([
+    "Only the host (Display host) can change settings in this session.",
+  ]);
   expect(Reflect.get(test.coordinator, "autoplayMode")).toBe("off");
   expect(test.calls).toEqual([]);
   expect(test.sessions).not.toContainEqual({ autoplay: "huddle" });
@@ -9000,7 +9033,7 @@ test("ending can save the session for the next one in the channel to load", asyn
   // Permissions are the new session's own.
   expect([
     ...(Reflect.get(second.coordinator, "allowed") as Set<string>),
-  ]).toEqual(["add", "remove-own", "skip", "pause", "volume"]);
+  ]).toEqual(["add", "remove-own", "vote-skip", "skip", "pause", "volume"]);
   expect(store.sessionSaves([{ type: "channel", id: "channel" }])).toEqual([]);
   await second.coordinator.endFromSlack();
   store.close();
@@ -9108,14 +9141,18 @@ test("loading a save takes the add permission, even one without songs", async ()
   await result.coordinator.action(
     loadSave(result.coordinator, "guest", withSongs),
   );
-  expect(result.ephemeral.at(-1)).toBe("You do not have permission for that.");
+  expect(result.ephemeral.at(-1)).toBe(
+    "Only the host (Display host) can add songs in this session.",
+  );
   expect(Reflect.get(result.coordinator, "queue")).toEqual([]);
 
   // Not even its saver can use an empty save to change settings or delete it.
   await result.coordinator.action(
     loadSave(result.coordinator, "guest", empty, true),
   );
-  expect(result.ephemeral.at(-1)).toBe("You do not have permission for that.");
+  expect(result.ephemeral.at(-1)).toBe(
+    "Only the host (Display host) can add songs in this session.",
+  );
   expect(Reflect.get(result.coordinator, "loopMode")).not.toBe("queue");
   expect(store.sessionSaves([channelSave])).toHaveLength(2);
   await result.coordinator.endFromSlack();
@@ -9886,7 +9923,7 @@ test("client mods sync the session over the data channel", async () => {
       state: "playing",
       volume: 60,
       hostId: "host",
-      allowed: ["add", "remove-own", "skip", "pause", "volume"],
+      allowed: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
       queueLimit: 50,
       player: { channel: "channel", ts: "1" },
     },
@@ -9911,7 +9948,7 @@ test("client mods sync the session over the data channel", async () => {
   expect(you).toEqual({
     type: "you",
     to: "guest",
-    capabilities: ["add", "remove-own", "skip", "pause", "volume"],
+    capabilities: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
     admin: false,
     settings: [],
   });
@@ -9958,7 +9995,7 @@ test("client mods use the player as their user, noted as over the data channel",
       command: "skip",
       ok: false,
       error: "missing_permission",
-      message: "You do not have permission for that.",
+      message: "Only the host (Display host) can skip or seek in this session.",
     },
     {
       type: "result",
@@ -10564,4 +10601,636 @@ test("a service turned on from a DM only scrobbles for those in the huddle", asy
   expect(enabled).toEqual(["listener"]);
   Reflect.set(result.coordinator, "playbackScrobbling", undefined);
   await result.coordinator.endFromSlack();
+});
+
+// A session where everyone else may only add songs and vote to skip, playing
+// the host's song with the listeners in the huddle.
+async function votingSetup(listeners: string[]) {
+  const result = setup();
+  await result.coordinator.start();
+  await result.coordinator.memberLeft("guest");
+  for (const id of listeners) result.coordinator.memberJoined(id);
+  await result.coordinator.agentUpdateSettings("host", {
+    permissionPreset: "restrictive",
+  });
+  Reflect.set(result.coordinator, "current", {
+    id: "now",
+    requesterId: "host",
+    sourceInput: "now",
+    canonicalUrl: "now",
+    sourceId: "now",
+    title: "Now",
+    artist: "Artist",
+    status: "playing",
+    filePath: "now.opus",
+  });
+  return result;
+}
+
+const pressNext = (result: ReturnType<typeof setup>, userId: string) =>
+  result.coordinator.action({
+    ...interaction(result.coordinator, "next_track"),
+    userId,
+  });
+
+const skipped = (result: ReturnType<typeof setup>) =>
+  (result.audit as unknown[][]).filter(([event]) => event === "track.skipped");
+
+test("pressing Skip without skip permission votes, and more than half the huddle skips", async () => {
+  // host and four listeners: three votes are needed
+  const result = await votingSetup(["a", "b", "c", "d"]);
+
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe("Voted to skip. 1 of 3 votes so far.");
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe(
+    "You’ve already voted to skip this song. 1 of 3 votes so far.",
+  );
+  await pressNext(result, "b");
+  expect(skipped(result)).toEqual([]);
+  expect(
+    JSON.stringify(
+      Reflect.get(result.coordinator, "liveBlocks").call(result.coordinator),
+    ),
+  ).toContain(":ms-skip-forward: 2/3");
+  expect(await result.coordinator.agentStatus("a")).toMatchObject({
+    nowPlaying: { skipVotes: { votes: 2, needed: 3 } },
+  });
+
+  // the agent votes the same way
+  expect(await result.coordinator.agentSkip("c")).toMatchObject({
+    ok: true,
+    skipped: { title: "Now" },
+  });
+  expect(skipped(result)).toEqual([
+    [
+      "track.skipped",
+      "c",
+      expect.objectContaining({ vote: { votes: 3, needed: 3 } }),
+    ],
+  ]);
+  expect(
+    (result.audit as unknown[][]).filter(
+      ([event]) => event === "track.skip_voted",
+    ),
+  ).toHaveLength(3);
+  await result.coordinator.endFromSlack();
+});
+
+test("a vote to skip passes when people leave, and voters who leave stop counting", async () => {
+  // host and four listeners: three votes are needed
+  const result = await votingSetup(["a", "b", "c", "d"]);
+  await pressNext(result, "a");
+  await pressNext(result, "b");
+  // a voter leaving takes their vote: 1 of 3 (four people now)
+  result.coordinator.memberLeft("b");
+  await Bun.sleep(5);
+  expect(skipped(result)).toEqual([]);
+  expect(
+    Reflect.get(result.coordinator, "currentSkipVotes").call(
+      result.coordinator,
+    ),
+  ).toEqual(["a"]);
+  await pressNext(result, "c");
+  expect(skipped(result)).toEqual([]);
+  // with a non-voter gone, two of the three left is more than half
+  result.coordinator.memberLeft("d");
+  await until(() => skipped(result).length === 1);
+  expect(skipped(result)[0]).toEqual([
+    "track.skipped",
+    "c",
+    expect.objectContaining({ vote: { votes: 2, needed: 2 } }),
+  ]);
+  await result.coordinator.endFromSlack();
+});
+
+test("the count leaves Skip when the last voter leaves", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  await pressNext(result, "a");
+  expect(JSON.stringify(result.updates.at(-1))).toContain(
+    ":ms-skip-forward: 1/3",
+  );
+  const before = result.updates.length;
+  result.coordinator.memberLeft("a");
+  await until(() => result.updates.length > before);
+  expect(JSON.stringify(result.updates.at(-1))).not.toContain(
+    ":ms-skip-forward: 1/",
+  );
+  await result.coordinator.endFromSlack();
+});
+
+test("a track played again starts a new vote", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  const now = Reflect.get(result.coordinator, "current");
+  await pressNext(result, "a");
+  await pressNext(result, "b");
+  // as when loop or Previous brings the same entry back to play
+  Reflect.set(result.coordinator, "current", undefined);
+  Reflect.set(result.coordinator, "queue", [{ ...now, status: "ready" }]);
+  await Reflect.get(result.coordinator, "startNext").call(result.coordinator);
+  expect(Reflect.get(result.coordinator, "current")?.id).toBe("now");
+  expect(
+    Reflect.get(result.coordinator, "currentSkipVotes").call(
+      result.coordinator,
+    ),
+  ).toEqual([]);
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe("Voted to skip. 1 of 3 votes so far.");
+  await result.coordinator.endFromSlack();
+});
+
+test("votes stop counting when the host takes voting away", async () => {
+  // host and two listeners: two votes are needed
+  const result = await votingSetup(["a", "b"]);
+  await pressNext(result, "a");
+  await result.coordinator.agentUpdateSettings("host", {
+    permissionPreset: "host-only",
+  });
+  expect(
+    Reflect.get(result.coordinator, "currentSkipVotes").call(
+      result.coordinator,
+    ),
+  ).toEqual([]);
+  // b leaving would have tipped a's vote
+  result.coordinator.memberLeft("b");
+  await Bun.sleep(5);
+  expect(skipped(result)).toEqual([]);
+  await result.coordinator.endFromSlack();
+});
+
+test("whoever added the song skips it on their own vote", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  Reflect.set(result.coordinator, "current", {
+    ...Reflect.get(result.coordinator, "current"),
+    requesterId: "a",
+  });
+  await pressNext(result, "a");
+  expect(skipped(result)).toEqual([
+    [
+      "track.skipped",
+      "a",
+      expect.objectContaining({ vote: { votes: 1, needed: 3, own: true } }),
+    ],
+  ]);
+  await result.coordinator.endFromSlack();
+});
+
+test("without vote to skip, Skip is refused and says who may", async () => {
+  const result = await votingSetup(["a"]);
+  await result.coordinator.agentUpdateSettings("host", {
+    permissions: ["add", "remove-own"],
+  });
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe(
+    "Only the host (Display host) can skip or seek in this session.",
+  );
+  expect(skipped(result)).toEqual([]);
+  expect(result.audit).toContainEqual([
+    "action.denied",
+    "a",
+    expect.objectContaining({ capability: "skip" }),
+  ]);
+  await result.coordinator.endFromSlack();
+});
+
+function rejoiner(
+  join: (attempt: number) => Promise<void> = async () => {},
+  take = () => true,
+) {
+  const attempts: number[] = [];
+  const calls = { refunds: 0, retired: 0 };
+  return {
+    attempts,
+    calls,
+    take,
+    refund: () => void calls.refunds++,
+    retired: () => void calls.retired++,
+    join: async (attempt: number) => {
+      attempts.push(attempt);
+      await join(attempt);
+    },
+    backoffMs: [0, 0],
+  };
+}
+
+const auditOf = (result: { audit: unknown[] }, event: string) =>
+  result.audit.filter((entry) => (entry as unknown[])[0] === event);
+
+test("rejoins the huddle when the media drops out of it", async () => {
+  const result = setup();
+  const rejoin = rejoiner();
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  await result.coordinator.mediaEvent("ended", {
+    code: 5,
+    reason: "Chime audio status 410",
+  });
+  await until(
+    () => auditOf(result, "session.auto_rejoin_completed").length > 0,
+  );
+
+  expect(rejoin.attempts).toEqual([1]);
+  expect(result.posted).toContainEqual([
+    "channel",
+    "1.0",
+    "Lost the huddle connection, rejoining…",
+    undefined,
+  ]);
+  // Saved for the new coordinator the rejoin restores it into.
+  expect(result.suspensions).toHaveLength(1);
+  expect(result.media).toContainEqual({ type: "leave" });
+  expect(ended(result)).toBeFalse();
+  expect(auditOf(result, "session.ended")).toEqual([]);
+  expect(auditOf(result, "session.auto_rejoin_started")).toEqual([
+    [
+      "session.auto_rejoin_started",
+      undefined,
+      expect.objectContaining({
+        attempt: 1,
+        mediaCode: 5,
+        mediaCodeName: "meetingEnded",
+        mediaMessage: "Chime audio status 410",
+      }),
+    ],
+  ]);
+  expect(auditOf(result, "session.auto_rejoin_completed")[0]).toEqual([
+    "session.auto_rejoin_completed",
+    undefined,
+    expect.objectContaining({ attempt: 1, durationMs: expect.any(Number) }),
+  ]);
+  // Media ending again as it leaves is no second drop.
+  await result.coordinator.mediaEvent("ended", { code: 1 });
+  expect(rejoin.attempts).toEqual([1]);
+});
+
+test("ends the session when the bot left the huddle on purpose", async () => {
+  const result = setup();
+  const rejoin = rejoiner();
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  for (const code of [1, 22, 2]) {
+    const each = setup();
+    const join = rejoiner();
+    each.coordinator.rejoinHuddle = join;
+    await each.coordinator.start();
+    await each.coordinator.mediaEvent("ended", { code });
+    expect(join.attempts).toEqual([]);
+    expect(ended(each)).toBeTrue();
+  }
+  await result.coordinator.mediaEvent("ended", { code: 1 });
+
+  expect(rejoin.attempts).toEqual([]);
+  expect(result.suspensions).toEqual([]);
+  expect(ended(result)).toBeTrue();
+  expect(auditOf(result, "session.ended")).toEqual([
+    [
+      "session.ended",
+      undefined,
+      expect.objectContaining({
+        reason: "media connection ended",
+        mediaEvent: "ended",
+        mediaCode: 1,
+        mediaCodeName: "left",
+        autoRejoin: "deliberate",
+        participants: 2,
+        sessionSeconds: expect.any(Number),
+      }),
+    ],
+  ]);
+});
+
+test("gives up rejoining after its attempts and offers to restore", async () => {
+  const result = setup();
+  const rejoin = rejoiner(async () => {
+    throw new Error("rooms.join HTTP 500");
+  });
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  await result.coordinator.mediaEvent("fatal", { message: "Chime gave up" });
+  await until(() => ended(result));
+  await until(() => auditOf(result, "session.ended").length > 0);
+  await until(() =>
+    JSON.stringify(result.posted.at(-1)).includes("restore_session"),
+  );
+
+  expect(rejoin.attempts).toEqual([1, 2]);
+  expect(
+    auditOf(result, "session.auto_rejoin_failed").map(
+      (entry) => (entry as [string, unknown, { final: boolean }])[2].final,
+    ),
+  ).toEqual([false, true]);
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      reason: "media connection ended",
+      // What it was doing before it tried to rejoin.
+      previousState: "ready",
+      mediaEvent: "fatal",
+      mediaMessage: "Chime gave up",
+      autoRejoin: "failed",
+      participants: 2,
+    }),
+  ]);
+  expect(String((result.posted.at(-1) as unknown[])[2])).toBe(
+    "Session ended: media connection ended",
+  );
+});
+
+test("stops rejoining once the huddle is over", async () => {
+  const result = setup();
+  const rejoin = rejoiner(async () => {
+    throw new RejoinGiveUp("The huddle ended", "huddle_ended");
+  });
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => auditOf(result, "session.ended").length > 0);
+  await until(() =>
+    JSON.stringify(result.posted.at(-1)).includes("restore_session"),
+  );
+  expect(rejoin.attempts).toEqual([1]);
+  expect(ended(result)).toBeTrue();
+  // Chime said so before Slack did: the huddle ended, not the connection.
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      reason: "huddle ended",
+      mediaCodeName: "meetingEnded",
+      autoRejoin: "huddle_ended",
+    }),
+  ]);
+  expect(String((result.posted.at(-1) as unknown[])[2])).toBe(
+    "Session ended: huddle ended",
+  );
+  // Nothing was rejoined, so the session keeps its rejoins.
+  expect(rejoin.calls.refunds).toBe(1);
+
+  const empty = setup();
+  const alone = rejoiner(async () => {
+    throw new RejoinGiveUp("Nobody is left in the huddle", "nobody_left");
+  });
+  empty.coordinator.rejoinHuddle = alone;
+  await empty.coordinator.start();
+  await empty.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => auditOf(empty, "session.ended").length > 0);
+  expect(auditOf(empty, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      reason: "media connection ended",
+      autoRejoin: "nobody_left",
+    }),
+  ]);
+  expect(alone.calls.refunds).toBe(1);
+});
+
+test("makes way quietly for a session that took over the huddle meanwhile", async () => {
+  const result = setup();
+  const rejoin = rejoiner(async () => {
+    throw new RejoinGiveUp("Another session has the huddle", "superseded");
+  });
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  const playerTs = (result.coordinator as unknown as { uiTs: string }).uiTs;
+  expect(playerTs).toBeTruthy();
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => auditOf(result, "session.ended").length > 0);
+  await until(() => rejoin.calls.retired > 0);
+
+  expect(rejoin.attempts).toEqual([1]);
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      previousState: "ready",
+      mediaCodeName: "meetingEnded",
+      autoRejoin: "superseded",
+    }),
+  ]);
+  // Gone from the store, with nothing to restore and no end of its own.
+  expect(result.sessions).toContainEqual({
+    status: "expired",
+    id: result.coordinator.id,
+  });
+  expect(ended(result)).toBeFalse();
+  expect(rejoin.calls.refunds).toBe(0);
+  // No recap or Restore session button next to the new session's player.
+  expect(
+    result.posted.filter((post) =>
+      JSON.stringify(post).includes("Session ended"),
+    ),
+  ).toEqual([]);
+  expect(result.deleted).toEqual([]);
+  expect(result.updates.at(-1)).toEqual([
+    "channel",
+    playerTs,
+    "Session ended: a new HuddleFM session is playing in this huddle",
+    [expect.objectContaining({ type: "section" })],
+  ]);
+  // It stays over.
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  expect(rejoin.attempts).toEqual([1]);
+});
+
+test("leaves a session rejoining when the app stops, for its restart", async () => {
+  const result = setup();
+  const rejoin = rejoiner(async () => {
+    throw new RejoinCancelled("HuddleFM is shutting down");
+  });
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => rejoin.attempts.length > 0);
+  await Bun.sleep(5);
+  expect(rejoin.attempts).toEqual([1]);
+  expect(ended(result)).toBeFalse();
+  expect(result.suspensions).toHaveLength(1);
+});
+
+test("a session waiting to rejoin refuses playback changes and still gives up properly", async () => {
+  const result = setup(undefined, undefined, pausedSaved());
+  let fail = () => {};
+  const failed = new Promise<void>((_, reject) => {
+    fail = () => reject(new Error("rooms.join HTTP 500"));
+  });
+  failed.catch(() => {});
+  const rejoin = rejoiner(() => failed);
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.resume();
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => rejoin.attempts.length > 0);
+  const notice =
+    "HuddleFM lost the huddle connection and is rejoining. Playback should resume shortly.";
+  await result.coordinator.action({
+    ...interaction(result.coordinator, "toggle_playback"),
+    messageTs: "player",
+  });
+  expect(result.ephemeral).toContain(notice);
+  expect(await result.coordinator.agentToggle("host")).toEqual({
+    ok: false,
+    error: notice,
+  });
+  fail();
+  await until(() =>
+    JSON.stringify(result.posted.at(-1)).includes("restore_session"),
+  );
+  expect(rejoin.attempts).toEqual([1, 2]);
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({ previousState: "paused", autoRejoin: "failed" }),
+  ]);
+});
+
+test("a session restored elsewhere posts its player there", async () => {
+  // Its controls were in a companion channel it no longer needs.
+  const result = setup(undefined, undefined, {
+    ...pausedSaved(),
+    channelId: "companion",
+    threadTs: "",
+    companionChannelId: "companion",
+  });
+  await result.coordinator.resume();
+  expect(result.posted[0]).toEqual([
+    "channel",
+    "1.0",
+    "HuddleFM player",
+    expect.anything(),
+  ]);
+  expect(result.deleted).toContainEqual(["companion", "player"]);
+  expect(
+    result.updates.map((update) => (update as unknown[])[1]),
+  ).not.toContain("player");
+  await result.coordinator.endFromSlack();
+
+  const same = setup(undefined, undefined, pausedSaved());
+  await same.coordinator.resume();
+  expect(same.deleted).toEqual([]);
+  expect(same.posted).toEqual([]);
+  await same.coordinator.endFromSlack();
+});
+
+test("a player that can't be posted in its new place doesn't fail the restore", async () => {
+  const result = setup(undefined, undefined, {
+    ...pausedSaved(),
+    channelId: "companion",
+    threadTs: "",
+    companionChannelId: "companion",
+  });
+  const slack = Reflect.get(result.coordinator, "slack");
+  const post = slack.post;
+  slack.post = async (...args: unknown[]) => {
+    if (args[2] === "HuddleFM player") throw new Error("ratelimited");
+    return post(...args);
+  };
+  const moves: unknown[] = [];
+  Reflect.get(result.coordinator, "store").setUiLocation = (
+    ...args: unknown[]
+  ) => moves.push(args);
+  await result.coordinator.resume();
+  // where it was, for the next restore to move
+  expect(moves).toEqual([]);
+  expect(result.deleted).toEqual([]);
+  await result.coordinator.endFromSlack();
+});
+
+test("a paused song prepared again after a restore stays paused", async () => {
+  const tracks = {
+    prepareVideo: async () => ({
+      stream: { url: "https://93.184.216.34/interrupted" },
+      form: "video",
+    }),
+    transition: () => undefined,
+    streamProxy: "http://127.0.0.1:4000",
+  } as unknown as TrackCatalog;
+  const result = setup(tracks, undefined, {
+    ...pausedSaved(),
+    mediaMode: "video",
+    tracks: [
+      {
+        id: "interrupted",
+        requesterId: "host",
+        sourceInput: "https://www.youtube.com/watch?v=interrupted",
+        canonicalUrl: "https://www.youtube.com/watch?v=interrupted",
+        sourceId: "interrupted",
+        title: "Interrupted",
+        artist: "Channel",
+        kind: "video",
+        form: "video",
+        status: "playing",
+      },
+    ],
+  });
+  await result.coordinator.resume("restorer");
+  await until(() =>
+    result.media.some((message: any) => message.type === "play"),
+  );
+  const play = result.media.findIndex(
+    (message: any) => message.type === "play",
+  );
+  expect(result.media.slice(play + 1)).toContainEqual({
+    type: "seek",
+    seconds: 42,
+  });
+  expect(result.media.slice(play + 1)).toContainEqual({ type: "pause" });
+  expect(result.coordinator.agentStatus("host")).toMatchObject({
+    state: "paused",
+  });
+  await result.coordinator.endFromSlack();
+});
+
+test("ends the session instead of rejoining too often or to nobody", async () => {
+  const limited = setup();
+  const rejoin = rejoiner(undefined, () => false);
+  limited.coordinator.rejoinHuddle = rejoin;
+  await limited.coordinator.start();
+  await limited.coordinator.mediaEvent("ended", { code: 5 });
+  expect(ended(limited)).toBeTrue();
+  expect(limited.suspensions).toEqual([]);
+
+  const alone = setup();
+  const join = rejoiner();
+  alone.coordinator.rejoinHuddle = join;
+  await alone.coordinator.start();
+  alone.coordinator.participants.clear();
+  alone.coordinator.participants.add("bot");
+  await alone.coordinator.mediaEvent("ended", { code: 5 });
+  expect(join.attempts).toEqual([]);
+  expect(ended(alone)).toBeTrue();
+  expect(auditOf(alone, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({ participants: 0, autoRejoin: "nobody_left" }),
+  ]);
+});
+
+test("a session's end says how long it ran and who was left", async () => {
+  const result = setup();
+  await result.coordinator.start();
+  await result.coordinator.endFromSlack();
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    "host",
+    expect.objectContaining({
+      reason: "huddle ended",
+      participants: 2,
+    }),
+  ]);
+  // wall time, so a slow run may round up a second
+  const seconds = (entry: unknown) =>
+    (entry as [string, string, { sessionSeconds: number }])[2].sessionSeconds;
+  expect(seconds(auditOf(result, "session.ended")[0])).toBeWithin(0, 3);
+  expect(
+    (auditOf(result, "session.ended")[0] as [string, string, object])[2],
+  ).not.toHaveProperty("mediaCode");
+
+  const restored = setup(undefined, undefined, {
+    ...pausedSaved(),
+    createdAt: Date.now() - 90_000,
+  });
+  await restored.coordinator.resume();
+  await restored.coordinator.endFromSlack();
+  expect(seconds(auditOf(restored, "session.ended")[0])).toBeWithin(90, 93);
 });

@@ -10,6 +10,12 @@ import {
 } from "./analytics.ts";
 import { AuditLog } from "./audit-log.ts";
 import {
+  RejoinBudget,
+  RejoinCancelled,
+  RejoinGiveUp,
+  type HuddleRejoiner,
+} from "./auto-rejoin.ts";
+import {
   canvasBody,
   canvasStamped,
   type ActiveCanvasSession,
@@ -867,6 +873,45 @@ function reconcileAllParticipants() {
     void reconcileParticipants(runtime);
 }
 
+/** A join refused because another session has, or is joining, the huddle. */
+class HuddleTakenError extends Error {
+  override name = "HuddleTakenError";
+}
+
+// Whether a session has the huddle in this channel or call.
+function huddleHeld(channelId: string, callId?: string) {
+  return [...runtimes.values()].some(
+    (runtime) =>
+      runtime.sourceChannelId === channelId ||
+      Boolean(callId && runtime.callId === callId),
+  );
+}
+
+// Whether a session is joining the huddle in this channel or call.
+function huddleJoining(channelId: string, callId?: string) {
+  return (
+    joiningChannels.has(channelId) ||
+    Boolean(callId && joiningCalls.has(callId))
+  );
+}
+
+// Whether a session has, or is joining, the huddle in this channel or call.
+function huddleTaken(channelId: string, callId?: string) {
+  return huddleJoining(channelId, callId) || huddleHeld(channelId, callId);
+}
+
+// Waits out another join of the huddle, which may yet fail, for as long as a
+// join can take.
+async function joinsSettled(channelId: string, callId?: string) {
+  const until = Date.now() + 45_000;
+  while (
+    huddleJoining(channelId, callId) &&
+    !shuttingDown &&
+    Date.now() < until
+  )
+    await Bun.sleep(500);
+}
+
 async function joinHuddle(
   channelId: string,
   inviterUserId: string,
@@ -879,15 +924,10 @@ async function joinHuddle(
   reattach?: { runtime: Runtime; participantIds: string[] },
 ) {
   if (shuttingDown) throw new Error("HuddleFM is shutting down");
-  if (
-    joiningChannels.has(channelId) ||
-    (callId && joiningCalls.has(callId)) ||
-    [...runtimes.values()].some(
-      (runtime) =>
-        runtime.sourceChannelId === channelId || runtime.callId === callId,
-    )
-  )
-    throw new Error("HuddleFM is already joining or active in this huddle");
+  if (huddleTaken(channelId, callId))
+    throw new HuddleTakenError(
+      "HuddleFM is already joining or active in this huddle",
+    );
   if (!restored) scrobbling.syncAnalyticsUser(inviterUserId);
   else if (resumeActorId) scrobbling.syncAnalyticsUser(resumeActorId);
   const startedAt = Date.now();
@@ -997,7 +1037,7 @@ async function joinHuddle(
       joined.sourceChannelId = channelId;
       joined.huddleThreadTs = huddleThreadTs;
       if (runtimeForCall(joined.huddleCallId))
-        throw new Error("HuddleFM is already active in this huddle");
+        throw new HuddleTakenError("HuddleFM is already active in this huddle");
       const bootstrap = {
         sessionId: crypto.randomUUID(),
         meeting: joined.chimeMeeting,
@@ -1093,6 +1133,7 @@ async function joinHuddle(
       jellyfin,
     ));
     coordinator.autoJoined = autoJoined;
+    coordinator.rejoinHuddle = huddleRejoiner(coordinator.id);
     runtime.media.tag({ owner: coordinator.id });
     // A media host lost meanwhile is dealt with once this is done.
     runtime.starting = true;
@@ -1116,6 +1157,18 @@ async function joinHuddle(
         coordinator.id,
         coordinator.participantIds(),
       );
+      // A restored player that moved out of its companion channel leaves it,
+      // and its members and messages are cleared up as at an end.
+      if (
+        restored?.companionChannelId &&
+        store.sessionCompanionChannel(coordinator.id) !==
+          restored.companionChannelId
+      )
+        companions.endSession(
+          coordinator.id,
+          restored.companionChannelId,
+          coordinator.participantIds(),
+        );
       captureAnalytics("media.joined", {
         sessionId: coordinator.id,
         properties: { mediaSessionId: bootstrap.sessionId },
@@ -1156,7 +1209,9 @@ async function joinHuddle(
   } catch (err) {
     if (companionChannelId) {
       companions.abortSetup(companionChannelId, preparedParticipantIds);
-      if (runtime?.coordinator) {
+      // A restore keeps its saved session, and its controls, for the next
+      // attempt; giving up on it ends them.
+      if (runtime?.coordinator && !restored) {
         companions.endSession(
           runtime.coordinator.id,
           companionChannelId,
@@ -1194,7 +1249,118 @@ async function joinHuddle(
   }
 }
 
-async function restoreSession(saved: SavedSession) {
+const rejoinBudget = new RejoinBudget();
+
+/**
+ * Rejoins a session's huddle after its media dropped out of it unasked. The
+ * huddle is looked up again, and joining it fetches the meeting it has now,
+ * which may have replaced the one the media was in; the saved session is then
+ * restored into it, as after a restart.
+ */
+function huddleRejoiner(sessionId: string): HuddleRejoiner {
+  return {
+    take: () => rejoinBudget.take(sessionId),
+    refund: () => rejoinBudget.refund(sessionId),
+    retired: () => {
+      rejoinBudget.forget(sessionId);
+      companions.retireSession(sessionId);
+      void removeMediaFiles(sessionId);
+    },
+    join: async (attempt) => {
+      if (shuttingDown) throw new RejoinCancelled("HuddleFM is shutting down");
+      // Restored another way meanwhile, which has it from here.
+      if (restoring.has(sessionId))
+        throw new RejoinCancelled("The session is being restored");
+      const saved = store.savedSession(sessionId);
+      if (!saved) throw new RejoinGiveUp("The session is no longer saved");
+      const channelId = saved.sourceChannelId ?? saved.channelId;
+      // Someone invited the bot again, or it joined a new huddle by itself:
+      // once that session has the huddle, this one makes way for it. One
+      // still joining may yet fail, so it is waited out first.
+      const taken = (cause?: unknown) =>
+        new RejoinGiveUp("Another session has the huddle", "superseded", {
+          cause,
+        });
+      await joinsSettled(channelId, saved.callId);
+      if (huddleHeld(channelId, saved.callId)) throw taken();
+      const room = await savedHuddleRoom(saved).catch((error) => {
+        if (shuttingDown)
+          throw new RejoinCancelled("HuddleFM is shutting down", {
+            cause: error,
+          });
+        throw error;
+      });
+      if (!room) throw new RejoinGiveUp("The huddle ended", "huddle_ended");
+      const listeners = room.participantIds.filter(
+        (userId) => userId !== botUserId && !config.excludedUserIds.has(userId),
+      );
+      // Slack lists only the participants it knows of, so an empty list
+      // can't tell.
+      if (room.participantIds.length && !listeners.length)
+        throw new RejoinGiveUp("Nobody is left in the huddle", "nobody_left");
+      await joinsSettled(channelId, room.callId);
+      if (shuttingDown) throw new RejoinCancelled("HuddleFM is shutting down");
+      if (huddleHeld(channelId, room.callId)) throw taken();
+      // Still joining after all that: the next attempt looks again.
+      if (huddleJoining(channelId, room.callId))
+        throw new Error("Another session is still joining the huddle");
+      log.info(
+        {
+          event: "auto_rejoin_started",
+          sessionId,
+          attempt,
+          callId: room.callId,
+          sameCall: room.callId === saved.callId,
+        },
+        "Rejoining a huddle the media dropped out of",
+      );
+      // Tracked as a restore, so shutdown waits for it before it suspends
+      // the sessions, this one among them once it has resumed.
+      restoring.add(sessionId);
+      const task = joinHuddle(
+        channelId,
+        saved.hostId ?? saved.creatorId,
+        room.callId,
+        undefined,
+        saved,
+      ).then((result) => {
+        if ("declined" in result)
+          throw new Error("Could not prepare the session's controls channel");
+      });
+      restoreWork.add(task);
+      try {
+        await task;
+      } catch (error) {
+        if (
+          error instanceof HuddleTakenError &&
+          huddleHeld(channelId, room.callId)
+        )
+          throw taken(error);
+        if (shuttingDown)
+          throw new RejoinCancelled("HuddleFM is shutting down", {
+            cause: error,
+          });
+        throw error;
+      } finally {
+        restoring.delete(sessionId);
+        restoreWork.delete(task);
+      }
+    },
+  };
+}
+
+async function restoreSession(boot: SavedSession) {
+  // A try before this one may have moved the player, which the store has.
+  const latest = store.savedSession(boot.id);
+  const saved: SavedSession = latest
+    ? {
+        ...boot,
+        channelId: latest.channelId,
+        threadTs: latest.threadTs,
+        companionChannelId: latest.companionChannelId,
+        uiTs: latest.uiTs,
+      }
+    : boot;
   // Throws MediaHostUnavailableError while the host is restarting.
   if (mediaHost && hostedListed) await mediaHost.list();
   if (!hostedListed) {
@@ -1489,6 +1655,8 @@ async function cleanupEndedSession(sessionId: string) {
     );
   } finally {
     store.expireSession(sessionId);
+    // It can't be restored any more, so its rejoins are done with.
+    rejoinBudget.forget(sessionId);
     await removeMediaFiles(sessionId);
     log.info(
       { event: "ended_session_cleaned", sessionId },
@@ -2481,7 +2649,9 @@ async function shutdownSteps() {
   log.debug({ event: "shutdown_canvas_wait" }, "Waiting for Canvas update");
   await canvasUpdate;
   log.debug({ event: "shutdown_restore_wait" }, "Waiting for session restores");
-  await Promise.allSettled([...restoreWork]);
+  // Not past the failsafe: a join waits up to 30 s for media, and the rest
+  // of shutdown needs time too. A session still joining is restored after.
+  await Promise.race([Promise.allSettled([...restoreWork]), Bun.sleep(15_000)]);
   const resumeUntil =
     Date.now() + (mediaHost ? hostedResumeTtlMs : resumeTtlMs);
   log.info(

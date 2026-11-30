@@ -69,6 +69,7 @@ test("persists session and permission defaults", () => {
     { capability: "remove-own" },
     { capability: "skip" },
     { capability: "volume" },
+    { capability: "vote-skip" },
   ]);
   expect(
     store.db

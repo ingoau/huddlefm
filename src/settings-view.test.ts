@@ -156,11 +156,15 @@ test("a tab shows the edits a draft kept for it", () => {
       },
     }),
   );
+  // Slack takes at most 10 checkboxes, so the permissions are two lists.
+  expect(block(view, "permissions")!.element.initial_options).toEqual([]);
   expect(
-    block(view, "permissions")!.element.initial_options.map(
+    block(view, "permissions_playback")!.element.initial_options.map(
       (option: { value: string }) => option.value,
     ),
   ).toEqual(["skip", "pause"]);
+  for (const id of ["permissions", "permissions_playback"])
+    expect(block(view, id)!.element.options.length).toBeLessThanOrEqual(10);
   expect(block(view, "host")!.element.initial_user).toBe("guest");
 
   const session = settingsView(
@@ -387,7 +391,10 @@ test("a preset's refill gives the permission inputs new block IDs", () => {
       },
     }),
   );
-  expect(block(view, "permissions.2")!.element.initial_options).toHaveLength(1);
+  expect(block(view, "permissions.2")!.element.initial_options).toEqual([]);
+  expect(
+    block(view, "permissions_playback.2")!.element.initial_options,
+  ).toHaveLength(1);
   expect(block(view, "permission_preset.2")).toMatchObject({
     dispatch_action: true,
     element: { action_id: "apply_permission_preset" },
@@ -543,4 +550,23 @@ test("Your data lists linked Jellyfin servers", () => {
   const text = JSON.stringify(view);
   expect(text).toContain("*Home* · jellyfin.example.com");
   expect(text).toContain("unlinks Jellyfin");
+});
+
+test("the two permission lists are read back as one", () => {
+  expect(
+    compactForm({
+      "permissions.3": {
+        selected: { selected_options: [{ value: "add" }] },
+      },
+      "permissions_playback.3": {
+        selected: { selected_options: [{ value: "vote-skip" }] },
+      },
+    }),
+  ).toEqual({
+    permissions: {
+      selected: {
+        selected_options: [{ value: "add" }, { value: "vote-skip" }],
+      },
+    },
+  });
 });

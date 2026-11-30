@@ -9,6 +9,7 @@ export const capabilities = [
   "add-bulk",
   "remove-own",
   "manage-queue",
+  "vote-skip",
   "skip",
   "pause",
   "volume",
@@ -19,9 +20,10 @@ export const capabilities = [
 export type Capability = (typeof capabilities)[number];
 
 export const permissionPresets = {
-  default: ["add", "remove-own", "skip", "pause", "volume"],
-  // What the default was before everyone could skip, pause and set the volume.
-  "add-only": ["add", "remove-own"],
+  default: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
+  // What the default was before everyone could skip, pause and set the
+  // volume, with skipping by a vote of the huddle.
+  restrictive: ["add", "remove-own", "vote-skip"],
   "host-only": [],
   collaborative: capabilities.filter(
     (capability) => capability !== "clear" && capability !== "end-session",
@@ -308,6 +310,8 @@ export type SavedSession = {
   companionChannelId?: string;
   uiTs: string;
   revision: number;
+  // When the session started, for its length.
+  createdAt?: number;
   creatorId: string;
   hostId?: string;
   state: string;
@@ -1555,6 +1559,7 @@ export class Store {
           companionChannelId: text(row.companion_channel_id),
           uiTs: String(row.ui_ts ?? ""),
           revision: Number(row.revision),
+          createdAt: Number(row.created_at) || undefined,
           creatorId: String(row.creator_id),
           hostId: text(row.host_id),
           state: String(row.resume_state ?? row.status),

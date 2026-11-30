@@ -21,6 +21,7 @@ import {
   transitionModes,
 } from "./store.ts";
 import { logger } from "./logger.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "agent" });
 const agentTimeoutMs = 60_000;
@@ -175,7 +176,7 @@ const settingsSchema = z.object({
     )
     .optional()
     .describe(
-      "What everyone but the host may do. default: add songs, remove their own, skip, pause, change volume; add-only: add songs and remove their own; host-only: nothing; collaborative: everything but clear the queue and end the session",
+      "What everyone but the host may do. default: add songs, remove their own, skip, pause, change volume; restrictive: add songs, remove their own, and vote to skip; host-only: nothing; collaborative: everything but clear the queue and end the session",
     ),
   hostUserId: z
     .string()
@@ -303,8 +304,9 @@ export function agentTools(coordinator: Coordinator, userId: string) {
     clear_queue: action("Clear all upcoming tracks from the queue.", (signal) =>
       coordinator.agentClear(userId, signal),
     ),
-    skip: action("Skip to the next track.", (signal) =>
-      coordinator.agentSkip(userId, signal),
+    skip: action(
+      "Skip to the next track. For a user who may only vote to skip, this casts their vote instead, and the result says how many votes there are of how many it needs.",
+      (signal) => coordinator.agentSkip(userId, signal),
     ),
     previous: action(
       "Go to the previous track, or restart the current track if it has been playing for more than a few seconds.",
@@ -531,13 +533,18 @@ Loop modes: ${loopModes.join(", ")}.`,
       () =>
         agent.generate({
           prompt,
-          abortSignal: AbortSignal.timeout(timeoutMs),
+          abortSignal: timeoutSignal("agent.generate", timeoutMs),
         }),
     );
     reply = agentCommandResult(result);
   } catch (error) {
     log.error(
-      { event: "agent_failed", userId: options.userId, err: error },
+      {
+        event: "agent_failed",
+        userId: options.userId,
+        durationMs: Date.now() - startedAt,
+        err: error,
+      },
       "Agent command failed",
     );
     reply = {

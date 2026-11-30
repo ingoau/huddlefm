@@ -1,6 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { capture as captureAnalytics } from "./analytics.ts";
 import type { AuditLog } from "./audit-log.ts";
+import {
+  deliberateMediaEnd,
+  mediaClose,
+  RejoinCancelled,
+  RejoinGiveUp,
+  type RejoinGiveUpReason,
+  rejoinAttempts,
+  rejoinBackoffMs,
+  rejoinResumeMs,
+  type HuddleRejoiner,
+  type MediaClose,
+} from "./auto-rejoin.ts";
 import { loadFatigue, skipBystanderShare } from "./fatigue.ts";
 import type { JoinedHuddle } from "./slack-huddle.ts";
 import {
@@ -179,6 +191,20 @@ import {
 } from "./user-settings.ts";
 
 // What redrawing Settings may change about it.
+type SkipVote = {
+  skipped?: Entry;
+  votes: number;
+  needed: number;
+  already: boolean;
+};
+
+function voteText(vote: SkipVote) {
+  const count = `${vote.votes} of ${vote.needed} votes`;
+  return vote.already
+    ? `You’ve already voted to skip this song. ${count} so far.`
+    : `Voted to skip. ${count} so far.`;
+}
+
 type SettingsChange = {
   tab?: SettingsTab;
   integrationPage?: number;
@@ -340,6 +366,20 @@ const openControlsNotice = "open-controls-v1";
 const openControlsNoticeText =
   "Heads up: everyone in the huddle can now skip, pause and change the volume by default, not just the host. You can change this under Settings › Host › Permissions.";
 const openControlsCapabilities = ["skip", "pause", "volume"];
+// What each permission lets someone do, for saying who may when they can't.
+const abilities: Record<string, string> = {
+  add: "add songs",
+  "add-bulk": "add albums, playlists and link lists",
+  "remove-own": "remove songs",
+  "manage-queue": "manage the queue",
+  "vote-skip": "vote to skip",
+  skip: "skip or seek",
+  pause: "pause or resume",
+  volume: "change the volume",
+  "configure-settings": "change settings",
+  clear: "clear the queue",
+  "end-session": "end the session",
+};
 
 const communismHostNotice =
   "Communism mode is on, so nobody can take over as host.";
@@ -456,6 +496,22 @@ export class Coordinator {
   // Whether the bot joined by itself, as the channel has auto join on, which
   // the player says until the first song is added.
   autoJoined = false;
+  // Rejoins the huddle when the media drops out of it unasked; index.ts sets
+  // it, and without it a dropped connection ends the session.
+  rejoinHuddle?: HuddleRejoiner;
+  // When the session started, kept through restores, for its length.
+  private readonly createdAt: number;
+  // What the session was doing before it was suspended to rejoin, for the
+  // end it comes to if the rejoin fails.
+  private rejoinFrom?: string;
+  // Why the session is suspended, for what its controls say meanwhile.
+  private suspendReason?: "restart" | "auto_rejoin";
+  // The channel the restored player is in, when the session was restored
+  // into another one: its companion channel, or out of it.
+  private restoredUiChannelId?: string;
+  // The song that was paused when the session was restored, which stays
+  // paused once it has been prepared again.
+  private resumePaused?: Entry;
   // Bumped whenever tracked membership actually changes, so a reconciliation
   // can tell that its snapshot of Slack's participant list went stale while
   // it was in flight.
@@ -546,6 +602,10 @@ export class Coordinator {
   private uiTs = "";
   private hostId: string | undefined;
   private allowed = new Set<string>(permissionPresets.default);
+  // Who has voted to skip the playing track, by its entry id: a new track
+  // starts a new vote.
+  private skipVotes = new Set<string>();
+  private skipVotesFor?: string;
   private serial = Promise.resolve();
   private preparations = new Map<string, AbortController>();
   /** What was playing before a restart, which plays first once it is back. */
@@ -675,6 +735,7 @@ export class Coordinator {
         ),
     };
     this.id = restored?.id ?? crypto.randomUUID();
+    this.createdAt = restored?.createdAt ?? Date.now();
     this.log = logger.child({
       component: "coordinator",
       sessionId: this.id,
@@ -771,6 +832,8 @@ export class Coordinator {
       this.watchedSeconds = restored.watchedSeconds ?? 0;
       this.revision = restored.revision;
       this.uiTs = restored.uiTs;
+      if (restored.channelId !== room.uiChannelId)
+        this.restoredUiChannelId = restored.channelId;
       this.allowed = new Set(restored.permissions);
       const entries = restored.tracks.map((track) => ({ ...track }));
       for (const entry of entries)
@@ -950,6 +1013,7 @@ export class Coordinator {
             this.current.form === "music_video"))
       )
         this.current.startAt = this.playbackSeconds;
+      if (this.state === "paused") this.resumePaused = this.current;
       this.current.status = "preparing";
       this.queue.unshift(this.current);
       this.interrupted = this.current;
@@ -961,6 +1025,7 @@ export class Coordinator {
       this.store.setTrack(entry.id, { status: "preparing", filePath: null });
     }
     this.store.activateSession(this.id, this.state);
+    await this.movePlayer();
     this.audit.record("session.resumed", actorId, {
       sessionId: this.id,
       huddleId: this.room.huddleId,
@@ -998,6 +1063,32 @@ export class Coordinator {
       },
       "Session resumed",
     );
+  }
+
+  // A session restored with its controls somewhere else, as it has or no
+  // longer needs a companion channel, posts its player there: the saved one
+  // is in the other channel, where it can't be updated as this one.
+  private async movePlayer() {
+    const previousChannelId = this.restoredUiChannelId;
+    if (previousChannelId === undefined) return;
+    this.restoredUiChannelId = undefined;
+    // Saved only once the new player is posted, so a failed post leaves the
+    // session where it was for the next restore to move, and doesn't fail
+    // this one.
+    try {
+      if (this.uiTs) await this.reanchor(previousChannelId);
+      this.store.setUiLocation(
+        this.id,
+        this.room.uiChannelId,
+        this.room.uiThreadTs,
+        this.room.companionChannelId,
+      );
+    } catch (error) {
+      this.log.error(
+        { event: "player_move_failed", previousChannelId, err: error },
+        "Could not move the player to its new channel",
+      );
+    }
   }
 
   private applyChannelDefaults(defaults: ChannelDefaults) {
@@ -1410,6 +1501,8 @@ export class Coordinator {
       count?: number;
       reason?: string;
       playing?: boolean;
+      code?: number;
+      message?: string;
     },
   ) {
     if (this.state === "suspended") return;
@@ -1490,7 +1583,159 @@ export class Coordinator {
     if (type === "track_ended" || type === "transition")
       return this.enqueue(() => this.advance(type, details?.entryId));
     if (type === "fatal" || type === "ended")
-      return this.enqueue(() => this.end(undefined, "media connection ended"));
+      return this.enqueue(() => this.mediaEnded(mediaClose(type, details)));
+  }
+
+  /**
+   * The media left the huddle without being asked. Unless that was meant, or
+   * nobody is left to listen, the session is saved and rejoins the huddle's
+   * current meeting, as it would after a restart; otherwise it ends.
+   */
+  private async mediaEnded(close: MediaClose) {
+    if (this.inactive()) return;
+    const rejoiner = this.rejoinHuddle;
+    const listeners = this.listenerCount();
+    const skipped = !rejoiner
+      ? "unavailable"
+      : deliberateMediaEnd(close)
+        ? "deliberate"
+        : !listeners
+          ? "nobody_left"
+          : !rejoiner.take()
+            ? "limit"
+            : undefined;
+    if (skipped || !rejoiner) {
+      if (skipped === "limit")
+        this.log.warn(
+          { event: "auto_rejoin_limited", ...close },
+          "Not rejoining the huddle again so soon",
+        );
+      await this.end(undefined, "media connection ended", {
+        media: { ...close, autoRejoin: skipped ?? "unavailable" },
+      });
+      return;
+    }
+    this.log.warn(
+      { event: "media_lost", ...close, participants: listeners },
+      "Lost the huddle connection; rejoining",
+    );
+    this.rejoinFrom = this.state;
+    await this.suspend(Date.now() + rejoinResumeMs, {
+      notice: "Lost the huddle connection, rejoining…",
+      reason: "auto_rejoin",
+    });
+    // Outside the queue: the rejoin restores the session into a new one.
+    void this.rejoin(rejoiner, close);
+  }
+
+  private async rejoin(rejoiner: HuddleRejoiner, close: MediaClose) {
+    const backoffMs = rejoiner.backoffMs ?? rejoinBackoffMs;
+    const startedAt = Date.now();
+    let gaveUp: RejoinGiveUpReason | undefined;
+    for (let attempt = 1; attempt <= rejoinAttempts; attempt++) {
+      await Bun.sleep(backoffMs[attempt - 1] ?? backoffMs.at(-1) ?? 0);
+      if (this.state !== "suspended") return;
+      const attemptAt = Date.now();
+      const fields = { sessionId: this.id, attempt, ...close };
+      this.audit.record("session.auto_rejoin_started", undefined, fields);
+      try {
+        await rejoiner.join(attempt);
+        this.audit.record("session.auto_rejoin_completed", undefined, {
+          ...fields,
+          durationMs: Date.now() - attemptAt,
+          totalMs: Date.now() - startedAt,
+        });
+        this.log.info(
+          { event: "auto_rejoin_completed", attempt, ...close },
+          "Rejoined the huddle",
+        );
+        return;
+      } catch (error) {
+        // The app is stopping: the session stays saved for its restart.
+        if (error instanceof RejoinCancelled) return;
+        const final =
+          attempt === rejoinAttempts || error instanceof RejoinGiveUp;
+        this.audit.record("session.auto_rejoin_failed", undefined, {
+          ...fields,
+          durationMs: Date.now() - attemptAt,
+          error: message(error),
+          final,
+        });
+        this.log.warn(
+          { event: "auto_rejoin_failed", attempt, final, ...close, err: error },
+          "Could not rejoin the huddle",
+        );
+        if (error instanceof RejoinGiveUp) gaveUp = error.reason;
+        if (final) break;
+      }
+    }
+    await this.enqueue(() => this.rejoinFailed(close, gaveUp));
+  }
+
+  // Ends the session the rejoin gave up on, with the Restore session button,
+  // unless another session has its huddle now.
+  private async rejoinFailed(close: MediaClose, gaveUp?: RejoinGiveUpReason) {
+    if (this.state !== "suspended") return;
+    if (gaveUp === "superseded") return this.retire(close);
+    // Nothing was rejoined, so it doesn't count against the session's rejoins.
+    if (gaveUp) this.rejoinHuddle?.refund?.();
+    this.state = this.rejoinFrom ?? "playing";
+    await this.end(
+      undefined,
+      gaveUp === "huddle_ended" ? "huddle ended" : "media connection ended",
+      { media: { ...close, autoRejoin: gaveUp ?? "failed" } },
+    );
+  }
+
+  /**
+   * Ends a session waiting on a rejoin whose huddle another session has
+   * taken over meanwhile, quietly: that session's channel and player stay as
+   * they are, and this one leaves no recap or Restore session button, only
+   * its old player saying where the music went.
+   */
+  private async retire(close: MediaClose) {
+    const state = this.rejoinFrom ?? "playing";
+    const reason = "another session took over the huddle";
+    this.log.info(
+      { event: "superseded", previousState: state },
+      "Another session has the huddle now; retiring this one",
+    );
+    this.state = "ended";
+    this.playbackScrobbling?.finish();
+    this.stopWork();
+    void this.closeVideoRequest("The session ended.");
+    clearTimeout(this.queueModalTimer);
+    this.queueViews.clear();
+    this.store.expireSession(this.id);
+    this.audit.record("session.ended", undefined, {
+      sessionId: this.id,
+      reason,
+      previousState: state,
+      tracksPlayed: this.history.length,
+      listenedSeconds: this.listenedSeconds,
+      ...close,
+      autoRejoin: "superseded",
+      participants: this.listenerCount(),
+      sessionSeconds: Math.round((Date.now() - this.createdAt) / 1000),
+    });
+    this.sessionChanged();
+    this.rejoinHuddle?.retired?.();
+    if (!this.uiTs) return;
+    const text =
+      "Session ended: a new HuddleFM session is playing in this huddle";
+    await this.slack
+      .update(this.room.uiChannelId, this.uiTs, text, [section(text)])
+      .catch((error) =>
+        this.log.error(
+          { event: "superseded_player_update_failed", err: error },
+          "Could not update the superseded player message",
+        ),
+      );
+  }
+
+  /** The people in the huddle, leaving out the bot. */
+  private listenerCount() {
+    return [...this.participants].filter((id) => id !== this.botUserId).length;
   }
 
   /**
@@ -1641,6 +1886,14 @@ export class Coordinator {
             status: current.status,
             automatic: Boolean(current.automatic),
             addedBy: current.requesterId,
+            ...(this.currentSkipVotes().length
+              ? {
+                  skipVotes: {
+                    votes: this.currentSkipVotes().length,
+                    needed: this.skipVotesNeeded(),
+                  },
+                }
+              : {}),
             ...(showing && current.chapters?.length
               ? {
                   chapters: current.chapters.map((chapter) => ({
@@ -2024,7 +2277,8 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "manage-queue")) return this.denied(userId);
+      if (!this.can(userId, "manage-queue"))
+        return this.denied(userId, "manage-queue");
       const index = this.queue.findIndex((track) => track.id === trackId);
       if (index < 0)
         return { ok: false as const, error: "That track is not in the queue." };
@@ -2074,7 +2328,8 @@ export class Coordinator {
   async agentShuffle(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "manage-queue")) return this.denied(userId);
+      if (!this.can(userId, "manage-queue"))
+        return this.denied(userId, "manage-queue");
       const shuffled = await this.applyShuffle(userId);
       if (!shuffled)
         return {
@@ -2088,7 +2343,7 @@ export class Coordinator {
   async agentClear(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "clear")) return this.denied(userId);
+      if (!this.can(userId, "clear")) return this.denied(userId, "clear");
       return { ok: true as const, cleared: await this.clearQueue(userId) };
     });
   }
@@ -2096,10 +2351,19 @@ export class Coordinator {
   async agentSkip(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      const voting = this.votesToSkip(userId);
+      if (!voting && !this.can(userId, "skip"))
+        return this.denied(userId, "skip");
       if (!this.current)
         return { ok: false as const, error: "Nothing is playing." };
-      const skipped = await this.skipCurrent(userId);
+      const vote = voting ? await this.voteToSkip(userId) : undefined;
+      if (vote && !vote.skipped)
+        return {
+          ok: true as const,
+          voted: { votes: vote.votes, needed: vote.needed },
+          message: voteText(vote),
+        };
+      const skipped = vote?.skipped ?? (await this.skipCurrent(userId));
       return {
         ok: true as const,
         skipped: { title: skipped.title, artist: skipped.artist },
@@ -2113,7 +2377,7 @@ export class Coordinator {
   async agentPrevious(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      if (!this.can(userId, "skip")) return this.denied(userId, "skip");
       const result = await this.goBack(userId);
       if (!result) return { ok: false as const, error: "Nothing is playing." };
       if (result.restarted)
@@ -2156,7 +2420,9 @@ export class Coordinator {
   }
 
   private async applyPause(userId: string, next: "paused" | "playing") {
-    if (!this.can(userId, "pause")) return this.denied(userId);
+    if (this.state === "suspended")
+      return { ok: false as const, error: this.suspendedNotice() };
+    if (!this.can(userId, "pause")) return this.denied(userId, "pause");
     if (!this.current)
       return { ok: false as const, error: "Nothing is playing." };
     if (this.state !== next) await this.setPlayback(userId, next);
@@ -2166,7 +2432,7 @@ export class Coordinator {
   async agentSeek(userId: string, seconds: number, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      if (!this.can(userId, "skip")) return this.denied(userId, "skip");
       if (!this.current)
         return { ok: false as const, error: "Nothing is playing." };
       if (this.current.live)
@@ -2191,7 +2457,7 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      if (!this.can(userId, "skip")) return this.denied(userId, "skip");
       const current = this.current;
       if (!current) return { ok: false as const, error: "Nothing is playing." };
       if (current.live)
@@ -2246,7 +2512,7 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "pause")) return this.denied(userId);
+      if (!this.can(userId, "pause")) return this.denied(userId, "pause");
       if (!this.videoMode)
         return { ok: false as const, error: "Captions are for video mode." };
       if (enabled !== this.captions) {
@@ -2278,7 +2544,7 @@ export class Coordinator {
   async agentSetVolume(userId: string, percent: number, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "volume")) return this.denied(userId);
+      if (!this.can(userId, "volume")) return this.denied(userId, "volume");
       if (!Number.isFinite(percent) || percent < 0 || percent > 100)
         return {
           ok: false as const,
@@ -2300,7 +2566,7 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "volume")) return this.denied(userId);
+      if (!this.can(userId, "volume")) return this.denied(userId, "volume");
       if (!Number.isFinite(change))
         return { ok: false as const, error: "Change must be a number." };
       const percent = Math.min(
@@ -2620,6 +2886,13 @@ export class Coordinator {
         hostId: this.hostId ?? null,
         communism: this.communism,
         allowed: capabilities.filter((value) => this.allowed.has(value)),
+        // Who has voted to skip what's playing, while anyone has.
+        skipVotes: this.currentSkipVotes().length
+          ? {
+              userIds: this.currentSkipVotes(),
+              needed: this.skipVotesNeeded(),
+            }
+          : null,
         loopMode: this.loopMode,
         queueLimit: this.config.queueLimit,
         player: this.uiTs
@@ -2861,7 +3134,9 @@ export class Coordinator {
           (this.state === "paused") === (command.type === "pause")
         ) {
           await this.primeManager(userId);
-          return this.can(userId, "pause") ? { ok: true } : this.denied(userId);
+          return this.can(userId, "pause")
+            ? { ok: true }
+            : this.denied(userId, "pause");
         }
         return press("toggle_playback");
       case "seek":
@@ -2994,7 +3269,7 @@ export class Coordinator {
       };
     await this.primeManager(userId);
     if (!this.can(userId, "add") && !this.can(userId, "add-bulk"))
-      return this.denied(userId);
+      return this.denied(userId, "add");
     const options = await this.jellyfinUi.search(userId, text);
     return {
       ok: true,
@@ -3127,7 +3402,7 @@ export class Coordinator {
     if (!text) return { ok: true, results: [] };
     await this.primeManager(userId);
     if (!this.can(userId, "add") && !this.can(userId, "add-bulk"))
-      return this.denied(userId);
+      return this.denied(userId, "add");
     try {
       const options = (await this.suggestions(
         this.playerInteraction(userId, "selection", { value: text }),
@@ -3198,7 +3473,8 @@ export class Coordinator {
   // answer over is over.
   private async pluginEnd(userId: string, command: PluginCommand) {
     await this.primeRoles(userId, true);
-    if (!this.can(userId, "end-session")) return this.denied(userId);
+    if (!this.can(userId, "end-session"))
+      return this.denied(userId, "end-session");
     const save =
       command.save === "channel" || command.save === "user"
         ? command.save
@@ -3382,6 +3658,9 @@ export class Coordinator {
     if (isNew) {
       void this.promptScrobbling(userId);
       this.prefetchRecommendations(userId);
+      // More people need more votes to skip.
+      if (this.currentSkipVotes().length)
+        void this.enqueue(() => this.skipVotesChanged());
     }
     this.refreshIdle();
     this.log.info(
@@ -3398,6 +3677,8 @@ export class Coordinator {
       this.plugins.changed();
       // out of the huddle, they're off its data channel too
       this.plugins.forget(userId);
+      if (this.skipVotesFor && this.skipVotes.size)
+        void this.enqueue(() => this.recountSkipVotes());
     }
     this.playbackScrobbling?.memberLeft(userId);
     if (this.state === "suspended" || userId === this.botUserId) return;
@@ -3472,60 +3753,90 @@ export class Coordinator {
   suspendForRestart(resumeUntil: number, detach = false) {
     return this.enqueue(async () => {
       if (this.inactive()) return false;
-      const startedAt = Date.now();
-      this.log.info(
-        { event: "suspend_started", detach },
-        "Suspending session for restart",
-      );
-      const notice = detach
+      await this.suspend(resumeUntil, {
+        detach,
+        reason: "restart",
+        ...(detach
+          ? {}
+          : {
+              notice: "HuddleFM is restarting. Playback should resume shortly.",
+            }),
+      });
+      return true;
+    });
+  }
+
+  // Saves the session to be resumed by a new coordinator: after a restart,
+  // or once it has rejoined the huddle.
+  private async suspend(
+    resumeUntil: number,
+    options: {
+      detach?: boolean;
+      notice?: string;
+      reason: "restart" | "auto_rejoin";
+    },
+  ) {
+    const detach = Boolean(options.detach);
+    const startedAt = Date.now();
+    this.log.info(
+      { event: "suspend_started", detach, reason: options.reason },
+      "Suspending session for restart",
+    );
+    const notice =
+      options.notice === undefined
         ? undefined
         : this.post(
             this.room.uiChannelId,
             this.room.uiThreadTs,
-            "HuddleFM is restarting. Playback should resume shortly.",
+            options.notice,
           ).catch((error) =>
             this.log.error(
               { event: "restart_notice_failed", err: error },
               "Could not post restart notice",
             ),
           );
-      if (detach) {
-        this.updating = true;
-        this.render();
-      }
-      // The player shows what will resume, which the last click may not have
-      // reached Slack with yet.
-      await this.settlePlayer();
-      const state = this.state;
-      this.state = "suspended";
-      this.playbackScrobbling?.pause();
-      this.stopWork();
-      this.store.suspendSession(
-        this.id,
-        {
-          state,
-          playbackSeconds: this.playbackSeconds,
-          displayMode: this.displayMode,
-          anchorEnabled: this.anchorEnabled,
-          queue: this.queue.map((track) => track.id),
-        },
-        resumeUntil,
-      );
-      this.audit.record("session.suspended", undefined, {
-        sessionId: this.id,
-        resumeUntil,
-      });
-      this.dropIntegrations("session.suspended");
-      if (!detach) {
-        this.sendMedia({ type: "leave" });
-        await Promise.all([this.leaveMedia(), notice]);
-      }
-      this.log.info(
-        { event: "suspended", detach, durationMs: Date.now() - startedAt },
-        "Session suspended for restart",
-      );
-      return true;
+    if (detach) {
+      this.updating = true;
+      this.render();
+    }
+    // The player shows what will resume, which the last click may not have
+    // reached Slack with yet.
+    await this.settlePlayer();
+    const state = this.state;
+    this.state = "suspended";
+    this.suspendReason = options.reason;
+    this.playbackScrobbling?.pause();
+    this.stopWork();
+    this.store.suspendSession(
+      this.id,
+      {
+        state,
+        playbackSeconds: this.playbackSeconds,
+        displayMode: this.displayMode,
+        anchorEnabled: this.anchorEnabled,
+        queue: this.queue.map((track) => track.id),
+      },
+      resumeUntil,
+    );
+    this.audit.record("session.suspended", undefined, {
+      sessionId: this.id,
+      resumeUntil,
+      reason: options.reason,
     });
+    this.dropIntegrations("session.suspended", options.reason);
+    if (!detach) {
+      this.sendMedia({ type: "leave" });
+      await Promise.all([this.leaveMedia(), notice]);
+    }
+    this.log.info(
+      {
+        event: "suspended",
+        detach,
+        reason: options.reason,
+        durationMs: Date.now() - startedAt,
+      },
+      "Session suspended for restart",
+    );
   }
 
   private enqueue<T>(work: () => Promise<T> | T) {
@@ -3758,7 +4069,7 @@ export class Coordinator {
     });
     await this.notice(
       interaction.userId,
-      "You do not have permission for that.",
+      await this.missingPermission(capability),
     );
     return false;
   }
@@ -3778,15 +4089,36 @@ export class Coordinator {
     return this.state === "ended" || this.state === "suspended";
   }
 
+  // What the controls say while the session waits to be resumed.
+  private suspendedNotice() {
+    return this.suspendReason === "auto_rejoin"
+      ? "HuddleFM lost the huddle connection and is rejoining. Playback should resume shortly."
+      : "HuddleFM is restarting. Playback should resume shortly.";
+  }
+
   // What an agent hears when it lacks a capability: outsiders are told to
-  // join, and everyone else that this is not theirs to do.
-  private denied(userId: string) {
+  // join, and everyone else who decides what they may do.
+  private async denied(userId: string, capability?: string) {
     return {
       ok: false as const,
       error: this.canUsePlayer(userId)
-        ? "You do not have permission for that."
+        ? await this.missingPermission(capability)
         : "Join the huddle before using the player.",
     };
+  }
+
+  // Says who may do what someone was refused, without pinging them: the host
+  // sets what everyone else may do.
+  private async missingPermission(capability?: string) {
+    const ability = capability ? abilities[capability] : undefined;
+    if (!ability) return "You do not have permission for that.";
+    const hostId = this.hostId;
+    if (!hostId || this.communism)
+      return `You can’t ${ability} in this session.`;
+    const host = await this.slack.displayName(hostId).catch(() => undefined);
+    return host
+      ? `Only the host (${escape(host)}) can ${ability} in this session.`
+      : `Only the host can ${ability} in this session.`;
   }
 
   async requestIntegrationControl(options: {
@@ -4390,10 +4722,17 @@ export class Coordinator {
     });
   }
 
-  private dropIntegrations(event: "session.ended" | "session.suspended") {
+  private dropIntegrations(
+    event: "session.ended" | "session.suspended",
+    suspendReason?: "restart" | "auto_rejoin",
+  ) {
     this.notifyIntegrations(event);
     const ended =
-      event === "session.ended" ? "the session ended" : "HuddleFM restarted";
+      event === "session.ended"
+        ? "the session ended"
+        : suspendReason === "auto_rejoin"
+          ? "HuddleFM lost the huddle connection"
+          : "HuddleFM restarted";
     const reason = event === "session.ended" ? "session_ended" : "suspended";
     for (const [userId, grant] of this.integrations) {
       this.audit.record("integration.ended", undefined, {
@@ -5702,6 +6041,9 @@ export class Coordinator {
       this.log.info({ event: "queue_idle" }, "No playable track in queue");
       return this.refreshIdle();
     }
+    // The song that was paused when the session was restored stays paused.
+    const paused = next === this.resumePaused && this.state === "paused";
+    this.resumePaused = undefined;
     this.queue.splice(this.queue.indexOf(next), 1);
     this.queueChanged();
     this.current = next;
@@ -5728,18 +6070,21 @@ export class Coordinator {
         next.listenerIds ?? [],
       ].slice(-autoplayCreditWindow);
     }
-    this.state = "playing";
+    this.state = paused ? "paused" : "playing";
     this.store.setTrack(next.id, { status: "playing" });
     this.store.setSession(this.id, {
-      status: "playing",
+      status: this.state,
       playbackSeconds: this.playbackSeconds,
     });
+    this.clearSkipVotes();
     this.audit.record("track.started", undefined, {
       sessionId: this.id,
       ...auditTrack(next),
     });
     this.notifyTrack("track.started", next);
-    this.notifyIntegrations("playback.playing", { state: "playing" });
+    this.notifyIntegrations(paused ? "playback.paused" : "playback.playing", {
+      state: this.state,
+    });
     this.sessionChanged();
     this.log.info(
       {
@@ -5759,7 +6104,8 @@ export class Coordinator {
     this.sendMedia(await this.playMessage(next));
     if (this.playbackSeconds)
       this.sendMedia({ type: "seek", seconds: this.playbackSeconds });
-    this.jellyfinUi?.playing(next, this.playbackSeconds, false, true);
+    if (paused) this.sendMedia({ type: "pause" });
+    this.jellyfinUi?.playing(next, this.playbackSeconds, paused, true);
     if (next.live) this.sendLyrics(next);
     else if (!this.videoMode)
       void this.loadLyrics(next).then((lyrics) => {
@@ -6215,6 +6561,7 @@ export class Coordinator {
           introSeconds: this.current.introSeconds ?? 0,
         });
         this.startScrobbling(this.current, 0);
+        this.clearSkipVotes();
         this.notifyTrack("track.started", this.current);
         await this.render();
         return;
@@ -6381,23 +6728,116 @@ export class Coordinator {
   }
 
   private async next(interaction: Interaction, expectedId?: string) {
-    if (!(await this.require(interaction, "skip"))) return;
+    const userId = interaction.userId;
+    const voting = this.votesToSkip(userId);
+    if (!voting && !(await this.require(interaction, "skip"))) return;
     if (!expectedId || this.current?.id !== expectedId)
-      return this.notice(
-        interaction.userId,
-        "Nothing was playing when you pressed Next.",
-      );
-    await this.skipCurrent(interaction.userId);
+      return this.notice(userId, "Nothing was playing when you pressed Next.");
+    if (!voting) return void (await this.skipCurrent(userId));
+    const vote = await this.voteToSkip(userId);
+    if (!vote.skipped) await this.notice(userId, voteText(vote), "info");
+  }
+
+  // Whether pressing Skip casts a vote rather than skipping: for someone in
+  // the huddle who may vote to skip but not skip outright.
+  private votesToSkip(userId: string) {
+    return (
+      !this.can(userId, "skip") &&
+      this.participants.has(userId) &&
+      this.can(userId, "vote-skip")
+    );
+  }
+
+  // The votes to skip the playing track from people still in the huddle who
+  // may still only vote: a change of permissions can take theirs away, or
+  // let them skip outright.
+  private currentSkipVotes() {
+    if (!this.current || this.skipVotesFor !== this.current.id) return [];
+    return [...this.skipVotes].filter(
+      (id) => id !== this.botUserId && this.votesToSkip(id),
+    );
+  }
+
+  // Each play of a track starts a new vote, as when Previous or loop brings
+  // back one that was voted on.
+  private clearSkipVotes() {
+    this.skipVotes.clear();
+    this.skipVotesFor = undefined;
+  }
+
+  // More than half of the people in the huddle, not counting the bot.
+  private skipVotesNeeded() {
+    const people = [...this.participants].filter(
+      (id) => id !== this.botUserId,
+    ).length;
+    return Math.floor(people / 2) + 1;
+  }
+
+  // Counts a vote to skip the playing track, and skips it once more than half
+  // the huddle has voted. Whoever added the track skips it on their own vote.
+  // Callers have checked that one is playing.
+  private async voteToSkip(userId: string): Promise<SkipVote> {
+    const current = this.current!;
+    if (this.skipVotesFor !== current.id) {
+      this.skipVotes.clear();
+      this.skipVotesFor = current.id;
+    }
+    const already = this.skipVotes.has(userId);
+    this.skipVotes.add(userId);
+    const votes = this.currentSkipVotes().length;
+    const needed = this.skipVotesNeeded();
+    const own = current.requesterId === userId;
+    if (!already)
+      this.audit.record("track.skip_voted", userId, {
+        sessionId: this.id,
+        ...auditTrack(current),
+        votes,
+        needed,
+        ...(own ? { own: true } : {}),
+      });
+    if (own || votes >= needed) {
+      const skipped = await this.skipCurrent(userId, {
+        votes,
+        needed,
+        ...(own ? { own: true } : {}),
+      });
+      return { skipped, votes, needed, already };
+    }
+    await this.skipVotesChanged();
+    return { votes, needed, already };
+  }
+
+  // Skips the playing track if those who left the huddle tipped its vote:
+  // fewer people need fewer votes.
+  private async recountSkipVotes() {
+    if (this.inactive() || !this.current) return;
+    const votes = this.currentSkipVotes().length;
+    // the last voter gone takes the count off Skip
+    if (!votes) return this.skipVotesChanged();
+    const needed = this.skipVotesNeeded();
+    if (votes < needed) return this.skipVotesChanged();
+    // The skip is the voters', so the last vote stands for them.
+    const voters = this.currentSkipVotes();
+    await this.skipCurrent(voters.at(-1)!, { votes, needed });
+  }
+
+  private async skipVotesChanged() {
+    this.plugins.changed();
+    await this.render();
   }
 
   // Skips the playing track. Callers have checked that one is playing.
-  private async skipCurrent(userId: string) {
+  private async skipCurrent(
+    userId: string,
+    vote?: { votes: number; needed: number; own?: boolean },
+  ) {
     const skipped = this.current!;
     this.audit.record("track.skipped", userId, {
       sessionId: this.id,
       ...auditTrack(skipped),
       playedSeconds: Math.round(this.playbackSeconds),
       duration: skipped.duration,
+      ...(vote ? { vote } : {}),
     });
     this.notifyTrack("track.skipped", skipped);
     this.store.incrementUsage("next");
@@ -6498,6 +6938,9 @@ export class Coordinator {
   }
 
   private async toggle(interaction: Interaction) {
+    // Saved as it was for its resume, which a change now would not reach.
+    if (this.state === "suspended")
+      return this.notice(interaction.userId, this.suspendedNotice());
     if (!(await this.require(interaction, "pause")) || !this.current) return;
     await this.setPlayback(
       interaction.userId,
@@ -8940,6 +9383,7 @@ export class Coordinator {
   private liveBlocks() {
     const id = `${this.id}_${this.revision}`;
     const current = this.current;
+    const skipVotes = this.currentSkipVotes().length;
     const next = this.queue[0];
     const findingAutoplay = !next && this.autoplayPending;
     // Nothing playing, queued, or being chosen: offer to start something
@@ -8980,7 +9424,15 @@ export class Coordinator {
                     icon(this.state === "paused" ? ":ms-play:" : ":ms-pause:"),
                     { style: "primary", value },
                   ),
-                  button("next_track", icon(":ms-skip-forward:"), { value }),
+                  button(
+                    "next_track",
+                    icon(
+                      skipVotes
+                        ? `:ms-skip-forward: ${skipVotes}/${this.skipVotesNeeded()}`
+                        : ":ms-skip-forward:",
+                    ),
+                    { value },
+                  ),
                 ]),
                 actions(`volume_${id}`, [
                   button("volume_down", icon(":ms-speaker-low-volume:"), {
@@ -9904,7 +10356,12 @@ export class Coordinator {
   private async end(
     userId: string | undefined,
     reason: string,
-    options: { save?: { owner: SessionSaveOwner; name: string } } = {},
+    options: {
+      save?: { owner: SessionSaveOwner; name: string };
+      // Why the media connection ended, when that ended the session, and why
+      // it did not rejoin the huddle.
+      media?: MediaClose & { autoRejoin: string };
+    } = {},
   ): Promise<boolean> {
     if (this.state === "ended") return false;
     if (userId && !this.can(userId, "end-session")) {
@@ -9947,13 +10404,24 @@ export class Coordinator {
       },
       Date.now() + endRestoreMs,
     );
+    const diagnostics = {
+      ...options.media,
+      participants: this.listenerCount(),
+      sessionSeconds: Math.round((Date.now() - this.createdAt) / 1000),
+    };
     this.audit.record("session.ended", userId, {
       sessionId: this.id,
       reason,
       previousState: state,
       tracksPlayed: this.history.length,
       listenedSeconds: this.listenedSeconds,
+      ...diagnostics,
     });
+    if (options.media)
+      this.log.warn(
+        { event: "media_ended_session", reason, ...diagnostics },
+        "The media connection ended the session",
+      );
     this.dropIntegrations("session.ended");
     this.sessionChanged();
     this.sendMedia({ type: "leave" });
@@ -9993,6 +10461,7 @@ export class Coordinator {
         {
           event: "ended",
           reason,
+          ...diagnostics,
           tracksPlayed: this.history.length,
           listenedSeconds: this.listenedSeconds,
           durationMs: Date.now() - startedAt,

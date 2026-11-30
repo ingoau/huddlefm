@@ -89,7 +89,7 @@ Bots request the same capability IDs huddle participants can get. The host must 
 | `clear`              | Clear queue                                                 |
 | `end-session`        | End session                                                 |
 
-Never grantable: transfer or claim host, change the session permission preset, start communism mode, or personal scrobbling. `settings` never accepts `permissionPreset`, `hostUserId` or `communism`.
+Never grantable: `vote-skip`, which is for people in the huddle, transfer or claim host, change the session permission preset, start communism mode, or personal scrobbling. `settings` never accepts `permissionPreset`, `hostUserId` or `communism`.
 
 Controllers do not need to be in the huddle. Multiple bots can hold grants at once. The player shows them next to Host as `Controlling: <@bot>`.
 
@@ -117,7 +117,7 @@ Subscribe in `request_control`. Events are top-level DMs (not threaded):
 | `volume`         | `volume.changed`                                                                     |
 | `session`        | `session.ended`, `session.suspended`                                                 |
 
-Grants are not restored after a restart. Listen for `session.ended` / `session.suspended` and send `request_control` again.
+Grants are not restored after a restart, or after the bot rejoins a huddle it lost its connection to. Listen for `session.ended` / `session.suspended` and send `request_control` again.
 
 ## Audit log
 
