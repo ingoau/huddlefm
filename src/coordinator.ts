@@ -504,6 +504,14 @@ export class Coordinator {
   // What the session was doing before it was suspended to rejoin, for the
   // end it comes to if the rejoin fails.
   private rejoinFrom?: string;
+  // Why the session is suspended, for what its controls say meanwhile.
+  private suspendReason?: "restart" | "auto_rejoin";
+  // The channel the restored player is in, when the session was restored
+  // into another one: its companion channel, or out of it.
+  private restoredUiChannelId?: string;
+  // The song that was paused when the session was restored, which stays
+  // paused once it has been prepared again.
+  private resumePaused?: Entry;
   // Bumped whenever tracked membership actually changes, so a reconciliation
   // can tell that its snapshot of Slack's participant list went stale while
   // it was in flight.
@@ -824,6 +832,8 @@ export class Coordinator {
       this.watchedSeconds = restored.watchedSeconds ?? 0;
       this.revision = restored.revision;
       this.uiTs = restored.uiTs;
+      if (restored.channelId !== room.uiChannelId)
+        this.restoredUiChannelId = restored.channelId;
       this.allowed = new Set(restored.permissions);
       const entries = restored.tracks.map((track) => ({ ...track }));
       for (const entry of entries)
@@ -1003,6 +1013,7 @@ export class Coordinator {
             this.current.form === "music_video"))
       )
         this.current.startAt = this.playbackSeconds;
+      if (this.state === "paused") this.resumePaused = this.current;
       this.current.status = "preparing";
       this.queue.unshift(this.current);
       this.interrupted = this.current;
@@ -1014,6 +1025,7 @@ export class Coordinator {
       this.store.setTrack(entry.id, { status: "preparing", filePath: null });
     }
     this.store.activateSession(this.id, this.state);
+    await this.movePlayer();
     this.audit.record("session.resumed", actorId, {
       sessionId: this.id,
       huddleId: this.room.huddleId,
@@ -1051,6 +1063,22 @@ export class Coordinator {
       },
       "Session resumed",
     );
+  }
+
+  // A session restored with its controls somewhere else, as it has or no
+  // longer needs a companion channel, posts its player there: the saved one
+  // is in the other channel, where it can't be updated as this one.
+  private async movePlayer() {
+    const previousChannelId = this.restoredUiChannelId;
+    if (previousChannelId === undefined) return;
+    this.restoredUiChannelId = undefined;
+    this.store.setUiLocation(
+      this.id,
+      this.room.uiChannelId,
+      this.room.uiThreadTs,
+      this.room.companionChannelId,
+    );
+    if (this.uiTs) await this.reanchor(previousChannelId);
   }
 
   private applyChannelDefaults(defaults: ChannelDefaults) {
@@ -2382,6 +2410,8 @@ export class Coordinator {
   }
 
   private async applyPause(userId: string, next: "paused" | "playing") {
+    if (this.state === "suspended")
+      return { ok: false as const, error: this.suspendedNotice() };
     if (!this.can(userId, "pause")) return this.denied(userId, "pause");
     if (!this.current)
       return { ok: false as const, error: "Nothing is playing." };
@@ -3764,6 +3794,7 @@ export class Coordinator {
     await this.settlePlayer();
     const state = this.state;
     this.state = "suspended";
+    this.suspendReason = options.reason;
     this.playbackScrobbling?.pause();
     this.stopWork();
     this.store.suspendSession(
@@ -3782,7 +3813,7 @@ export class Coordinator {
       resumeUntil,
       reason: options.reason,
     });
-    this.dropIntegrations("session.suspended");
+    this.dropIntegrations("session.suspended", options.reason);
     if (!detach) {
       this.sendMedia({ type: "leave" });
       await Promise.all([this.leaveMedia(), notice]);
@@ -4046,6 +4077,13 @@ export class Coordinator {
 
   private inactive() {
     return this.state === "ended" || this.state === "suspended";
+  }
+
+  // What the controls say while the session waits to be resumed.
+  private suspendedNotice() {
+    return this.suspendReason === "auto_rejoin"
+      ? "HuddleFM lost the huddle connection and is rejoining. Playback should resume shortly."
+      : "HuddleFM is restarting. Playback should resume shortly.";
   }
 
   // What an agent hears when it lacks a capability: outsiders are told to
@@ -4674,10 +4712,17 @@ export class Coordinator {
     });
   }
 
-  private dropIntegrations(event: "session.ended" | "session.suspended") {
+  private dropIntegrations(
+    event: "session.ended" | "session.suspended",
+    suspendReason?: "restart" | "auto_rejoin",
+  ) {
     this.notifyIntegrations(event);
     const ended =
-      event === "session.ended" ? "the session ended" : "HuddleFM restarted";
+      event === "session.ended"
+        ? "the session ended"
+        : suspendReason === "auto_rejoin"
+          ? "HuddleFM lost the huddle connection"
+          : "HuddleFM restarted";
     const reason = event === "session.ended" ? "session_ended" : "suspended";
     for (const [userId, grant] of this.integrations) {
       this.audit.record("integration.ended", undefined, {
@@ -5986,6 +6031,9 @@ export class Coordinator {
       this.log.info({ event: "queue_idle" }, "No playable track in queue");
       return this.refreshIdle();
     }
+    // The song that was paused when the session was restored stays paused.
+    const paused = next === this.resumePaused && this.state === "paused";
+    this.resumePaused = undefined;
     this.queue.splice(this.queue.indexOf(next), 1);
     this.queueChanged();
     this.current = next;
@@ -6012,10 +6060,10 @@ export class Coordinator {
         next.listenerIds ?? [],
       ].slice(-autoplayCreditWindow);
     }
-    this.state = "playing";
+    this.state = paused ? "paused" : "playing";
     this.store.setTrack(next.id, { status: "playing" });
     this.store.setSession(this.id, {
-      status: "playing",
+      status: this.state,
       playbackSeconds: this.playbackSeconds,
     });
     this.clearSkipVotes();
@@ -6024,7 +6072,9 @@ export class Coordinator {
       ...auditTrack(next),
     });
     this.notifyTrack("track.started", next);
-    this.notifyIntegrations("playback.playing", { state: "playing" });
+    this.notifyIntegrations(paused ? "playback.paused" : "playback.playing", {
+      state: this.state,
+    });
     this.sessionChanged();
     this.log.info(
       {
@@ -6044,7 +6094,8 @@ export class Coordinator {
     this.sendMedia(await this.playMessage(next));
     if (this.playbackSeconds)
       this.sendMedia({ type: "seek", seconds: this.playbackSeconds });
-    this.jellyfinUi?.playing(next, this.playbackSeconds, false, true);
+    if (paused) this.sendMedia({ type: "pause" });
+    this.jellyfinUi?.playing(next, this.playbackSeconds, paused, true);
     if (next.live) this.sendLyrics(next);
     else if (!this.videoMode)
       void this.loadLyrics(next).then((lyrics) => {
@@ -6877,6 +6928,9 @@ export class Coordinator {
   }
 
   private async toggle(interaction: Interaction) {
+    // Saved as it was for its resume, which a change now would not reach.
+    if (this.state === "suspended")
+      return this.notice(interaction.userId, this.suspendedNotice());
     if (!(await this.require(interaction, "pause")) || !this.current) return;
     await this.setPlayback(
       interaction.userId,

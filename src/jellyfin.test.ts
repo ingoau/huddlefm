@@ -295,6 +295,23 @@ test("never reaches a server without the proxy", async () => {
   );
 });
 
+test("a server that doesn't answer keeps why, for analytics", async () => {
+  const failure = new Error("timed out");
+  const jellyfin = new Jellyfin({
+    proxy: () => "http://127.0.0.1:1",
+    fetch: async () => {
+      throw failure;
+    },
+    limits: () => defaultVideoLimits,
+  });
+  const error = await jellyfin
+    .quickConnectEnabled("https://1.1.1.1")
+    .catch((e) => e);
+  expect(error).toBeInstanceOf(JellyfinError);
+  expect(error.message).toBe("The Jellyfin server didn’t answer");
+  expect(error.cause).toBe(failure);
+});
+
 test("links with Quick Connect, falling back to GET on older servers", async () => {
   let approved = false;
   const { jellyfin, calls } = fakeServer({

@@ -216,8 +216,9 @@ export class JellyfinError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "JellyfinError";
   }
 
@@ -438,7 +439,9 @@ export class Jellyfin {
       });
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      throw new JellyfinError("The Jellyfin server didn’t answer");
+      throw new JellyfinError("The Jellyfin server didn’t answer", undefined, {
+        cause: error,
+      });
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});

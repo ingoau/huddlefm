@@ -11049,6 +11049,114 @@ test("leaves a session rejoining when the app stops, for its restart", async () 
   expect(result.suspensions).toHaveLength(1);
 });
 
+test("a session waiting to rejoin refuses playback changes and still gives up properly", async () => {
+  const result = setup(undefined, undefined, pausedSaved());
+  let fail = () => {};
+  const failed = new Promise<void>((_, reject) => {
+    fail = () => reject(new Error("rooms.join HTTP 500"));
+  });
+  failed.catch(() => {});
+  const rejoin = rejoiner(() => failed);
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.resume();
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => rejoin.attempts.length > 0);
+  const notice =
+    "HuddleFM lost the huddle connection and is rejoining. Playback should resume shortly.";
+  await result.coordinator.action({
+    ...interaction(result.coordinator, "toggle_playback"),
+    messageTs: "player",
+  });
+  expect(result.ephemeral).toContain(notice);
+  expect(await result.coordinator.agentToggle("host")).toEqual({
+    ok: false,
+    error: notice,
+  });
+  fail();
+  await until(() =>
+    JSON.stringify(result.posted.at(-1)).includes("restore_session"),
+  );
+  expect(rejoin.attempts).toEqual([1, 2]);
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({ previousState: "paused", autoRejoin: "failed" }),
+  ]);
+});
+
+test("a session restored elsewhere posts its player there", async () => {
+  // Its controls were in a companion channel it no longer needs.
+  const result = setup(undefined, undefined, {
+    ...pausedSaved(),
+    channelId: "companion",
+    threadTs: "",
+    companionChannelId: "companion",
+  });
+  await result.coordinator.resume();
+  expect(result.posted[0]).toEqual([
+    "channel",
+    "1.0",
+    "HuddleFM player",
+    expect.anything(),
+  ]);
+  expect(result.deleted).toContainEqual(["companion", "player"]);
+  expect(
+    result.updates.map((update) => (update as unknown[])[1]),
+  ).not.toContain("player");
+  await result.coordinator.endFromSlack();
+
+  const same = setup(undefined, undefined, pausedSaved());
+  await same.coordinator.resume();
+  expect(same.deleted).toEqual([]);
+  expect(same.posted).toEqual([]);
+  await same.coordinator.endFromSlack();
+});
+
+test("a paused song prepared again after a restore stays paused", async () => {
+  const tracks = {
+    prepareVideo: async () => ({
+      stream: { url: "https://93.184.216.34/interrupted" },
+      form: "video",
+    }),
+    transition: () => undefined,
+    streamProxy: "http://127.0.0.1:4000",
+  } as unknown as TrackCatalog;
+  const result = setup(tracks, undefined, {
+    ...pausedSaved(),
+    mediaMode: "video",
+    tracks: [
+      {
+        id: "interrupted",
+        requesterId: "host",
+        sourceInput: "https://www.youtube.com/watch?v=interrupted",
+        canonicalUrl: "https://www.youtube.com/watch?v=interrupted",
+        sourceId: "interrupted",
+        title: "Interrupted",
+        artist: "Channel",
+        kind: "video",
+        form: "video",
+        status: "playing",
+      },
+    ],
+  });
+  await result.coordinator.resume("restorer");
+  await until(() =>
+    result.media.some((message: any) => message.type === "play"),
+  );
+  const play = result.media.findIndex(
+    (message: any) => message.type === "play",
+  );
+  expect(result.media.slice(play + 1)).toContainEqual({
+    type: "seek",
+    seconds: 42,
+  });
+  expect(result.media.slice(play + 1)).toContainEqual({ type: "pause" });
+  expect(result.coordinator.agentStatus("host")).toMatchObject({
+    state: "paused",
+  });
+  await result.coordinator.endFromSlack();
+});
+
 test("ends the session instead of rejoining too often or to nobody", async () => {
   const limited = setup();
   const rejoin = rejoiner(undefined, () => false);
