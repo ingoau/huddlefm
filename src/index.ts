@@ -1197,7 +1197,9 @@ async function joinHuddle(
   } catch (err) {
     if (companionChannelId) {
       companions.abortSetup(companionChannelId, preparedParticipantIds);
-      if (runtime?.coordinator) {
+      // A restore keeps its saved session, and its controls, for the next
+      // attempt; giving up on it ends them.
+      if (runtime?.coordinator && !restored) {
         companions.endSession(
           runtime.coordinator.id,
           companionChannelId,
@@ -1269,7 +1271,13 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
         });
       await joinsSettled(channelId, saved.callId);
       if (huddleHeld(channelId, saved.callId)) throw taken();
-      const room = await savedHuddleRoom(saved);
+      const room = await savedHuddleRoom(saved).catch((error) => {
+        if (shuttingDown)
+          throw new RejoinCancelled("HuddleFM is shutting down", {
+            cause: error,
+          });
+        throw error;
+      });
       if (!room) throw new RejoinGiveUp("The huddle ended", "huddle_ended");
       const listeners = room.participantIds.filter(
         (userId) => userId !== botUserId && !config.excludedUserIds.has(userId),
