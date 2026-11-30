@@ -14,7 +14,9 @@ test("names the media's close code and keeps its reason short and safe", () => {
   const fatal = mediaClose("fatal", {
     message: `token=xoxc-123 ${"x".repeat(500)}`,
   });
-  expect(fatal.mediaCode).toBeUndefined();
+  // The media's start failed, which its `ended` after it would say.
+  expect(fatal.mediaCode).toBe(18);
+  expect(fatal.mediaCodeName).toBe("taskFailed");
   expect(fatal.mediaMessage).toStartWith("token=[redacted]");
   expect(fatal.mediaMessage!.length).toBe(200);
 });
@@ -40,4 +42,17 @@ test("allows a session a few rejoins an hour", () => {
   expect(budget.take("a", 60_000)).toBeTrue();
   expect(budget.take("a", 60_000)).toBeFalse();
   expect(budget.take("a", 60_001)).toBeTrue();
+});
+
+test("gives back a rejoin that had nothing to rejoin, and forgets ended sessions", () => {
+  const budget = new RejoinBudget(1, 60_000);
+  expect(budget.take("a", 0)).toBeTrue();
+  expect(budget.take("a", 1)).toBeFalse();
+  budget.refund("a");
+  expect(budget.take("a", 2)).toBeTrue();
+  budget.forget("a");
+  expect(budget.take("a", 3)).toBeTrue();
+  // Nothing to give back is fine.
+  budget.refund("b");
+  expect(budget.take("b", 4)).toBeTrue();
 });

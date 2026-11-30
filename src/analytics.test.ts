@@ -184,6 +184,26 @@ test("says which operation timed out, and after how long", async () => {
   ]);
 });
 
+test("a timeout keeps the operation its caller named", async () => {
+  const fake = fakeClient();
+  const analytics = new Analytics(fake.client, "installation");
+  const signal = timeoutSignal("lyrics.lrclib.net", 1);
+  const error = await new Promise<unknown>((resolve) =>
+    signal.addEventListener("abort", () => resolve(signal.reason)),
+  );
+  analytics.exception(error, {
+    properties: { event: "lyrics_failed", operation: "lyrics" },
+  });
+  analytics.exception(
+    new DOMException("The operation timed out.", "TimeoutError"),
+    { properties: { event: "agent_failed", operation: "agent.reply" } },
+  );
+  expect(fake.exceptions.map((exception) => exception.properties)).toEqual([
+    { event: "lyrics_failed", operation: "lyrics", timeoutMs: 1 },
+    { event: "agent_failed", operation: "agent.reply" },
+  ]);
+});
+
 test("keeps the session's end diagnostics", () => {
   const fake = fakeClient();
   const analytics = new Analytics(fake.client, "installation");

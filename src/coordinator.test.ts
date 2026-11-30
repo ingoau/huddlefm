@@ -148,6 +148,9 @@ function setup(
       endSession: (...args: unknown[]) => {
         sessions.push({ status: "ended", args });
       },
+      expireSession: (id: string) => {
+        sessions.push({ status: "expired", id });
+      },
       setEndMessage: () => {},
       sessionSaves: () => [],
       channelDefaults: () => undefined,
@@ -10766,9 +10769,13 @@ function rejoiner(
   take = () => true,
 ) {
   const attempts: number[] = [];
+  const calls = { refunds: 0, retired: 0 };
   return {
     attempts,
+    calls,
     take,
+    refund: () => void calls.refunds++,
+    retired: () => void calls.retired++,
     join: async (attempt: number) => {
       attempts.push(attempt);
       await join(attempt);
@@ -10904,14 +10911,98 @@ test("gives up rejoining after its attempts and offers to restore", async () => 
 test("stops rejoining once the huddle is over", async () => {
   const result = setup();
   const rejoin = rejoiner(async () => {
-    throw new RejoinGiveUp("The huddle ended");
+    throw new RejoinGiveUp("The huddle ended", "huddle_ended");
   });
   result.coordinator.rejoinHuddle = rejoin;
   await result.coordinator.start();
-  await result.coordinator.mediaEvent("ended", { code: 14 });
+  await result.coordinator.mediaEvent("ended", { code: 5 });
   await until(() => auditOf(result, "session.ended").length > 0);
+  await until(() =>
+    JSON.stringify(result.posted.at(-1)).includes("restore_session"),
+  );
   expect(rejoin.attempts).toEqual([1]);
   expect(ended(result)).toBeTrue();
+  // Chime said so before Slack did: the huddle ended, not the connection.
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      reason: "huddle ended",
+      mediaCodeName: "meetingEnded",
+      autoRejoin: "huddle_ended",
+    }),
+  ]);
+  expect(String((result.posted.at(-1) as unknown[])[2])).toBe(
+    "Session ended: huddle ended",
+  );
+  // Nothing was rejoined, so the session keeps its rejoins.
+  expect(rejoin.calls.refunds).toBe(1);
+
+  const empty = setup();
+  const alone = rejoiner(async () => {
+    throw new RejoinGiveUp("Nobody is left in the huddle", "nobody_left");
+  });
+  empty.coordinator.rejoinHuddle = alone;
+  await empty.coordinator.start();
+  await empty.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => auditOf(empty, "session.ended").length > 0);
+  expect(auditOf(empty, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      reason: "media connection ended",
+      autoRejoin: "nobody_left",
+    }),
+  ]);
+  expect(alone.calls.refunds).toBe(1);
+});
+
+test("makes way quietly for a session that took over the huddle meanwhile", async () => {
+  const result = setup();
+  const rejoin = rejoiner(async () => {
+    throw new RejoinGiveUp("Another session has the huddle", "superseded");
+  });
+  result.coordinator.rejoinHuddle = rejoin;
+  await result.coordinator.start();
+  const playerTs = (result.coordinator as unknown as { uiTs: string }).uiTs;
+  expect(playerTs).toBeTruthy();
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  await until(() => auditOf(result, "session.ended").length > 0);
+  await until(() => rejoin.calls.retired > 0);
+
+  expect(rejoin.attempts).toEqual([1]);
+  expect(auditOf(result, "session.ended")[0]).toEqual([
+    "session.ended",
+    undefined,
+    expect.objectContaining({
+      previousState: "ready",
+      mediaCodeName: "meetingEnded",
+      autoRejoin: "superseded",
+    }),
+  ]);
+  // Gone from the store, with nothing to restore and no end of its own.
+  expect(result.sessions).toContainEqual({
+    status: "expired",
+    id: result.coordinator.id,
+  });
+  expect(ended(result)).toBeFalse();
+  expect(rejoin.calls.refunds).toBe(0);
+  // No recap or Restore session button next to the new session's player.
+  expect(
+    result.posted.filter((post) =>
+      JSON.stringify(post).includes("Session ended"),
+    ),
+  ).toEqual([]);
+  expect(result.deleted).toEqual([]);
+  expect(result.updates.at(-1)).toEqual([
+    "channel",
+    playerTs,
+    "Session ended: a new HuddleFM session is playing in this huddle",
+    [expect.objectContaining({ type: "section" })],
+  ]);
+  // It stays over.
+  await result.coordinator.mediaEvent("ended", { code: 5 });
+  expect(rejoin.attempts).toEqual([1]);
 });
 
 test("leaves a session rejoining when the app stops, for its restart", async () => {
