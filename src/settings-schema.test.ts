@@ -151,12 +151,19 @@ test("permissions offer each preset, the default first", () => {
     {
       value: "default",
       label: "Default",
-      permissions: ["add", "remove-own", "skip", "pause", "volume"],
+      permissions: [
+        "add",
+        "remove-own",
+        "vote-skip",
+        "skip",
+        "pause",
+        "volume",
+      ],
     },
     {
-      value: "add-only",
-      label: "Add songs only",
-      permissions: ["add", "remove-own"],
+      value: "restrictive",
+      label: "Restrictive",
+      permissions: ["add", "remove-own", "vote-skip"],
     },
     { value: "host-only", label: "Host only", permissions: [] },
     expect.objectContaining({ value: "collaborative" }),

@@ -5,6 +5,7 @@ export const permissionLabels = {
   "add-bulk": "Add albums, playlists, and link lists",
   "remove-own": "Remove songs they added",
   "manage-queue": "Manage queue",
+  "vote-skip": "Vote to skip",
   skip: "Skip songs",
   pause: "Pause or resume",
   volume: "Change volume",

@@ -783,7 +783,9 @@ test("shuffle needs the manage-queue permission", async () => {
     userId: "guest",
   });
 
-  expect(result.ephemeral).toEqual(["You do not have permission for that."]);
+  expect(result.ephemeral).toEqual([
+    "Only the host (Display host) can manage the queue in this session.",
+  ]);
   expect(queueIds(result.coordinator)).toEqual(["a", "b", "c"]);
   expect(result.usage).not.toContain("shuffled");
   expect(result.queueOrders).toEqual([]);
@@ -807,7 +809,7 @@ test("agentShuffle shuffles under the manage-queue permission", async () => {
 
   expect(await result.coordinator.agentShuffle("listener")).toEqual({
     ok: false,
-    error: "You do not have permission for that.",
+    error: "Only the host (Display host) can manage the queue in this session.",
   });
   expect(queueIds(result.coordinator)).toEqual(["a", "b", "c"]);
 
@@ -1312,7 +1314,9 @@ test("gates album and playlist additions behind add-bulk", async () => {
   await test.coordinator.action(guest);
   expect(searches).toEqual([{ songs: true, bulk: false }]);
   expect(prepared).toBe(0);
-  expect(test.ephemeral).toContain("You do not have permission for that.");
+  expect(test.ephemeral).toContain(
+    "Only the host (Display host) can add albums, playlists and link lists in this session.",
+  );
 
   await test.coordinator.action({
     ...interaction(test.coordinator, "save_settings", "", "view_submission"),
@@ -1729,7 +1733,7 @@ test("hides bulk add without add-bulk and rejects bulk submission", async () => 
     },
   });
   expect(resolved).toEqual([]);
-  expect(test.ephemeral.at(-1)).toContain("permission");
+  expect(test.ephemeral.at(-1)).toContain("Only the host");
   await test.coordinator.endFromSlack();
 });
 
@@ -1853,7 +1857,14 @@ test("communism mode lets everyone do everything but take over as host", async (
   expect(test.sessions).not.toContainEqual({ communism: true });
   expect(test.ephemeral.at(-1)).toBe("Only the host can start communism mode.");
   expect(await test.coordinator.agentStatus("guest")).toMatchObject({
-    yourCapabilities: ["add", "remove-own", "skip", "pause", "volume"],
+    yourCapabilities: [
+      "add",
+      "remove-own",
+      "vote-skip",
+      "skip",
+      "pause",
+      "volume",
+    ],
   });
 
   await start("host");
@@ -2624,7 +2635,7 @@ test("the configured manager can save and clear the channel's defaults", async (
     anchorEnabled: true,
     progressBar: true,
     communism: false,
-    permissions: ["add", "remove-own", "skip", "pause", "volume"],
+    permissions: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
   });
   expect(result.sessions).not.toContainEqual({ autoplay: "huddle" });
   const saved = result.updatedModals.at(-1)![2];
@@ -5227,7 +5238,7 @@ test("collaborative preset grants everything except destructive permissions", as
   await test.coordinator.endFromSlack();
 });
 
-test("the add-only preset lets everyone else add songs and remove their own", async () => {
+test("the restrictive preset lets everyone else add songs, remove their own and vote to skip", async () => {
   const test = setup();
   await test.coordinator.start();
   await pressInSettings(
@@ -5237,7 +5248,7 @@ test("the add-only preset lets everyone else add songs and remove their own", as
     {},
     "host",
     { tab: "host" },
-    "add-only",
+    "restrictive",
   );
   const view = test.updatedModals.at(-1)![2] as {
     blocks: { block_id?: string; element?: Record<string, any> }[];
@@ -5248,19 +5259,19 @@ test("the add-only preset lets everyone else add songs and remove their own", as
       .element!.initial_options.map(
         (option: { value: string }) => option.value,
       ),
-  ).toEqual(["add", "remove-own"]);
+  ).toEqual(["add", "remove-own", "vote-skip"]);
 
   // As the agent picks it, too.
   expect(
     await test.coordinator.agentUpdateSettings("host", {
-      permissionPreset: "add-only",
+      permissionPreset: "restrictive",
     }),
   ).toMatchObject({ ok: true });
   expect([
     ...(Reflect.get(test.coordinator, "allowed") as Set<string>),
-  ]).toEqual(["add", "remove-own"]);
+  ]).toEqual(["add", "remove-own", "vote-skip"]);
   expect(await test.coordinator.agentStatus("guest")).toMatchObject({
-    yourCapabilities: ["add", "remove-own"],
+    yourCapabilities: ["add", "remove-own", "vote-skip"],
   });
   await test.coordinator.endFromSlack();
 });
@@ -5359,7 +5370,7 @@ test("agent controls enforce the same permissions as the Slack UI", async () => 
   const denied = await result.coordinator.agentSkip("listener");
   expect(denied).toEqual({
     ok: false,
-    error: "You do not have permission for that.",
+    error: "Only the host (Display host) can skip or seek in this session.",
   });
 
   const outsider = await result.coordinator.agentStatus("stranger");
@@ -5390,7 +5401,8 @@ test("agent controls enforce the same permissions as the Slack UI", async () => 
   });
   expect(await result.coordinator.agentChangeVolume("listener", -10)).toEqual({
     ok: false,
-    error: "You do not have permission for that.",
+    error:
+      "Only the host (Display host) can change the volume in this session.",
   });
 
   const scrobblingDenied = result.coordinator.agentSetSessionScrobbling(
@@ -6531,7 +6543,8 @@ test("integration control requires host approval and grants without huddle membe
   });
   expect(await test.coordinator.agentSetVolume("Ubot", 20)).toMatchObject({
     ok: false,
-    error: "You do not have permission for that.",
+    error:
+      "Only the host (Display host) can change the volume in this session.",
   });
 
   await test.coordinator.handleIntegrationCommand(
@@ -8353,7 +8366,9 @@ test("Play something needs the configure-settings permission", async () => {
     ...interaction(test.coordinator, "play_something"),
     userId: "guest",
   });
-  expect(test.ephemeral).toEqual(["You do not have permission for that."]);
+  expect(test.ephemeral).toEqual([
+    "Only the host (Display host) can change settings in this session.",
+  ]);
   expect(Reflect.get(test.coordinator, "autoplayMode")).toBe("off");
   expect(test.calls).toEqual([]);
   expect(test.sessions).not.toContainEqual({ autoplay: "huddle" });
@@ -9000,7 +9015,7 @@ test("ending can save the session for the next one in the channel to load", asyn
   // Permissions are the new session's own.
   expect([
     ...(Reflect.get(second.coordinator, "allowed") as Set<string>),
-  ]).toEqual(["add", "remove-own", "skip", "pause", "volume"]);
+  ]).toEqual(["add", "remove-own", "vote-skip", "skip", "pause", "volume"]);
   expect(store.sessionSaves([{ type: "channel", id: "channel" }])).toEqual([]);
   await second.coordinator.endFromSlack();
   store.close();
@@ -9108,14 +9123,18 @@ test("loading a save takes the add permission, even one without songs", async ()
   await result.coordinator.action(
     loadSave(result.coordinator, "guest", withSongs),
   );
-  expect(result.ephemeral.at(-1)).toBe("You do not have permission for that.");
+  expect(result.ephemeral.at(-1)).toBe(
+    "Only the host (Display host) can add songs in this session.",
+  );
   expect(Reflect.get(result.coordinator, "queue")).toEqual([]);
 
   // Not even its saver can use an empty save to change settings or delete it.
   await result.coordinator.action(
     loadSave(result.coordinator, "guest", empty, true),
   );
-  expect(result.ephemeral.at(-1)).toBe("You do not have permission for that.");
+  expect(result.ephemeral.at(-1)).toBe(
+    "Only the host (Display host) can add songs in this session.",
+  );
   expect(Reflect.get(result.coordinator, "loopMode")).not.toBe("queue");
   expect(store.sessionSaves([channelSave])).toHaveLength(2);
   await result.coordinator.endFromSlack();
@@ -9886,7 +9905,7 @@ test("client mods sync the session over the data channel", async () => {
       state: "playing",
       volume: 60,
       hostId: "host",
-      allowed: ["add", "remove-own", "skip", "pause", "volume"],
+      allowed: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
       queueLimit: 50,
       player: { channel: "channel", ts: "1" },
     },
@@ -9911,7 +9930,7 @@ test("client mods sync the session over the data channel", async () => {
   expect(you).toEqual({
     type: "you",
     to: "guest",
-    capabilities: ["add", "remove-own", "skip", "pause", "volume"],
+    capabilities: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
     admin: false,
     settings: [],
   });
@@ -9958,7 +9977,7 @@ test("client mods use the player as their user, noted as over the data channel",
       command: "skip",
       ok: false,
       error: "missing_permission",
-      message: "You do not have permission for that.",
+      message: "Only the host (Display host) can skip or seek in this session.",
     },
     {
       type: "result",
@@ -10563,5 +10582,136 @@ test("a service turned on from a DM only scrobbles for those in the huddle", asy
   });
   expect(enabled).toEqual(["listener"]);
   Reflect.set(result.coordinator, "playbackScrobbling", undefined);
+  await result.coordinator.endFromSlack();
+});
+
+// A session where everyone else may only add songs and vote to skip, playing
+// the host's song with the listeners in the huddle.
+async function votingSetup(listeners: string[]) {
+  const result = setup();
+  await result.coordinator.start();
+  await result.coordinator.memberLeft("guest");
+  for (const id of listeners) result.coordinator.memberJoined(id);
+  await result.coordinator.agentUpdateSettings("host", {
+    permissionPreset: "restrictive",
+  });
+  Reflect.set(result.coordinator, "current", {
+    id: "now",
+    requesterId: "host",
+    sourceInput: "now",
+    canonicalUrl: "now",
+    sourceId: "now",
+    title: "Now",
+    artist: "Artist",
+    status: "playing",
+    filePath: "now.opus",
+  });
+  return result;
+}
+
+const pressNext = (result: ReturnType<typeof setup>, userId: string) =>
+  result.coordinator.action({
+    ...interaction(result.coordinator, "next_track"),
+    userId,
+  });
+
+const skipped = (result: ReturnType<typeof setup>) =>
+  (result.audit as unknown[][]).filter(([event]) => event === "track.skipped");
+
+test("pressing Skip without skip permission votes, and more than half the huddle skips", async () => {
+  // host and four listeners: three votes are needed
+  const result = await votingSetup(["a", "b", "c", "d"]);
+
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe("Voted to skip. 1 of 3 votes so far.");
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe(
+    "You’ve already voted to skip this song. 1 of 3 votes so far.",
+  );
+  await pressNext(result, "b");
+  expect(skipped(result)).toEqual([]);
+  expect(
+    JSON.stringify(
+      Reflect.get(result.coordinator, "liveBlocks").call(result.coordinator),
+    ),
+  ).toContain(":ms-skip-forward: 2/3");
+  expect(await result.coordinator.agentStatus("a")).toMatchObject({
+    nowPlaying: { skipVotes: { votes: 2, needed: 3 } },
+  });
+
+  // the agent and mentions vote the same way
+  expect(await result.coordinator.agentSkip("c")).toMatchObject({
+    ok: true,
+    skipped: { title: "Now" },
+  });
+  expect(skipped(result)).toEqual([
+    [
+      "track.skipped",
+      "c",
+      expect.objectContaining({ vote: { votes: 3, needed: 3 } }),
+    ],
+  ]);
+  expect(
+    (result.audit as unknown[][]).filter(
+      ([event]) => event === "track.skip_voted",
+    ),
+  ).toHaveLength(3);
+  await result.coordinator.endFromSlack();
+});
+
+test("a vote to skip passes when people leave, and a new song starts a new vote", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  // host and three listeners: three votes are needed
+  await pressNext(result, "a");
+  await pressNext(result, "b");
+  expect(skipped(result)).toEqual([]);
+  // a voter leaving doesn't count; then two of three remaining is enough
+  result.coordinator.memberLeft("c");
+  await until(() => skipped(result).length === 1);
+  expect(skipped(result)[0]).toEqual([
+    "track.skipped",
+    "bot",
+    expect.objectContaining({ vote: { votes: 2, needed: 2 } }),
+  ]);
+  expect(
+    Reflect.get(result.coordinator, "currentSkipVotes").call(
+      result.coordinator,
+    ),
+  ).toEqual([]);
+  await result.coordinator.endFromSlack();
+});
+
+test("whoever added the song skips it on their own vote", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  Reflect.set(result.coordinator, "current", {
+    ...Reflect.get(result.coordinator, "current"),
+    requesterId: "a",
+  });
+  await pressNext(result, "a");
+  expect(skipped(result)).toEqual([
+    [
+      "track.skipped",
+      "a",
+      expect.objectContaining({ vote: { votes: 1, needed: 3, own: true } }),
+    ],
+  ]);
+  await result.coordinator.endFromSlack();
+});
+
+test("without vote to skip, Skip is refused and says who may", async () => {
+  const result = await votingSetup(["a"]);
+  await result.coordinator.agentUpdateSettings("host", {
+    permissions: ["add", "remove-own"],
+  });
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe(
+    "Only the host (Display host) can skip or seek in this session.",
+  );
+  expect(skipped(result)).toEqual([]);
+  expect(result.audit).toContainEqual([
+    "action.denied",
+    "a",
+    expect.objectContaining({ capability: "skip" }),
+  ]);
   await result.coordinator.endFromSlack();
 });

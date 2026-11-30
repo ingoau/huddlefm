@@ -179,6 +179,20 @@ import {
 } from "./user-settings.ts";
 
 // What redrawing Settings may change about it.
+type SkipVote = {
+  skipped?: Entry;
+  votes: number;
+  needed: number;
+  already: boolean;
+};
+
+function voteText(vote: SkipVote) {
+  const count = `${vote.votes} of ${vote.needed} votes`;
+  return vote.already
+    ? `You’ve already voted to skip this song. ${count} so far.`
+    : `Voted to skip. ${count} so far.`;
+}
+
 type SettingsChange = {
   tab?: SettingsTab;
   integrationPage?: number;
@@ -340,6 +354,20 @@ const openControlsNotice = "open-controls-v1";
 const openControlsNoticeText =
   "Heads up: everyone in the huddle can now skip, pause and change the volume by default, not just the host. You can change this under Settings › Host › Permissions.";
 const openControlsCapabilities = ["skip", "pause", "volume"];
+// What each permission lets someone do, for saying who may when they can't.
+const abilities: Record<string, string> = {
+  add: "add songs",
+  "add-bulk": "add albums, playlists and link lists",
+  "remove-own": "remove songs",
+  "manage-queue": "manage the queue",
+  "vote-skip": "vote to skip",
+  skip: "skip or seek",
+  pause: "pause or resume",
+  volume: "change the volume",
+  "configure-settings": "change settings",
+  clear: "clear the queue",
+  "end-session": "end the session",
+};
 
 const communismHostNotice =
   "Communism mode is on, so nobody can take over as host.";
@@ -546,6 +574,10 @@ export class Coordinator {
   private uiTs = "";
   private hostId: string | undefined;
   private allowed = new Set<string>(permissionPresets.default);
+  // Who has voted to skip the playing track, by its entry id: a new track
+  // starts a new vote.
+  private skipVotes = new Set<string>();
+  private skipVotesFor?: string;
   private serial = Promise.resolve();
   private preparations = new Map<string, AbortController>();
   /** What was playing before a restart, which plays first once it is back. */
@@ -1641,6 +1673,14 @@ export class Coordinator {
             status: current.status,
             automatic: Boolean(current.automatic),
             addedBy: current.requesterId,
+            ...(this.currentSkipVotes().length
+              ? {
+                  skipVotes: {
+                    votes: this.currentSkipVotes().length,
+                    needed: this.skipVotesNeeded(),
+                  },
+                }
+              : {}),
             ...(showing && current.chapters?.length
               ? {
                   chapters: current.chapters.map((chapter) => ({
@@ -2024,7 +2064,8 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "manage-queue")) return this.denied(userId);
+      if (!this.can(userId, "manage-queue"))
+        return this.denied(userId, "manage-queue");
       const index = this.queue.findIndex((track) => track.id === trackId);
       if (index < 0)
         return { ok: false as const, error: "That track is not in the queue." };
@@ -2074,7 +2115,8 @@ export class Coordinator {
   async agentShuffle(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "manage-queue")) return this.denied(userId);
+      if (!this.can(userId, "manage-queue"))
+        return this.denied(userId, "manage-queue");
       const shuffled = await this.applyShuffle(userId);
       if (!shuffled)
         return {
@@ -2088,7 +2130,7 @@ export class Coordinator {
   async agentClear(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "clear")) return this.denied(userId);
+      if (!this.can(userId, "clear")) return this.denied(userId, "clear");
       return { ok: true as const, cleared: await this.clearQueue(userId) };
     });
   }
@@ -2096,10 +2138,19 @@ export class Coordinator {
   async agentSkip(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      const voting = this.votesToSkip(userId);
+      if (!voting && !this.can(userId, "skip"))
+        return this.denied(userId, "skip");
       if (!this.current)
         return { ok: false as const, error: "Nothing is playing." };
-      const skipped = await this.skipCurrent(userId);
+      const vote = voting ? await this.voteToSkip(userId) : undefined;
+      if (vote && !vote.skipped)
+        return {
+          ok: true as const,
+          voted: { votes: vote.votes, needed: vote.needed },
+          message: voteText(vote),
+        };
+      const skipped = vote?.skipped ?? (await this.skipCurrent(userId));
       return {
         ok: true as const,
         skipped: { title: skipped.title, artist: skipped.artist },
@@ -2113,7 +2164,7 @@ export class Coordinator {
   async agentPrevious(userId: string, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      if (!this.can(userId, "skip")) return this.denied(userId, "skip");
       const result = await this.goBack(userId);
       if (!result) return { ok: false as const, error: "Nothing is playing." };
       if (result.restarted)
@@ -2156,7 +2207,7 @@ export class Coordinator {
   }
 
   private async applyPause(userId: string, next: "paused" | "playing") {
-    if (!this.can(userId, "pause")) return this.denied(userId);
+    if (!this.can(userId, "pause")) return this.denied(userId, "pause");
     if (!this.current)
       return { ok: false as const, error: "Nothing is playing." };
     if (this.state !== next) await this.setPlayback(userId, next);
@@ -2166,7 +2217,7 @@ export class Coordinator {
   async agentSeek(userId: string, seconds: number, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      if (!this.can(userId, "skip")) return this.denied(userId, "skip");
       if (!this.current)
         return { ok: false as const, error: "Nothing is playing." };
       if (this.current.live)
@@ -2191,7 +2242,7 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "skip")) return this.denied(userId);
+      if (!this.can(userId, "skip")) return this.denied(userId, "skip");
       const current = this.current;
       if (!current) return { ok: false as const, error: "Nothing is playing." };
       if (current.live)
@@ -2246,7 +2297,7 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "pause")) return this.denied(userId);
+      if (!this.can(userId, "pause")) return this.denied(userId, "pause");
       if (!this.videoMode)
         return { ok: false as const, error: "Captions are for video mode." };
       if (enabled !== this.captions) {
@@ -2278,7 +2329,7 @@ export class Coordinator {
   async agentSetVolume(userId: string, percent: number, signal?: AbortSignal) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "volume")) return this.denied(userId);
+      if (!this.can(userId, "volume")) return this.denied(userId, "volume");
       if (!Number.isFinite(percent) || percent < 0 || percent > 100)
         return {
           ok: false as const,
@@ -2300,7 +2351,7 @@ export class Coordinator {
   ) {
     return this.enqueue(async () => {
       throwIfAborted(signal);
-      if (!this.can(userId, "volume")) return this.denied(userId);
+      if (!this.can(userId, "volume")) return this.denied(userId, "volume");
       if (!Number.isFinite(change))
         return { ok: false as const, error: "Change must be a number." };
       const percent = Math.min(
@@ -2620,6 +2671,13 @@ export class Coordinator {
         hostId: this.hostId ?? null,
         communism: this.communism,
         allowed: capabilities.filter((value) => this.allowed.has(value)),
+        // Who has voted to skip what's playing, while anyone has.
+        skipVotes: this.currentSkipVotes().length
+          ? {
+              userIds: this.currentSkipVotes(),
+              needed: this.skipVotesNeeded(),
+            }
+          : null,
         loopMode: this.loopMode,
         queueLimit: this.config.queueLimit,
         player: this.uiTs
@@ -2861,7 +2919,9 @@ export class Coordinator {
           (this.state === "paused") === (command.type === "pause")
         ) {
           await this.primeManager(userId);
-          return this.can(userId, "pause") ? { ok: true } : this.denied(userId);
+          return this.can(userId, "pause")
+            ? { ok: true }
+            : this.denied(userId, "pause");
         }
         return press("toggle_playback");
       case "seek":
@@ -2994,7 +3054,7 @@ export class Coordinator {
       };
     await this.primeManager(userId);
     if (!this.can(userId, "add") && !this.can(userId, "add-bulk"))
-      return this.denied(userId);
+      return this.denied(userId, "add");
     const options = await this.jellyfinUi.search(userId, text);
     return {
       ok: true,
@@ -3127,7 +3187,7 @@ export class Coordinator {
     if (!text) return { ok: true, results: [] };
     await this.primeManager(userId);
     if (!this.can(userId, "add") && !this.can(userId, "add-bulk"))
-      return this.denied(userId);
+      return this.denied(userId, "add");
     try {
       const options = (await this.suggestions(
         this.playerInteraction(userId, "selection", { value: text }),
@@ -3198,7 +3258,8 @@ export class Coordinator {
   // answer over is over.
   private async pluginEnd(userId: string, command: PluginCommand) {
     await this.primeRoles(userId, true);
-    if (!this.can(userId, "end-session")) return this.denied(userId);
+    if (!this.can(userId, "end-session"))
+      return this.denied(userId, "end-session");
     const save =
       command.save === "channel" || command.save === "user"
         ? command.save
@@ -3382,6 +3443,9 @@ export class Coordinator {
     if (isNew) {
       void this.promptScrobbling(userId);
       this.prefetchRecommendations(userId);
+      // More people need more votes to skip.
+      if (this.currentSkipVotes().length)
+        void this.enqueue(() => this.skipVotesChanged());
     }
     this.refreshIdle();
     this.log.info(
@@ -3398,6 +3462,8 @@ export class Coordinator {
       this.plugins.changed();
       // out of the huddle, they're off its data channel too
       this.plugins.forget(userId);
+      if (this.skipVotesFor && this.skipVotes.size)
+        void this.enqueue(() => this.recountSkipVotes());
     }
     this.playbackScrobbling?.memberLeft(userId);
     if (this.state === "suspended" || userId === this.botUserId) return;
@@ -3758,7 +3824,7 @@ export class Coordinator {
     });
     await this.notice(
       interaction.userId,
-      "You do not have permission for that.",
+      await this.missingPermission(capability),
     );
     return false;
   }
@@ -3779,14 +3845,28 @@ export class Coordinator {
   }
 
   // What an agent hears when it lacks a capability: outsiders are told to
-  // join, and everyone else that this is not theirs to do.
-  private denied(userId: string) {
+  // join, and everyone else who decides what they may do.
+  private async denied(userId: string, capability?: string) {
     return {
       ok: false as const,
       error: this.canUsePlayer(userId)
-        ? "You do not have permission for that."
+        ? await this.missingPermission(capability)
         : "Join the huddle before using the player.",
     };
+  }
+
+  // Says who may do what someone was refused, without pinging them: the host
+  // sets what everyone else may do.
+  private async missingPermission(capability?: string) {
+    const ability = capability ? abilities[capability] : undefined;
+    if (!ability) return "You do not have permission for that.";
+    const hostId = this.hostId;
+    if (!hostId || this.communism)
+      return `You can’t ${ability} in this session.`;
+    const host = await this.slack.displayName(hostId).catch(() => undefined);
+    return host
+      ? `Only the host (${escape(host)}) can ${ability} in this session.`
+      : `Only the host can ${ability} in this session.`;
   }
 
   async requestIntegrationControl(options: {
@@ -6381,23 +6461,104 @@ export class Coordinator {
   }
 
   private async next(interaction: Interaction, expectedId?: string) {
-    if (!(await this.require(interaction, "skip"))) return;
+    const userId = interaction.userId;
+    const voting = this.votesToSkip(userId);
+    if (!voting && !(await this.require(interaction, "skip"))) return;
     if (!expectedId || this.current?.id !== expectedId)
-      return this.notice(
-        interaction.userId,
-        "Nothing was playing when you pressed Next.",
-      );
-    await this.skipCurrent(interaction.userId);
+      return this.notice(userId, "Nothing was playing when you pressed Next.");
+    if (!voting) return void (await this.skipCurrent(userId));
+    const vote = await this.voteToSkip(userId);
+    if (!vote.skipped) await this.notice(userId, voteText(vote), "info");
+  }
+
+  // Whether pressing Skip casts a vote rather than skipping: for someone in
+  // the huddle who may vote to skip but not skip outright.
+  private votesToSkip(userId: string) {
+    return (
+      !this.can(userId, "skip") &&
+      this.participants.has(userId) &&
+      this.can(userId, "vote-skip")
+    );
+  }
+
+  // The votes to skip the playing track from people still in the huddle.
+  private currentSkipVotes() {
+    if (!this.current || this.skipVotesFor !== this.current.id) return [];
+    return [...this.skipVotes].filter(
+      (id) => id !== this.botUserId && this.participants.has(id),
+    );
+  }
+
+  // More than half of the people in the huddle, not counting the bot.
+  private skipVotesNeeded() {
+    const people = [...this.participants].filter(
+      (id) => id !== this.botUserId,
+    ).length;
+    return Math.floor(people / 2) + 1;
+  }
+
+  // Counts a vote to skip the playing track, and skips it once more than half
+  // the huddle has voted. Whoever added the track skips it on their own vote.
+  // Callers have checked that one is playing.
+  private async voteToSkip(userId: string): Promise<SkipVote> {
+    const current = this.current!;
+    if (this.skipVotesFor !== current.id) {
+      this.skipVotes.clear();
+      this.skipVotesFor = current.id;
+    }
+    const already = this.skipVotes.has(userId);
+    this.skipVotes.add(userId);
+    const votes = this.currentSkipVotes().length;
+    const needed = this.skipVotesNeeded();
+    const own = current.requesterId === userId;
+    if (!already)
+      this.audit.record("track.skip_voted", userId, {
+        sessionId: this.id,
+        ...auditTrack(current),
+        votes,
+        needed,
+        ...(own ? { own: true } : {}),
+      });
+    if (own || votes >= needed) {
+      const skipped = await this.skipCurrent(userId, {
+        votes,
+        needed,
+        ...(own ? { own: true } : {}),
+      });
+      return { skipped, votes, needed, already };
+    }
+    await this.skipVotesChanged();
+    return { votes, needed, already };
+  }
+
+  // Skips the playing track if those who left the huddle tipped its vote:
+  // fewer people need fewer votes.
+  private async recountSkipVotes() {
+    if (this.inactive() || !this.current) return;
+    const votes = this.currentSkipVotes().length;
+    if (!votes) return;
+    const needed = this.skipVotesNeeded();
+    if (votes < needed) return this.skipVotesChanged();
+    await this.skipCurrent(this.botUserId, { votes, needed });
+  }
+
+  private async skipVotesChanged() {
+    this.plugins.changed();
+    await this.render();
   }
 
   // Skips the playing track. Callers have checked that one is playing.
-  private async skipCurrent(userId: string) {
+  private async skipCurrent(
+    userId: string,
+    vote?: { votes: number; needed: number; own?: boolean },
+  ) {
     const skipped = this.current!;
     this.audit.record("track.skipped", userId, {
       sessionId: this.id,
       ...auditTrack(skipped),
       playedSeconds: Math.round(this.playbackSeconds),
       duration: skipped.duration,
+      ...(vote ? { vote } : {}),
     });
     this.notifyTrack("track.skipped", skipped);
     this.store.incrementUsage("next");
@@ -8940,6 +9101,7 @@ export class Coordinator {
   private liveBlocks() {
     const id = `${this.id}_${this.revision}`;
     const current = this.current;
+    const skipVotes = this.currentSkipVotes().length;
     const next = this.queue[0];
     const findingAutoplay = !next && this.autoplayPending;
     // Nothing playing, queued, or being chosen: offer to start something
@@ -8980,7 +9142,15 @@ export class Coordinator {
                     icon(this.state === "paused" ? ":ms-play:" : ":ms-pause:"),
                     { style: "primary", value },
                   ),
-                  button("next_track", icon(":ms-skip-forward:"), { value }),
+                  button(
+                    "next_track",
+                    icon(
+                      skipVotes
+                        ? `:ms-skip-forward: ${skipVotes}/${this.skipVotesNeeded()}`
+                        : ":ms-skip-forward:",
+                    ),
+                    { value },
+                  ),
                 ]),
                 actions(`volume_${id}`, [
                   button("volume_down", icon(":ms-speaker-low-volume:"), {

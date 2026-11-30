@@ -9,6 +9,7 @@ export const capabilities = [
   "add-bulk",
   "remove-own",
   "manage-queue",
+  "vote-skip",
   "skip",
   "pause",
   "volume",
@@ -19,9 +20,10 @@ export const capabilities = [
 export type Capability = (typeof capabilities)[number];
 
 export const permissionPresets = {
-  default: ["add", "remove-own", "skip", "pause", "volume"],
-  // What the default was before everyone could skip, pause and set the volume.
-  "add-only": ["add", "remove-own"],
+  default: ["add", "remove-own", "vote-skip", "skip", "pause", "volume"],
+  // What the default was before everyone could skip, pause and set the
+  // volume, with skipping by a vote of the huddle.
+  restrictive: ["add", "remove-own", "vote-skip"],
   "host-only": [],
   collaborative: capabilities.filter(
     (capability) => capability !== "clear" && capability !== "end-session",

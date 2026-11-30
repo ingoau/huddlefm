@@ -175,7 +175,7 @@ const settingsSchema = z.object({
     )
     .optional()
     .describe(
-      "What everyone but the host may do. default: add songs, remove their own, skip, pause, change volume; add-only: add songs and remove their own; host-only: nothing; collaborative: everything but clear the queue and end the session",
+      "What everyone but the host may do. default: add songs, remove their own, skip, pause, change volume; restrictive: add songs, remove their own, and vote to skip; host-only: nothing; collaborative: everything but clear the queue and end the session",
     ),
   hostUserId: z
     .string()
@@ -303,8 +303,9 @@ export function agentTools(coordinator: Coordinator, userId: string) {
     clear_queue: action("Clear all upcoming tracks from the queue.", (signal) =>
       coordinator.agentClear(userId, signal),
     ),
-    skip: action("Skip to the next track.", (signal) =>
-      coordinator.agentSkip(userId, signal),
+    skip: action(
+      "Skip to the next track. For a user who may only vote to skip, this casts their vote instead, and the result says how many votes there are of how many it needs.",
+      (signal) => coordinator.agentSkip(userId, signal),
     ),
     previous: action(
       "Go to the previous track, or restart the current track if it has been playing for more than a few seconds.",
