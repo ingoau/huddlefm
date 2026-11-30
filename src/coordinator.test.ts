@@ -10640,7 +10640,7 @@ test("pressing Skip without skip permission votes, and more than half the huddle
     nowPlaying: { skipVotes: { votes: 2, needed: 3 } },
   });
 
-  // the agent and mentions vote the same way
+  // the agent votes the same way
   expect(await result.coordinator.agentSkip("c")).toMatchObject({
     ok: true,
     skipped: { title: "Now" },
@@ -10660,25 +10660,69 @@ test("pressing Skip without skip permission votes, and more than half the huddle
   await result.coordinator.endFromSlack();
 });
 
-test("a vote to skip passes when people leave, and a new song starts a new vote", async () => {
-  const result = await votingSetup(["a", "b", "c"]);
-  // host and three listeners: three votes are needed
+test("a vote to skip passes when people leave, and voters who leave stop counting", async () => {
+  // host and four listeners: three votes are needed
+  const result = await votingSetup(["a", "b", "c", "d"]);
   await pressNext(result, "a");
   await pressNext(result, "b");
+  // a voter leaving takes their vote: 1 of 3 (four people now)
+  result.coordinator.memberLeft("b");
+  await Bun.sleep(5);
   expect(skipped(result)).toEqual([]);
-  // a voter leaving doesn't count; then two of three remaining is enough
-  result.coordinator.memberLeft("c");
+  expect(
+    Reflect.get(result.coordinator, "currentSkipVotes").call(
+      result.coordinator,
+    ),
+  ).toEqual(["a"]);
+  await pressNext(result, "c");
+  expect(skipped(result)).toEqual([]);
+  // with a non-voter gone, two of the three left is more than half
+  result.coordinator.memberLeft("d");
   await until(() => skipped(result).length === 1);
   expect(skipped(result)[0]).toEqual([
     "track.skipped",
-    "bot",
+    "c",
     expect.objectContaining({ vote: { votes: 2, needed: 2 } }),
   ]);
+  await result.coordinator.endFromSlack();
+});
+
+test("a track played again starts a new vote", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  const now = Reflect.get(result.coordinator, "current");
+  await pressNext(result, "a");
+  await pressNext(result, "b");
+  // as when loop or Previous brings the same entry back to play
+  Reflect.set(result.coordinator, "current", undefined);
+  Reflect.set(result.coordinator, "queue", [{ ...now, status: "ready" }]);
+  await Reflect.get(result.coordinator, "startNext").call(result.coordinator);
+  expect(Reflect.get(result.coordinator, "current")?.id).toBe("now");
   expect(
     Reflect.get(result.coordinator, "currentSkipVotes").call(
       result.coordinator,
     ),
   ).toEqual([]);
+  await pressNext(result, "a");
+  expect(result.ephemeral.at(-1)).toBe("Voted to skip. 1 of 3 votes so far.");
+  await result.coordinator.endFromSlack();
+});
+
+test("votes stop counting when the host takes voting away", async () => {
+  // host and two listeners: two votes are needed
+  const result = await votingSetup(["a", "b"]);
+  await pressNext(result, "a");
+  await result.coordinator.agentUpdateSettings("host", {
+    permissionPreset: "host-only",
+  });
+  expect(
+    Reflect.get(result.coordinator, "currentSkipVotes").call(
+      result.coordinator,
+    ),
+  ).toEqual([]);
+  // b leaving would have tipped a's vote
+  result.coordinator.memberLeft("b");
+  await Bun.sleep(5);
+  expect(skipped(result)).toEqual([]);
   await result.coordinator.endFromSlack();
 });
 

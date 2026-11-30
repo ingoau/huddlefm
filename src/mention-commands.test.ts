@@ -249,3 +249,18 @@ test("a link is added as the Add dialog reads it, and titles are escaped", async
   });
   expect(added).toEqual(["bulkref_1"]);
 });
+
+test("a mention to skip from someone who may only vote says how the vote stands", async () => {
+  const coordinator = {
+    primeManager: async () => {},
+    agentSkip: async () => ({
+      ok: true,
+      voted: { votes: 1, needed: 3 },
+      message: "Voted to skip. 1 of 3 votes so far.",
+    }),
+  } as unknown as Coordinator;
+  expect(await runMentionCommand(coordinator, "U1", { type: "skip" })).toEqual({
+    ok: true,
+    text: "Voted to skip. 1 of 3 votes so far.",
+  });
+});

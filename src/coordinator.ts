@@ -5963,6 +5963,7 @@ export class Coordinator {
       status: "playing",
       playbackSeconds: this.playbackSeconds,
     });
+    this.clearSkipVotes();
     this.audit.record("track.started", undefined, {
       sessionId: this.id,
       ...auditTrack(next),
@@ -6444,6 +6445,7 @@ export class Coordinator {
           introSeconds: this.current.introSeconds ?? 0,
         });
         this.startScrobbling(this.current, 0);
+        this.clearSkipVotes();
         this.notifyTrack("track.started", this.current);
         await this.render();
         return;
@@ -6630,12 +6632,21 @@ export class Coordinator {
     );
   }
 
-  // The votes to skip the playing track from people still in the huddle.
+  // The votes to skip the playing track from people still in the huddle who
+  // may still only vote: a change of permissions can take theirs away, or
+  // let them skip outright.
   private currentSkipVotes() {
     if (!this.current || this.skipVotesFor !== this.current.id) return [];
     return [...this.skipVotes].filter(
-      (id) => id !== this.botUserId && this.participants.has(id),
+      (id) => id !== this.botUserId && this.votesToSkip(id),
     );
+  }
+
+  // Each play of a track starts a new vote, as when Previous or loop brings
+  // back one that was voted on.
+  private clearSkipVotes() {
+    this.skipVotes.clear();
+    this.skipVotesFor = undefined;
   }
 
   // More than half of the people in the huddle, not counting the bot.
@@ -6688,7 +6699,9 @@ export class Coordinator {
     if (!votes) return;
     const needed = this.skipVotesNeeded();
     if (votes < needed) return this.skipVotesChanged();
-    await this.skipCurrent(this.botUserId, { votes, needed });
+    // The skip is the voters', so the last vote stands for them.
+    const voters = this.currentSkipVotes();
+    await this.skipCurrent(voters.at(-1)!, { votes, needed });
   }
 
   private async skipVotesChanged() {
