@@ -82,6 +82,7 @@ final class Panel {
   static {
     ABILITIES.put("add", "add songs");
     ABILITIES.put("add-bulk", "add albums and playlists");
+    ABILITIES.put("vote-skip", "vote to skip");
     ABILITIES.put("skip", "skip songs or seek");
     ABILITIES.put("pause", "pause or resume");
     ABILITIES.put("volume", "change the volume");
@@ -127,6 +128,7 @@ final class Panel {
   private ImageView previous;
   private ImageView playPause;
   private ImageView next;
+  private TextView skipVotes;
   private SeekBar volume;
   private TextView volumeText;
   private LinearLayout add;
@@ -358,10 +360,13 @@ final class Panel {
     Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
   }
 
-  /** Whether the user may, saying why not when they may not. */
-  private boolean allowed(String capability) {
-    if (client.can(capability)) return true;
-    toast(why(capability));
+  /**
+   * Whether the user may, by any of the capabilities, saying why not when they may not: the last
+   * is the one to ask for.
+   */
+  private boolean allowed(String... capabilities) {
+    for (String capability : capabilities) if (client.can(capability)) return true;
+    toast(why(capabilities[capabilities.length - 1]));
     return false;
   }
 
@@ -378,6 +383,24 @@ final class Panel {
     if (hostId != null && !"null".equals(hostId) && !hostId.equals(self))
       return "Ask the host to let you " + ability + ".";
     return "You can't " + ability + " in this session.";
+  }
+
+  /** How the vote to skip stands, lit once the user has voted; hidden while nobody has. */
+  private void showSkipVotes(JSONObject votes) {
+    List<String> userIds = votes == null ? new ArrayList<>() : Client.strings(votes.optJSONArray("userIds"));
+    int needed = votes == null ? 0 : votes.optInt("needed", 0);
+    if (userIds.isEmpty() || needed <= 0) {
+      skipVotes.setVisibility(View.GONE);
+      return;
+    }
+    String self = client.selfUserId();
+    boolean mine = self != null && userIds.contains(self);
+    skipVotes.setText(userIds.size() + "/" + needed);
+    skipVotes.setContentDescription(
+        userIds.size() + " of " + needed + " votes to skip" + (mine ? ", with yours" : ""));
+    skipVotes.setTextColor(mine ? Color.WHITE : Ui.TEXT);
+    skipVotes.setBackground(Ui.rounded(mine ? Ui.ACCENT : Ui.LINE, dp(8)));
+    skipVotes.setVisibility(View.VISIBLE);
   }
 
   private static String hostId(JSONObject session) {
@@ -562,9 +585,20 @@ final class Panel {
     controls.addView(playPause, Ui.margins(new LinearLayout.LayoutParams(dp(60), dp(60)), dp(28), 0, dp(28), 0));
     next = Ui.iconButton(c, "next_filled", Ui.TEXT, dp(52), dp(26), "Next");
     next.setOnClickListener(v -> {
-      if (allowed("skip")) run(Client.object("type", "skip"));
+      if (allowed("skip", "vote-skip")) run(Client.object("type", "skip"));
     });
-    controls.addView(next);
+    // the vote to skip, as "2/3" on Next's corner, so the controls stay centred
+    FrameLayout nextBox = new FrameLayout(c);
+    nextBox.setClipChildren(false);
+    nextBox.addView(next, new FrameLayout.LayoutParams(dp(52), dp(52)));
+    skipVotes = Ui.text(c, "", 10, Ui.TEXT, true);
+    skipVotes.setPadding(dp(5), dp(1), dp(5), dp(1));
+    skipVotes.setVisibility(View.GONE);
+    nextBox.addView(
+        skipVotes,
+        new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END));
+    controls.addView(nextBox);
     playing.addView(controls, Ui.margins(Ui.wide(), 0, dp(4), 0, dp(8)));
 
     LinearLayout volumeRow = Ui.row(c);
@@ -903,8 +937,10 @@ final class Panel {
       playPause.setAlpha(client.can("pause") ? 1f : 0.4f);
       float skip = client.can("skip") ? 1f : 0.4f;
       previous.setAlpha(skip);
-      next.setAlpha(skip);
+      next.setAlpha(client.can("skip") || client.can("vote-skip") ? 1f : 0.4f);
+      next.setContentDescription(!client.can("skip") && client.can("vote-skip") ? "Vote to skip" : "Next");
       seek.setAlpha(skip);
+      showSkipVotes(session.optJSONObject("skipVotes"));
       if (!changingVolume) {
         int percent = session.optInt("volume", 0);
         volume.setProgress(percent);
