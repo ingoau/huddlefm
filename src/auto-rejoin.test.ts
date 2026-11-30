@@ -11,14 +11,17 @@ test("names the media's close code and keeps its reason short and safe", () => {
     mediaMessage: "Chime audio status 410",
   });
   expect(mediaClose("ended", { code: 99 }).mediaCodeName).toBe("unknown");
+  // The media's start failed, which it says with the code.
   const fatal = mediaClose("fatal", {
+    code: 18,
     message: `token=xoxc-123 ${"x".repeat(500)}`,
   });
-  // The media's start failed, which its `ended` after it would say.
   expect(fatal.mediaCode).toBe(18);
   expect(fatal.mediaCodeName).toBe("taskFailed");
   expect(fatal.mediaMessage).toStartWith("token=[redacted]");
   expect(fatal.mediaMessage!.length).toBe(200);
+  // A command that failed while the media plays on has no code.
+  expect(mediaClose("fatal", { message: "x" }).mediaCode).toBeUndefined();
 });
 
 test("only a leave, a removal or another device is a deliberate end", () => {

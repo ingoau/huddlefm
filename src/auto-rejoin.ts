@@ -35,14 +35,10 @@ export function mediaClose(
   type: string,
   details?: { code?: unknown; reason?: unknown; message?: unknown },
 ): MediaClose {
-  // The media says `fatal` when it could not start, before `ended` with the
-  // code, and the first of them is the one that counts.
   const code =
     typeof details?.code === "number" && Number.isFinite(details.code)
       ? details.code
-      : type === "fatal"
-        ? statusCodes.taskFailed
-        : undefined;
+      : undefined;
   const text = [details?.reason, details?.message].find(
     (value): value is string => typeof value === "string" && Boolean(value),
   );

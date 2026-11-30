@@ -526,7 +526,11 @@ async function main() {
       if (!started && message.type === "bootstrap") {
         started = true;
         start(message.payload).catch((error) => {
-          emit("fatal", { message: errorMessage(error) });
+          // could not start: the code says so before `ended` repeats it
+          emit("fatal", {
+            code: statusCodes.taskFailed,
+            message: errorMessage(error),
+          });
           void finish(statusCodes.taskFailed, errorMessage(error));
         });
         continue;

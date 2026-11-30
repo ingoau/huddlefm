@@ -878,16 +878,38 @@ class HuddleTakenError extends Error {
   override name = "HuddleTakenError";
 }
 
-// Whether a session has, or is joining, the huddle in this channel or call.
-function huddleTaken(channelId: string, callId?: string) {
+// Whether a session has the huddle in this channel or call.
+function huddleHeld(channelId: string, callId?: string) {
+  return [...runtimes.values()].some(
+    (runtime) =>
+      runtime.sourceChannelId === channelId ||
+      Boolean(callId && runtime.callId === callId),
+  );
+}
+
+// Whether a session is joining the huddle in this channel or call.
+function huddleJoining(channelId: string, callId?: string) {
   return (
     joiningChannels.has(channelId) ||
-    Boolean(callId && joiningCalls.has(callId)) ||
-    [...runtimes.values()].some(
-      (runtime) =>
-        runtime.sourceChannelId === channelId || runtime.callId === callId,
-    )
+    Boolean(callId && joiningCalls.has(callId))
   );
+}
+
+// Whether a session has, or is joining, the huddle in this channel or call.
+function huddleTaken(channelId: string, callId?: string) {
+  return huddleJoining(channelId, callId) || huddleHeld(channelId, callId);
+}
+
+// Waits out another join of the huddle, which may yet fail, for as long as a
+// join can take.
+async function joinsSettled(channelId: string, callId?: string) {
+  const until = Date.now() + 45_000;
+  while (
+    huddleJoining(channelId, callId) &&
+    !shuttingDown &&
+    Date.now() < until
+  )
+    await Bun.sleep(500);
 }
 
 async function joinHuddle(
@@ -1227,6 +1249,7 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
     refund: () => rejoinBudget.refund(sessionId),
     retired: () => {
       rejoinBudget.forget(sessionId);
+      companions.retireSession(sessionId);
       void removeMediaFiles(sessionId);
     },
     join: async (attempt) => {
@@ -1238,12 +1261,14 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
       if (!saved) throw new RejoinGiveUp("The session is no longer saved");
       const channelId = saved.sourceChannelId ?? saved.channelId;
       // Someone invited the bot again, or it joined a new huddle by itself:
-      // that session has the huddle, and this one makes way for it.
+      // once that session has the huddle, this one makes way for it. One
+      // still joining may yet fail, so it is waited out first.
       const taken = (cause?: unknown) =>
         new RejoinGiveUp("Another session has the huddle", "superseded", {
           cause,
         });
-      if (huddleTaken(channelId, saved.callId)) throw taken();
+      await joinsSettled(channelId, saved.callId);
+      if (huddleHeld(channelId, saved.callId)) throw taken();
       const room = await savedHuddleRoom(saved);
       if (!room) throw new RejoinGiveUp("The huddle ended", "huddle_ended");
       const listeners = room.participantIds.filter(
@@ -1253,8 +1278,12 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
       // can't tell.
       if (room.participantIds.length && !listeners.length)
         throw new RejoinGiveUp("Nobody is left in the huddle", "nobody_left");
+      await joinsSettled(channelId, room.callId);
       if (shuttingDown) throw new RejoinCancelled("HuddleFM is shutting down");
-      if (huddleTaken(channelId, room.callId)) throw taken();
+      if (huddleHeld(channelId, room.callId)) throw taken();
+      // Still joining after all that: the next attempt looks again.
+      if (huddleJoining(channelId, room.callId))
+        throw new Error("Another session is still joining the huddle");
       log.info(
         {
           event: "auto_rejoin_started",
@@ -1282,7 +1311,11 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
       try {
         await task;
       } catch (error) {
-        if (error instanceof HuddleTakenError) throw taken(error);
+        if (
+          error instanceof HuddleTakenError &&
+          huddleHeld(channelId, room.callId)
+        )
+          throw taken(error);
         if (shuttingDown)
           throw new RejoinCancelled("HuddleFM is shutting down", {
             cause: error,
@@ -2585,7 +2618,9 @@ async function shutdownSteps() {
   log.debug({ event: "shutdown_canvas_wait" }, "Waiting for Canvas update");
   await canvasUpdate;
   log.debug({ event: "shutdown_restore_wait" }, "Waiting for session restores");
-  await Promise.allSettled([...restoreWork]);
+  // Not past the failsafe: a join waits up to 30 s for media, and the rest
+  // of shutdown needs time too. A session still joining is restored after.
+  await Promise.race([Promise.allSettled([...restoreWork]), Bun.sleep(15_000)]);
   const resumeUntil =
     Date.now() + (mediaHost ? hostedResumeTtlMs : resumeTtlMs);
   log.info(

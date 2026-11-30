@@ -135,6 +135,17 @@ export class CompanionChannels {
     this.store.scheduleSessionMessageCleanup(sessionId, deadline);
   }
 
+  /**
+   * Clears up a session's messages later, as at its end, but leaves its
+   * members be: a session that took its huddle over shares their channel.
+   */
+  retireSession(sessionId: string) {
+    this.store.scheduleSessionMessageCleanup(
+      sessionId,
+      Date.now() + cleanupDelayMs,
+    );
+  }
+
   abortSetup(channelId: string, userIds: string[]) {
     this.scheduleRemovals(channelId, new Set(userIds));
   }
