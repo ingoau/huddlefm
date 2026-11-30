@@ -152,7 +152,7 @@ async function start(bootstrap: ChimeBootstrap) {
           code,
           reason,
         });
-        void finish(code);
+        void finish(code, reason);
       },
     },
   );
@@ -481,7 +481,7 @@ async function leave() {
 }
 
 let finishing: Promise<void> | undefined;
-function finish(code: number) {
+function finish(code: number, reason?: string) {
   finishing ??= (async () => {
     clearInterval(pacer);
     clearInterval(statsTimer);
@@ -493,7 +493,7 @@ function finish(code: number) {
       content?.leave().catch(() => {}),
       link?.leave().catch(() => {}),
     ]);
-    emit("ended", { code });
+    emit("ended", { code, ...(reason ? { reason } : {}) });
     // Let stdout drain before exiting.
     await Bun.sleep(50);
     process.exit(0);
@@ -527,7 +527,7 @@ async function main() {
         started = true;
         start(message.payload).catch((error) => {
           emit("fatal", { message: errorMessage(error) });
-          void finish(statusCodes.taskFailed);
+          void finish(statusCodes.taskFailed, errorMessage(error));
         });
         continue;
       }

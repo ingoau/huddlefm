@@ -16,6 +16,7 @@ A self hosted music bot for Slack huddles, controlled from Slack.
 - Scrobbling to Last.fm and ListenBrainz
 - Auto-ducking while people talk
 - Multiple huddles at once, recaps and a stats canvas
+- Rejoins the huddle by itself, queue and all, when its connection drops
 - One Docker container to self host
 
 ## Client plugins

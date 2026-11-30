@@ -4,6 +4,7 @@ import { transliterate } from "transliteration";
 import { isJapanese, toRomaji } from "wanakana";
 import { logger } from "./logger.ts";
 import { buildTimedRomanization } from "./timed-romanization.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 export { buildTimedRomanization };
 
@@ -176,10 +177,11 @@ async function romanizeLanguageGroup(
   options: RomanizeOptions,
   results: Map<number, string>,
 ) {
-  const timeoutSignal = AbortSignal.timeout(ROMANIZATION_TIMEOUT_MS);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
+  const signal = timeoutSignal(
+    `romanization.${lang}`,
+    ROMANIZATION_TIMEOUT_MS,
+    options.signal,
+  );
   const requestOptions = { ...options, signal };
   const attempt = async (
     provider: "Unison" | "Google",

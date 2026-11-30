@@ -1,5 +1,6 @@
 import { logger } from "./logger.ts";
 import type { DuckingMode } from "./store.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "slack-huddle" });
 
@@ -747,7 +748,7 @@ export class SlackHuddleAdapter {
       }),
       // Reconciliation calls this on a timer, so a socket that dies without
       // closing has to surface as a failed pass rather than a hung one.
-      AbortSignal.timeout(10_000),
+      timeoutSignal("slack.screenhero.rooms.info", 10_000),
     );
     if (!response.ok)
       throw new Error(`screenhero.rooms.info HTTP ${response.status}`);

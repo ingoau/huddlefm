@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { PostHog } from "posthog-node";
 import { redactSecrets, safeError } from "./error-message.ts";
 import { LlmTracing } from "./llm-tracing.ts";
+import { timeoutContext } from "./timeouts.ts";
 
 type Properties = Record<string, unknown>;
 type Client = Pick<
@@ -59,6 +60,24 @@ async function installationId(path: string) {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, id);
   return id;
+}
+
+/**
+ * What an exception interrupted: the deadline it came from, or else, for a
+ * timeout from anywhere, the event it was logged under.
+ */
+function operationOf(error: unknown, context: Context) {
+  const timeout = timeoutContext(error);
+  if (timeout) return timeout;
+  const event = context.properties?.event;
+  if (
+    !context.properties?.operation &&
+    error instanceof Error &&
+    error.name === "TimeoutError" &&
+    typeof event === "string"
+  )
+    return { operation: event };
+  return {};
 }
 
 export class Analytics {
@@ -173,7 +192,10 @@ export class Analytics {
     this.send((client) =>
       client.captureException(sanitized, {
         distinctId: context.distinctId ?? this.systemId,
-        properties: this.contextProperties(context),
+        properties: this.contextProperties({
+          ...context,
+          properties: { ...context.properties, ...operationOf(error, context) },
+        }),
       }),
     );
   }

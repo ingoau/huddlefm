@@ -11,6 +11,7 @@ import {
   type TrackCatalog,
   type TrackMetadata,
 } from "./tracks.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "recommendations" });
 const lastFmEndpoint = "https://ws.audioscrobbler.com/2.0/";
@@ -1493,7 +1494,10 @@ export class RecommendationCatalog {
   private async json(url: string, headers?: Record<string, string>) {
     const response = await this.request(url, {
       headers: { accept: "application/json", ...headers },
-      signal: AbortSignal.timeout(requestTimeoutMs),
+      signal: timeoutSignal(
+        `recommendations.${new URL(url).hostname}`,
+        requestTimeoutMs,
+      ),
     });
     if (response.status === 204) return;
     if (!response.ok) throw new Error(`HTTP ${response.status}`);

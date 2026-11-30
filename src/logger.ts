@@ -115,6 +115,8 @@ export const logger = pino(
               "trackId",
               "viewId",
               "durationMs",
+              "operation",
+              "timeoutMs",
             ].flatMap((key) => {
               const value = fields[key] ?? bindings[key];
               return ["string", "number", "boolean"].includes(typeof value)

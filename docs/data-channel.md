@@ -92,7 +92,7 @@ The whole session, sent after every change (merged, at most every 250 ms) and af
 }
 ```
 
-- `session.state` is `ready` (nothing playing), `playing`, `paused`, `ended`, or `suspended` (the bot is restarting and will pick the session up again). The last `state` before the bot stops answering says `ended` or `suspended`.
+- `session.state` is `ready` (nothing playing), `playing`, `paused`, `ended`, or `suspended` (the bot is restarting, or rejoining a huddle it lost its connection to, and will pick the session up again). The last `state` before the bot stops answering says `ended` or `suspended`.
 - `session.position` is the playback position in seconds when the message was sent. While `playing`, a client adds the time since it received the message.
 - `session.volume` is in percent, rounded.
 - `session.communism` is whether communism mode is on: everyone in the huddle may do everything, `allowed` doesn't apply, and there is no host: `hostId` is `null` and `claim_host` fails. Once on, it lasts until the session ends.

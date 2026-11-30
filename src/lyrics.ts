@@ -4,6 +4,7 @@ import { logger } from "./logger.ts";
 import { sanitizeInlineLyricRoles } from "./lyric-sanitize.ts";
 import { enrichLyricsWithRomanization } from "./romanization.ts";
 import type { TrackMetadata } from "./tracks.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "lyrics" });
 
@@ -82,11 +83,12 @@ function withHints(url: URL, track: TrackMetadata, names: [string, string]) {
   return url;
 }
 
-/** A request's deadline, cut short when `signal` gives up on it first. */
-const deadline = (timeoutMs: number, signal?: AbortSignal) =>
-  signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-    : AbortSignal.timeout(timeoutMs);
+/**
+ * A request's deadline, cut short when `signal` gives up on it first, named
+ * after the provider it asks.
+ */
+const deadline = (url: string | URL, timeoutMs: number, signal?: AbortSignal) =>
+  timeoutSignal(`lyrics.${new URL(url).hostname}`, timeoutMs, signal);
 
 async function fetchJson<T>(
   url: string | URL,
@@ -96,13 +98,13 @@ async function fetchJson<T>(
 ) {
   const response = await fetch(url, {
     ...init,
-    signal: deadline(timeoutMs, signal),
+    signal: deadline(url, timeoutMs, signal),
   });
   return response.ok ? ((await response.json()) as T) : undefined;
 }
 
 async function fetchText(url: string, signal?: AbortSignal) {
-  const response = await fetch(url, { signal: deadline(10_000, signal) });
+  const response = await fetch(url, { signal: deadline(url, 10_000, signal) });
   return response.ok ? response.text() : undefined;
 }
 

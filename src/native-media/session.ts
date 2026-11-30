@@ -434,7 +434,7 @@ export class NativeMediaSession {
         ? "Lost the native media process on the media host"
         : "Native media process exited unexpectedly",
     );
-    // Ends the session, which also offers the Restore session button.
+    // The session rejoins the huddle, or ends with the Restore session button.
     this.onMessage({
       type: "ended",
       details: {

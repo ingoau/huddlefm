@@ -1,5 +1,6 @@
 import { createServer } from "node:net";
 import { logger } from "./logger.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "pot-server" });
 
@@ -127,7 +128,7 @@ export class PoTokenServer {
       if (this.process !== child) return;
       try {
         const response = await fetch(`${url}/ping`, {
-          signal: AbortSignal.timeout(1_000),
+          signal: timeoutSignal("pot_server.ping", 1_000),
         });
         if (response.ok) {
           const { version } = (await response.json()) as { version?: unknown };
