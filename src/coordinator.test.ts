@@ -5193,10 +5193,18 @@ test("collaborative preset grants everything except destructive permissions", as
     private_metadata: string;
     blocks: { block_id?: string; element?: Record<string, any> }[];
   };
-  const ticked = view.blocks
-    .find((block) => block.block_id === "permissions.1")!
-    .element!.initial_options.map((option: { value: string }) => option.value);
-  expect(ticked).toContain("manage-queue");
+  // The permissions come as two lists, as Slack takes at most 10 checkboxes.
+  const tickedIn = (blockId: string) =>
+    view.blocks
+      .find((block) => block.block_id === blockId)!
+      .element!.initial_options.map(
+        (option: { value: string }) => option.value,
+      ) as string[];
+  const queueTicked = tickedIn("permissions.1");
+  const playbackTicked = tickedIn("permissions_playback.1");
+  const ticked = [...queueTicked, ...playbackTicked];
+  expect(queueTicked).toContain("manage-queue");
+  expect(playbackTicked).toContain("volume");
   expect(ticked).not.toContain("clear");
   expect(
     view.blocks.find((block) => block.block_id === "permission_preset.1"),
@@ -5209,7 +5217,12 @@ test("collaborative preset grants everything except destructive permissions", as
     state: {
       "permissions.1": {
         selected: {
-          selected_options: ticked.map((value: string) => ({ value })),
+          selected_options: queueTicked.map((value) => ({ value })),
+        },
+      },
+      "permissions_playback.1": {
+        selected: {
+          selected_options: playbackTicked.map((value) => ({ value })),
         },
       },
     },
@@ -5254,13 +5267,14 @@ test("the restrictive preset lets everyone else add songs, remove their own and 
   const view = test.updatedModals.at(-1)![2] as {
     blocks: { block_id?: string; element?: Record<string, any> }[];
   };
-  expect(
+  const tickedIn = (blockId: string) =>
     view.blocks
-      .find((block) => block.block_id === "permissions.1")!
+      .find((block) => block.block_id === blockId)!
       .element!.initial_options.map(
         (option: { value: string }) => option.value,
-      ),
-  ).toEqual(["add", "remove-own", "vote-skip"]);
+      );
+  expect(tickedIn("permissions.1")).toEqual(["add", "remove-own"]);
+  expect(tickedIn("permissions_playback.1")).toEqual(["vote-skip"]);
 
   // As the agent picks it, too.
   expect(
