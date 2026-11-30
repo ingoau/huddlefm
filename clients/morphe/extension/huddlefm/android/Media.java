@@ -157,7 +157,7 @@ final class Media {
       if (client.can("skip")) {
         actions |= PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
         if (!song.optBoolean("live")) actions |= PlaybackState.ACTION_SEEK_TO;
-      }
+      } else if (client.can("vote-skip")) actions |= PlaybackState.ACTION_SKIP_TO_NEXT;
       session.setPlaybackState(
           new PlaybackState.Builder()
               .setActions(actions)
@@ -193,7 +193,8 @@ final class Media {
     JSONObject song = client.nowPlaying();
     if (session == null || song == null || client.session() == null) return;
     boolean playing = "playing".equals(client.session().optString("state"));
-    String key = song.optString("id") + playing + client.can("pause") + client.can("skip") + (artwork != null);
+    String key =
+        song.optString("id") + playing + client.can("pause") + client.can("skip") + client.can("vote-skip") + (artwork != null);
     if (!force && key.equals(notified)) return;
     notified = key;
 
@@ -220,12 +221,14 @@ final class Media {
       b.addAction(action(playing ? "pause_filled" : "play_filled", playing ? "Pause" : "Play", "toggle"));
       shown++;
     }
-    if (client.can("skip")) {
-      b.addAction(action("next_filled", "Next", "skip"));
+    if (client.can("skip") || client.can("vote-skip")) {
+      boolean vote = !client.can("skip");
+      b.addAction(action("next_filled", vote ? "Vote to skip" : "Next", "skip"));
       shown++;
     }
     Notification.MediaStyle style = new Notification.MediaStyle().setMediaSession(session.getSessionToken());
     if (shown == 3) style.setShowActionsInCompactView(0, 1, 2);
+    else if (shown == 2) style.setShowActionsInCompactView(0, 1);
     else if (shown > 0) style.setShowActionsInCompactView(0);
     b.setStyle(style);
     try {
@@ -258,32 +261,37 @@ final class Media {
   }
 
   private static void run(String command) {
-    String capability;
+    String[] capabilities;
     switch (command == null ? "" : command) {
       case "toggle":
       case "pause":
       case "resume":
-        capability = "pause";
+        capabilities = new String[] {"pause"};
         break;
       case "skip":
+        // whoever may only vote to skip votes with it
+        capabilities = new String[] {"skip", "vote-skip"};
+        break;
       case "previous":
-        capability = "skip";
+        capabilities = new String[] {"skip"};
         break;
       default:
         return;
     }
-    if (allowed(capability)) HuddleFM.client.command(Client.object("type", command), Media::say);
+    if (allowed(capabilities)) HuddleFM.client.command(Client.object("type", command), Media::say);
   }
 
-  private static boolean allowed(String capability) {
-    if (HuddleFM.client.can(capability)) return true;
-    Toast.makeText(app, Panel.why(capability), Toast.LENGTH_SHORT).show();
+  /** Whether the user may, by any of the capabilities; the last is the one to ask for. */
+  private static boolean allowed(String... capabilities) {
+    for (String capability : capabilities) if (HuddleFM.client.can(capability)) return true;
+    Toast.makeText(app, Panel.why(capabilities[capabilities.length - 1]), Toast.LENGTH_SHORT).show();
     return false;
   }
 
+  /** Says why a command failed, or how it went when the bot says, as "Voted to skip". */
   private static void say(JSONObject result) {
-    if (result.optBoolean("ok")) return;
     String message = result.optString("message", "");
+    if (result.optBoolean("ok") && message.isEmpty()) return;
     Toast.makeText(app, message.isEmpty() ? "That didn't work." : message, Toast.LENGTH_SHORT).show();
   }
 

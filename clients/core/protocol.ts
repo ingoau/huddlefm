@@ -79,6 +79,8 @@ export type SessionState = {
     /** everyone may do everything, and nobody takes over as host */
     communism?: boolean;
     allowed: string[];
+    /** the vote to skip what's playing, while anyone has voted */
+    skipVotes?: SkipVotes | null;
     loopMode?: string;
     queueLimit?: number;
     player?: { channel: string; ts: string } | null;
@@ -90,6 +92,27 @@ export type SessionState = {
   participants: string[];
   settings: SettingField[];
 };
+
+/** Who has voted to skip what's playing, and how many votes skip it. */
+export type SkipVotes = { userIds: string[]; needed: number };
+
+/**
+ * The vote to skip as the Skip button shows it, as "2/3", and whether
+ * `selfId` has voted, or nothing while nobody has.
+ */
+export function skipVoteCount(
+  votes: SkipVotes | null | undefined,
+  selfId: string | undefined,
+) {
+  if (!votes?.userIds.length || !(votes.needed > 0)) return undefined;
+  const count = votes.userIds.length;
+  return {
+    count,
+    needed: votes.needed,
+    text: `${count}/${votes.needed}`,
+    mine: Boolean(selfId && votes.userIds.includes(selfId)),
+  };
+}
 
 export type You = {
   capabilities: string[];

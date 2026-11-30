@@ -421,6 +421,23 @@ export const panelCss = `
   margin: 0;
   color: var(--dt_color-content-sec, #454447);
 }
+/* the vote to skip, as "2/3" beside Next */
+.huddlefm-votes {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 9px;
+  background: rgba(var(--sk_foreground_low, 29, 28, 29), 0.13);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+}
+/* lit once the user has voted */
+.huddlefm-votes--mine {
+  background: rgba(var(--sk_highlight_accent, 29, 155, 209), 1);
+  color: #fff;
+}
 /* a control that's not allowed: it stays, to say why on hover */
 .huddlefm-off {
   opacity: 0.4;
