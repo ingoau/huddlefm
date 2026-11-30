@@ -86,7 +86,7 @@ final class Card extends FrameLayout {
     next = Ui.iconButton(c, "next_filled", Ui.TEXT, dp(44), dp(24), "Next");
     next.setOnClickListener(
         v -> {
-          if (allowed("skip")) client.command(Client.object("type", "skip"), this::say);
+          if (allowed("skip", "vote-skip")) client.command(Client.object("type", "skip"), this::say);
         });
     box.addView(next);
 
@@ -129,15 +129,17 @@ final class Card extends FrameLayout {
     super.onDetachedFromWindow();
   }
 
-  private boolean allowed(String capability) {
-    if (client.can(capability)) return true;
-    Toast.makeText(getContext(), Panel.why(capability), Toast.LENGTH_SHORT).show();
+  /** Whether the user holds any of the capabilities; if not, says why, by the last. */
+  private boolean allowed(String... capabilities) {
+    for (String capability : capabilities) if (client.can(capability)) return true;
+    Toast.makeText(getContext(), Panel.why(capabilities[capabilities.length - 1]), Toast.LENGTH_SHORT).show();
     return false;
   }
 
+  // A message on success says how it went, as a vote to skip.
   private void say(JSONObject result) {
-    if (result.optBoolean("ok")) return;
     String message = result.optString("message", "");
+    if (result.optBoolean("ok") && message.isEmpty()) return;
     Toast.makeText(getContext(), message.isEmpty() ? "That didn't work." : message, Toast.LENGTH_SHORT).show();
   }
 
@@ -172,7 +174,8 @@ final class Card extends FrameLayout {
     playPause.setVisibility(VISIBLE);
     next.setVisibility(VISIBLE);
     playPause.setAlpha(client.can("pause") ? 1f : 0.4f);
-    next.setAlpha(client.can("skip") ? 1f : 0.4f);
+    next.setAlpha(client.can("skip") || client.can("vote-skip") ? 1f : 0.4f);
+    next.setContentDescription(!client.can("skip") && client.can("vote-skip") ? "Vote to skip" : "Next");
     progress.setVisibility(song.optBoolean("live") ? GONE : VISIBLE);
     setArtwork(song.optString("artwork", ""));
     tick();

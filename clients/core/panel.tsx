@@ -300,13 +300,17 @@ export function PlayerBar(props: {
   const label = track
     ? `${track.title}${track.artist ? ` by ${track.artist}` : ""}`
     : "HuddleFM";
-  // a refused command opens the panel, which says why
+  // a refused command opens the panel, which says why; how one that worked
+  // went, as a vote to skip, shows on the bar itself, so isn't left waiting
+  // for the panel to open later, out of date
   const runHere = (
     permission: { allowed: boolean; why?: string },
     command: Command,
   ) =>
     guarded(platform, permission, command).then((ok) => {
-      if (!ok && ref.current && !props.expanded) props.open(ref.current);
+      if (props.expanded) return;
+      if (ok) notice.set(undefined);
+      else if (ref.current) props.open(ref.current);
     });
 
   if (!state || props.compact)
