@@ -6751,7 +6751,8 @@ export class Coordinator {
   private async recountSkipVotes() {
     if (this.inactive() || !this.current) return;
     const votes = this.currentSkipVotes().length;
-    if (!votes) return;
+    // the last voter gone takes the count off Skip
+    if (!votes) return this.skipVotesChanged();
     const needed = this.skipVotesNeeded();
     if (votes < needed) return this.skipVotesChanged();
     // The skip is the voters', so the last vote stands for them.

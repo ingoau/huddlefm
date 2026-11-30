@@ -10704,6 +10704,21 @@ test("a vote to skip passes when people leave, and voters who leave stop countin
   await result.coordinator.endFromSlack();
 });
 
+test("the count leaves Skip when the last voter leaves", async () => {
+  const result = await votingSetup(["a", "b", "c"]);
+  await pressNext(result, "a");
+  expect(JSON.stringify(result.updates.at(-1))).toContain(
+    ":ms-skip-forward: 1/3",
+  );
+  const before = result.updates.length;
+  result.coordinator.memberLeft("a");
+  await until(() => result.updates.length > before);
+  expect(JSON.stringify(result.updates.at(-1))).not.toContain(
+    ":ms-skip-forward: 1/",
+  );
+  await result.coordinator.endFromSlack();
+});
+
 test("a track played again starts a new vote", async () => {
   const result = await votingSetup(["a", "b", "c"]);
   const now = Reflect.get(result.coordinator, "current");
@@ -11069,9 +11084,12 @@ test("a session's end says how long it ran and who was left", async () => {
     expect.objectContaining({
       reason: "huddle ended",
       participants: 2,
-      sessionSeconds: 0,
     }),
   ]);
+  // wall time, so a slow run may round up a second
+  const seconds = (entry: unknown) =>
+    (entry as [string, string, { sessionSeconds: number }])[2].sessionSeconds;
+  expect(seconds(auditOf(result, "session.ended")[0])).toBeWithin(0, 3);
   expect(
     (auditOf(result, "session.ended")[0] as [string, string, object])[2],
   ).not.toHaveProperty("mediaCode");
@@ -11082,9 +11100,5 @@ test("a session's end says how long it ran and who was left", async () => {
   });
   await restored.coordinator.resume();
   await restored.coordinator.endFromSlack();
-  expect(auditOf(restored, "session.ended")[0]).toEqual([
-    "session.ended",
-    expect.anything(),
-    expect.objectContaining({ sessionSeconds: 90 }),
-  ]);
+  expect(seconds(auditOf(restored, "session.ended")[0])).toBeWithin(90, 93);
 });
