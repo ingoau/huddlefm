@@ -6,6 +6,7 @@ import {
   type TrackMetadata,
   type VideoLimits,
 } from "./tracks.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 // Jellyfin counts time in ticks of 100 nanoseconds.
 export const ticksPerSecond = 10_000_000;
@@ -412,9 +413,11 @@ export class Jellyfin {
     if (!proxy)
       throw new JellyfinError("HuddleFM isn’t ready to reach Jellyfin");
     const authorization = this.authorization(options.deviceId, options.token);
-    const signal = options.signal
-      ? AbortSignal.any([options.signal, AbortSignal.timeout(requestTimeoutMs)])
-      : AbortSignal.timeout(requestTimeoutMs);
+    const signal = timeoutSignal(
+      "jellyfin.request",
+      requestTimeoutMs,
+      options.signal,
+    );
     let response: Response;
     try {
       response = await this.fetcher(url.href, {

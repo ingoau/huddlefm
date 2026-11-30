@@ -28,6 +28,7 @@ import {
   parseJellyfinLink,
   type JellyfinPlayback,
 } from "./jellyfin.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "tracks" });
 const maxEmbeddedArtworkBytes = 5 * 1024 * 1024;
@@ -1451,7 +1452,7 @@ export class TrackCatalog {
             // Videos only: no channels, playlists or shorts shelves.
             params: "EgIQAQ==",
           }),
-          signal: AbortSignal.timeout(2_500),
+          signal: timeoutSignal("youtube.search", 2_500),
         },
       );
       if (!response.ok)
@@ -1510,7 +1511,7 @@ export class TrackCatalog {
           },
           videoId,
         }),
-        signal: AbortSignal.timeout(5_000),
+        signal: timeoutSignal("youtube.next", 5_000),
       },
     );
     if (!response.ok)
@@ -1587,7 +1588,7 @@ export class TrackCatalog {
         accept: "text/html,application/xhtml+xml",
         "user-agent": "HuddleFM",
       },
-      signal: AbortSignal.timeout(15_000),
+      signal: timeoutSignal("navidrome.share", 15_000),
     });
     if (response.status === 404 || response.status === 410)
       throw new TrackError("Track is not available");
@@ -2128,10 +2129,11 @@ export class TrackCatalog {
     const job = Promise.all([this.cachingQueue, after])
       .then(async () => {
         // One that hangs would hold up every one behind it.
-        const signal = AbortSignal.any([
+        const signal = timeoutSignal(
+          "video.cache",
+          cachingDeadlineMs,
           this.closing.signal,
-          AbortSignal.timeout(cachingDeadlineMs),
-        ]);
+        );
         const filePath = await this.downloadVideo(
           source,
           key,
@@ -2882,9 +2884,7 @@ export class TrackCatalog {
       await assertPublicUrl(url);
       const response = await fetch(url.href, {
         proxy: this.proxyUrl,
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-          : AbortSignal.timeout(15_000),
+        signal: timeoutSignal("youtube.captions", 15_000, signal),
       });
       if (!response.ok) throw new Error(`Captions HTTP ${response.status}`);
       const srt = vttToSrt(await readText(response, 5_000_000));

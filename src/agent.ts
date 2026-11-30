@@ -21,6 +21,7 @@ import {
   transitionModes,
 } from "./store.ts";
 import { logger } from "./logger.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "agent" });
 const agentTimeoutMs = 60_000;
@@ -532,13 +533,18 @@ Loop modes: ${loopModes.join(", ")}.`,
       () =>
         agent.generate({
           prompt,
-          abortSignal: AbortSignal.timeout(timeoutMs),
+          abortSignal: timeoutSignal("agent.generate", timeoutMs),
         }),
     );
     reply = agentCommandResult(result);
   } catch (error) {
     log.error(
-      { event: "agent_failed", userId: options.userId, err: error },
+      {
+        event: "agent_failed",
+        userId: options.userId,
+        durationMs: Date.now() - startedAt,
+        err: error,
+      },
       "Agent command failed",
     );
     reply = {

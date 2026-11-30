@@ -10,6 +10,12 @@ import {
 } from "./analytics.ts";
 import { AuditLog } from "./audit-log.ts";
 import {
+  RejoinBudget,
+  RejoinCancelled,
+  RejoinGiveUp,
+  type HuddleRejoiner,
+} from "./auto-rejoin.ts";
+import {
   canvasBody,
   canvasStamped,
   type ActiveCanvasSession,
@@ -1093,6 +1099,7 @@ async function joinHuddle(
       jellyfin,
     ));
     coordinator.autoJoined = autoJoined;
+    coordinator.rejoinHuddle = huddleRejoiner(coordinator.id);
     runtime.media.tag({ owner: coordinator.id });
     // A media host lost meanwhile is dealt with once this is done.
     runtime.starting = true;
@@ -1192,6 +1199,61 @@ async function joinHuddle(
     joiningChannels.delete(channelId);
     if (callId) joiningCalls.delete(callId);
   }
+}
+
+const rejoinBudget = new RejoinBudget();
+
+/**
+ * Rejoins a session's huddle after its media dropped out of it unasked. The
+ * huddle is looked up again, and joining it fetches the meeting it has now,
+ * which may have replaced the one the media was in; the saved session is then
+ * restored into it, as after a restart.
+ */
+function huddleRejoiner(sessionId: string): HuddleRejoiner {
+  return {
+    take: () => rejoinBudget.take(sessionId),
+    join: async (attempt) => {
+      if (shuttingDown) throw new RejoinCancelled("HuddleFM is shutting down");
+      const saved = store.savedSession(sessionId);
+      if (!saved) throw new RejoinGiveUp("The session is no longer saved");
+      const room = await savedHuddleRoom(saved);
+      if (!room) throw new RejoinGiveUp("The huddle ended");
+      const listeners = room.participantIds.filter(
+        (userId) => userId !== botUserId && !config.excludedUserIds.has(userId),
+      );
+      // Slack lists only the participants it knows of, so an empty list
+      // can't tell.
+      if (room.participantIds.length && !listeners.length)
+        throw new RejoinGiveUp("Nobody is left in the huddle");
+      log.info(
+        {
+          event: "auto_rejoin_started",
+          sessionId,
+          attempt,
+          callId: room.callId,
+          sameCall: room.callId === saved.callId,
+        },
+        "Rejoining a huddle the media dropped out of",
+      );
+      try {
+        const result = await joinHuddle(
+          saved.sourceChannelId ?? saved.channelId,
+          saved.hostId ?? saved.creatorId,
+          room.callId,
+          undefined,
+          saved,
+        );
+        if ("declined" in result)
+          throw new Error("Could not prepare the session's controls channel");
+      } catch (error) {
+        if (shuttingDown)
+          throw new RejoinCancelled("HuddleFM is shutting down", {
+            cause: error,
+          });
+        throw error;
+      }
+    },
+  };
 }
 
 async function restoreSession(saved: SavedSession) {

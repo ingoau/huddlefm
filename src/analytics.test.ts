@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Analytics } from "./analytics.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 function fakeClient() {
   const events: unknown[] = [];
@@ -151,4 +152,59 @@ test("attributes a song whose adder took their name off it to the installation",
       properties: { origin: "manual" },
     },
   ]);
+});
+
+test("says which operation timed out, and after how long", async () => {
+  const fake = fakeClient();
+  const analytics = new Analytics(fake.client, "installation");
+  const signal = timeoutSignal("lyrics.lrclib.net", 1);
+  const error = await new Promise<unknown>((resolve) =>
+    signal.addEventListener("abort", () => resolve(signal.reason)),
+  );
+  analytics.exception(new Error("Lyrics failed", { cause: error }), {
+    properties: { event: "lyrics_failed" },
+  });
+  analytics.exception(error);
+  // A timeout from a deadline nobody named is known by its log event.
+  analytics.exception(
+    new DOMException("The operation timed out.", "TimeoutError"),
+    {
+      properties: { event: "agent_failed" },
+    },
+  );
+
+  expect(fake.exceptions.map((exception) => exception.properties)).toEqual([
+    {
+      event: "lyrics_failed",
+      operation: "lyrics.lrclib.net",
+      timeoutMs: 1,
+    },
+    { operation: "lyrics.lrclib.net", timeoutMs: 1 },
+    { event: "agent_failed", operation: "agent_failed" },
+  ]);
+});
+
+test("keeps the session's end diagnostics", () => {
+  const fake = fakeClient();
+  const analytics = new Analytics(fake.client, "installation");
+  analytics.audit("session.ended", undefined, {
+    sessionId: "session",
+    reason: "media connection ended",
+    mediaEvent: "ended",
+    mediaCode: 5,
+    mediaCodeName: "meetingEnded",
+    mediaMessage: "Chime audio status 410",
+    participants: 2,
+    sessionSeconds: 28_140,
+  });
+  expect(fake.events[0]).toMatchObject({
+    event: "session.ended",
+    properties: {
+      mediaCode: 5,
+      mediaCodeName: "meetingEnded",
+      mediaMessage: "Chime audio status 410",
+      participants: 2,
+      sessionSeconds: 28_140,
+    },
+  });
 });

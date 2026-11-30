@@ -319,3 +319,28 @@ describe("native session messages", () => {
     expect(withLocalAudio(message, audioPath)).toBe(message);
   });
 });
+
+test("the media process says why it ended", async () => {
+  const child = Bun.spawn(["bun", `${import.meta.dir}/main.ts`], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  // A bootstrap without an attendee fails to start.
+  child.stdin.write(`${JSON.stringify({ type: "bootstrap", payload: {} })}\n`);
+  await child.stdin.flush();
+  const output = await new Response(child.stdout).text();
+  await child.exited;
+  const messages = output
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { type?: string; details?: unknown });
+  const fatal = messages.find((message) => message.type === "fatal");
+  expect(messages.find((message) => message.type === "ended")).toEqual({
+    type: "ended",
+    details: {
+      code: 18,
+      reason: (fatal?.details as { message: string }).message,
+    },
+  });
+}, 20_000);

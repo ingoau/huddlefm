@@ -117,7 +117,7 @@ Subscribe in `request_control`. Events are top-level DMs (not threaded):
 | `volume`         | `volume.changed`                                                                     |
 | `session`        | `session.ended`, `session.suspended`                                                 |
 
-Grants are not restored after a restart. Listen for `session.ended` / `session.suspended` and send `request_control` again.
+Grants are not restored after a restart, or after the bot rejoins a huddle it lost its connection to. Listen for `session.ended` / `session.suspended` and send `request_control` again.
 
 ## Audit log
 

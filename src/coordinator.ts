@@ -1,6 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { capture as captureAnalytics } from "./analytics.ts";
 import type { AuditLog } from "./audit-log.ts";
+import {
+  deliberateMediaEnd,
+  mediaClose,
+  RejoinCancelled,
+  RejoinGiveUp,
+  rejoinAttempts,
+  rejoinBackoffMs,
+  rejoinResumeMs,
+  type HuddleRejoiner,
+  type MediaClose,
+} from "./auto-rejoin.ts";
 import { loadFatigue, skipBystanderShare } from "./fatigue.ts";
 import type { JoinedHuddle } from "./slack-huddle.ts";
 import {
@@ -484,6 +495,14 @@ export class Coordinator {
   // Whether the bot joined by itself, as the channel has auto join on, which
   // the player says until the first song is added.
   autoJoined = false;
+  // Rejoins the huddle when the media drops out of it unasked; index.ts sets
+  // it, and without it a dropped connection ends the session.
+  rejoinHuddle?: HuddleRejoiner;
+  // When the session started, kept through restores, for its length.
+  private readonly createdAt: number;
+  // What the session was doing before it was suspended to rejoin, for the
+  // end it comes to if the rejoin fails.
+  private rejoinFrom?: string;
   // Bumped whenever tracked membership actually changes, so a reconciliation
   // can tell that its snapshot of Slack's participant list went stale while
   // it was in flight.
@@ -707,6 +726,7 @@ export class Coordinator {
         ),
     };
     this.id = restored?.id ?? crypto.randomUUID();
+    this.createdAt = restored?.createdAt ?? Date.now();
     this.log = logger.child({
       component: "coordinator",
       sessionId: this.id,
@@ -1442,6 +1462,8 @@ export class Coordinator {
       count?: number;
       reason?: string;
       playing?: boolean;
+      code?: number;
+      message?: string;
     },
   ) {
     if (this.state === "suspended") return;
@@ -1522,7 +1544,105 @@ export class Coordinator {
     if (type === "track_ended" || type === "transition")
       return this.enqueue(() => this.advance(type, details?.entryId));
     if (type === "fatal" || type === "ended")
-      return this.enqueue(() => this.end(undefined, "media connection ended"));
+      return this.enqueue(() => this.mediaEnded(mediaClose(type, details)));
+  }
+
+  /**
+   * The media left the huddle without being asked. Unless that was meant, or
+   * nobody is left to listen, the session is saved and rejoins the huddle's
+   * current meeting, as it would after a restart; otherwise it ends.
+   */
+  private async mediaEnded(close: MediaClose) {
+    if (this.inactive()) return;
+    const rejoiner = this.rejoinHuddle;
+    const listeners = this.listenerCount();
+    const skipped = !rejoiner
+      ? "unavailable"
+      : deliberateMediaEnd(close)
+        ? "deliberate"
+        : !listeners
+          ? "nobody_left"
+          : !rejoiner.take()
+            ? "limit"
+            : undefined;
+    if (skipped || !rejoiner) {
+      if (skipped === "limit")
+        this.log.warn(
+          { event: "auto_rejoin_limited", ...close },
+          "Not rejoining the huddle again so soon",
+        );
+      await this.end(undefined, "media connection ended", {
+        media: { ...close, autoRejoin: skipped ?? "unavailable" },
+      });
+      return;
+    }
+    this.log.warn(
+      { event: "media_lost", ...close, participants: listeners },
+      "Lost the huddle connection; rejoining",
+    );
+    this.rejoinFrom = this.state;
+    await this.suspend(Date.now() + rejoinResumeMs, {
+      notice: "Lost the huddle connection, rejoining…",
+      reason: "auto_rejoin",
+    });
+    // Outside the queue: the rejoin restores the session into a new one.
+    void this.rejoin(rejoiner, close);
+  }
+
+  private async rejoin(rejoiner: HuddleRejoiner, close: MediaClose) {
+    const backoffMs = rejoiner.backoffMs ?? rejoinBackoffMs;
+    const startedAt = Date.now();
+    for (let attempt = 1; attempt <= rejoinAttempts; attempt++) {
+      await Bun.sleep(backoffMs[attempt - 1] ?? backoffMs.at(-1) ?? 0);
+      if (this.state !== "suspended") return;
+      const attemptAt = Date.now();
+      const fields = { sessionId: this.id, attempt, ...close };
+      this.audit.record("session.auto_rejoin_started", undefined, fields);
+      try {
+        await rejoiner.join(attempt);
+        this.audit.record("session.auto_rejoin_completed", undefined, {
+          ...fields,
+          durationMs: Date.now() - attemptAt,
+          totalMs: Date.now() - startedAt,
+        });
+        this.log.info(
+          { event: "auto_rejoin_completed", attempt, ...close },
+          "Rejoined the huddle",
+        );
+        return;
+      } catch (error) {
+        // The app is stopping: the session stays saved for its restart.
+        if (error instanceof RejoinCancelled) return;
+        const final =
+          attempt === rejoinAttempts || error instanceof RejoinGiveUp;
+        this.audit.record("session.auto_rejoin_failed", undefined, {
+          ...fields,
+          durationMs: Date.now() - attemptAt,
+          error: message(error),
+          final,
+        });
+        this.log.warn(
+          { event: "auto_rejoin_failed", attempt, final, ...close, err: error },
+          "Could not rejoin the huddle",
+        );
+        if (final) break;
+      }
+    }
+    await this.enqueue(() => this.rejoinFailed(close));
+  }
+
+  // Ends the session the rejoin gave up on, with the Restore session button.
+  private async rejoinFailed(close: MediaClose) {
+    if (this.state !== "suspended") return;
+    this.state = this.rejoinFrom ?? "playing";
+    await this.end(undefined, "media connection ended", {
+      media: { ...close, autoRejoin: "failed" },
+    });
+  }
+
+  /** The people in the huddle, leaving out the bot. */
+  private listenerCount() {
+    return [...this.participants].filter((id) => id !== this.botUserId).length;
   }
 
   /**
@@ -3538,60 +3658,89 @@ export class Coordinator {
   suspendForRestart(resumeUntil: number, detach = false) {
     return this.enqueue(async () => {
       if (this.inactive()) return false;
-      const startedAt = Date.now();
-      this.log.info(
-        { event: "suspend_started", detach },
-        "Suspending session for restart",
-      );
-      const notice = detach
+      await this.suspend(resumeUntil, {
+        detach,
+        reason: "restart",
+        ...(detach
+          ? {}
+          : {
+              notice: "HuddleFM is restarting. Playback should resume shortly.",
+            }),
+      });
+      return true;
+    });
+  }
+
+  // Saves the session to be resumed by a new coordinator: after a restart,
+  // or once it has rejoined the huddle.
+  private async suspend(
+    resumeUntil: number,
+    options: {
+      detach?: boolean;
+      notice?: string;
+      reason: "restart" | "auto_rejoin";
+    },
+  ) {
+    const detach = Boolean(options.detach);
+    const startedAt = Date.now();
+    this.log.info(
+      { event: "suspend_started", detach, reason: options.reason },
+      "Suspending session for restart",
+    );
+    const notice =
+      options.notice === undefined
         ? undefined
         : this.post(
             this.room.uiChannelId,
             this.room.uiThreadTs,
-            "HuddleFM is restarting. Playback should resume shortly.",
+            options.notice,
           ).catch((error) =>
             this.log.error(
               { event: "restart_notice_failed", err: error },
               "Could not post restart notice",
             ),
           );
-      if (detach) {
-        this.updating = true;
-        this.render();
-      }
-      // The player shows what will resume, which the last click may not have
-      // reached Slack with yet.
-      await this.settlePlayer();
-      const state = this.state;
-      this.state = "suspended";
-      this.playbackScrobbling?.pause();
-      this.stopWork();
-      this.store.suspendSession(
-        this.id,
-        {
-          state,
-          playbackSeconds: this.playbackSeconds,
-          displayMode: this.displayMode,
-          anchorEnabled: this.anchorEnabled,
-          queue: this.queue.map((track) => track.id),
-        },
-        resumeUntil,
-      );
-      this.audit.record("session.suspended", undefined, {
-        sessionId: this.id,
-        resumeUntil,
-      });
-      this.dropIntegrations("session.suspended");
-      if (!detach) {
-        this.sendMedia({ type: "leave" });
-        await Promise.all([this.leaveMedia(), notice]);
-      }
-      this.log.info(
-        { event: "suspended", detach, durationMs: Date.now() - startedAt },
-        "Session suspended for restart",
-      );
-      return true;
+    if (detach) {
+      this.updating = true;
+      this.render();
+    }
+    // The player shows what will resume, which the last click may not have
+    // reached Slack with yet.
+    await this.settlePlayer();
+    const state = this.state;
+    this.state = "suspended";
+    this.playbackScrobbling?.pause();
+    this.stopWork();
+    this.store.suspendSession(
+      this.id,
+      {
+        state,
+        playbackSeconds: this.playbackSeconds,
+        displayMode: this.displayMode,
+        anchorEnabled: this.anchorEnabled,
+        queue: this.queue.map((track) => track.id),
+      },
+      resumeUntil,
+    );
+    this.audit.record("session.suspended", undefined, {
+      sessionId: this.id,
+      resumeUntil,
+      reason: options.reason,
     });
+    this.dropIntegrations("session.suspended");
+    if (!detach) {
+      this.sendMedia({ type: "leave" });
+      await Promise.all([this.leaveMedia(), notice]);
+    }
+    this.log.info(
+      {
+        event: "suspended",
+        detach,
+        reason: options.reason,
+        durationMs: Date.now() - startedAt,
+      },
+      "Session suspended for restart",
+    );
   }
 
   private enqueue<T>(work: () => Promise<T> | T) {
@@ -10074,7 +10223,12 @@ export class Coordinator {
   private async end(
     userId: string | undefined,
     reason: string,
-    options: { save?: { owner: SessionSaveOwner; name: string } } = {},
+    options: {
+      save?: { owner: SessionSaveOwner; name: string };
+      // Why the media connection ended, when that ended the session, and why
+      // it did not rejoin the huddle.
+      media?: MediaClose & { autoRejoin: string };
+    } = {},
   ): Promise<boolean> {
     if (this.state === "ended") return false;
     if (userId && !this.can(userId, "end-session")) {
@@ -10117,13 +10271,24 @@ export class Coordinator {
       },
       Date.now() + endRestoreMs,
     );
+    const diagnostics = {
+      ...options.media,
+      participants: this.listenerCount(),
+      sessionSeconds: Math.round((Date.now() - this.createdAt) / 1000),
+    };
     this.audit.record("session.ended", userId, {
       sessionId: this.id,
       reason,
       previousState: state,
       tracksPlayed: this.history.length,
       listenedSeconds: this.listenedSeconds,
+      ...diagnostics,
     });
+    if (options.media)
+      this.log.warn(
+        { event: "media_ended_session", reason, ...diagnostics },
+        "The media connection ended the session",
+      );
     this.dropIntegrations("session.ended");
     this.sessionChanged();
     this.sendMedia({ type: "leave" });
@@ -10163,6 +10328,7 @@ export class Coordinator {
         {
           event: "ended",
           reason,
+          ...diagnostics,
           tracksPlayed: this.history.length,
           listenedSeconds: this.listenedSeconds,
           durationMs: Date.now() - startedAt,

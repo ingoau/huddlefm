@@ -310,6 +310,8 @@ export type SavedSession = {
   companionChannelId?: string;
   uiTs: string;
   revision: number;
+  // When the session started, for its length.
+  createdAt?: number;
   creatorId: string;
   hostId?: string;
   state: string;
@@ -1557,6 +1559,7 @@ export class Store {
           companionChannelId: text(row.companion_channel_id),
           uiTs: String(row.ui_ts ?? ""),
           revision: Number(row.revision),
+          createdAt: Number(row.created_at) || undefined,
           creatorId: String(row.creator_id),
           hostId: text(row.host_id),
           state: String(row.resume_state ?? row.status),
