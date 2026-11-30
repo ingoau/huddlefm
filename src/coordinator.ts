@@ -1072,13 +1072,23 @@ export class Coordinator {
     const previousChannelId = this.restoredUiChannelId;
     if (previousChannelId === undefined) return;
     this.restoredUiChannelId = undefined;
-    this.store.setUiLocation(
-      this.id,
-      this.room.uiChannelId,
-      this.room.uiThreadTs,
-      this.room.companionChannelId,
-    );
-    if (this.uiTs) await this.reanchor(previousChannelId);
+    // Saved only once the new player is posted, so a failed post leaves the
+    // session where it was for the next restore to move, and doesn't fail
+    // this one.
+    try {
+      if (this.uiTs) await this.reanchor(previousChannelId);
+      this.store.setUiLocation(
+        this.id,
+        this.room.uiChannelId,
+        this.room.uiThreadTs,
+        this.room.companionChannelId,
+      );
+    } catch (error) {
+      this.log.error(
+        { event: "player_move_failed", previousChannelId, err: error },
+        "Could not move the player to its new channel",
+      );
+    }
   }
 
   private applyChannelDefaults(defaults: ChannelDefaults) {

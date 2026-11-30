@@ -11112,6 +11112,30 @@ test("a session restored elsewhere posts its player there", async () => {
   await same.coordinator.endFromSlack();
 });
 
+test("a player that can't be posted in its new place doesn't fail the restore", async () => {
+  const result = setup(undefined, undefined, {
+    ...pausedSaved(),
+    channelId: "companion",
+    threadTs: "",
+    companionChannelId: "companion",
+  });
+  const slack = Reflect.get(result.coordinator, "slack");
+  const post = slack.post;
+  slack.post = async (...args: unknown[]) => {
+    if (args[2] === "HuddleFM player") throw new Error("ratelimited");
+    return post(...args);
+  };
+  const moves: unknown[] = [];
+  Reflect.get(result.coordinator, "store").setUiLocation = (
+    ...args: unknown[]
+  ) => moves.push(args);
+  await result.coordinator.resume();
+  // where it was, for the next restore to move
+  expect(moves).toEqual([]);
+  expect(result.deleted).toEqual([]);
+  await result.coordinator.endFromSlack();
+});
+
 test("a paused song prepared again after a restore stays paused", async () => {
   const tracks = {
     prepareVideo: async () => ({

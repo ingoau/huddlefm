@@ -1157,6 +1157,18 @@ async function joinHuddle(
         coordinator.id,
         coordinator.participantIds(),
       );
+      // A restored player that moved out of its companion channel leaves it,
+      // and its members and messages are cleared up as at an end.
+      if (
+        restored?.companionChannelId &&
+        store.sessionCompanionChannel(coordinator.id) !==
+          restored.companionChannelId
+      )
+        companions.endSession(
+          coordinator.id,
+          restored.companionChannelId,
+          coordinator.participantIds(),
+        );
       captureAnalytics("media.joined", {
         sessionId: coordinator.id,
         properties: { mediaSessionId: bootstrap.sessionId },
@@ -1337,7 +1349,18 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
   };
 }
 
-async function restoreSession(saved: SavedSession) {
+async function restoreSession(boot: SavedSession) {
+  // A try before this one may have moved the player, which the store has.
+  const latest = store.savedSession(boot.id);
+  const saved: SavedSession = latest
+    ? {
+        ...boot,
+        channelId: latest.channelId,
+        threadTs: latest.threadTs,
+        companionChannelId: latest.companionChannelId,
+        uiTs: latest.uiTs,
+      }
+    : boot;
   // Throws MediaHostUnavailableError while the host is restarting.
   if (mediaHost && hostedListed) await mediaHost.list();
   if (!hostedListed) {
