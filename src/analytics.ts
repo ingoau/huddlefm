@@ -194,7 +194,8 @@ export class Analytics {
         distinctId: context.distinctId ?? this.systemId,
         properties: this.contextProperties({
           ...context,
-          properties: { ...context.properties, ...operationOf(error, context) },
+          // An operation the caller named wins over the one a timeout says.
+          properties: { ...operationOf(error, context), ...context.properties },
         }),
       }),
     );

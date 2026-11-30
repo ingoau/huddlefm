@@ -35,10 +35,14 @@ export function mediaClose(
   type: string,
   details?: { code?: unknown; reason?: unknown; message?: unknown },
 ): MediaClose {
+  // The media says `fatal` when it could not start, before `ended` with the
+  // code, and the first of them is the one that counts.
   const code =
     typeof details?.code === "number" && Number.isFinite(details.code)
       ? details.code
-      : undefined;
+      : type === "fatal"
+        ? statusCodes.taskFailed
+        : undefined;
   const text = [details?.reason, details?.message].find(
     (value): value is string => typeof value === "string" && Boolean(value),
   );
@@ -56,9 +60,23 @@ export function deliberateMediaEnd(close: MediaClose) {
   return close.mediaCode !== undefined && deliberateCodes.has(close.mediaCode);
 }
 
+/**
+ * Why a rejoin gave up, as `session.ended` says it: the huddle ended, nobody
+ * is left in it, or another session took it over meanwhile.
+ */
+export type RejoinGiveUpReason = "huddle_ended" | "nobody_left" | "superseded";
+
 /** Thrown by a rejoin that has no point trying again: the huddle is over. */
 export class RejoinGiveUp extends Error {
   override name = "RejoinGiveUp";
+
+  constructor(
+    message: string,
+    readonly reason?: RejoinGiveUpReason,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
 }
 
 /** Thrown by a rejoin cut short by the app stopping: the session stays saved. */
@@ -79,6 +97,13 @@ export type HuddleRejoiner = {
    * empty, and RejoinCancelled when the app is stopping.
    */
   join(attempt: number): Promise<void>;
+  /** Gives back the rejoin `take` spent, when there was nothing to rejoin. */
+  refund?(): void;
+  /**
+   * The session gave its huddle up to another session: what the app keeps
+   * for it can go, without the end a session comes to by itself.
+   */
+  retired?(): void;
   /** The wait before each attempt; rejoinBackoffMs unless a test says. */
   backoffMs?: number[];
 };
@@ -103,6 +128,13 @@ export class RejoinBudget {
     recent.push(now);
     this.used.set(sessionId, recent);
     return true;
+  }
+
+  /** Gives back the last rejoin spent, as it never got to rejoin. */
+  refund(sessionId: string) {
+    const used = this.used.get(sessionId);
+    used?.pop();
+    if (used && !used.length) this.used.delete(sessionId);
   }
 
   forget(sessionId: string) {

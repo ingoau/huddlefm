@@ -6,6 +6,7 @@ import {
   mediaClose,
   RejoinCancelled,
   RejoinGiveUp,
+  type RejoinGiveUpReason,
   rejoinAttempts,
   rejoinBackoffMs,
   rejoinResumeMs,
@@ -1592,6 +1593,7 @@ export class Coordinator {
   private async rejoin(rejoiner: HuddleRejoiner, close: MediaClose) {
     const backoffMs = rejoiner.backoffMs ?? rejoinBackoffMs;
     const startedAt = Date.now();
+    let gaveUp: RejoinGiveUpReason | undefined;
     for (let attempt = 1; attempt <= rejoinAttempts; attempt++) {
       await Bun.sleep(backoffMs[attempt - 1] ?? backoffMs.at(-1) ?? 0);
       if (this.state !== "suspended") return;
@@ -1625,19 +1627,72 @@ export class Coordinator {
           { event: "auto_rejoin_failed", attempt, final, ...close, err: error },
           "Could not rejoin the huddle",
         );
+        if (error instanceof RejoinGiveUp) gaveUp = error.reason;
         if (final) break;
       }
     }
-    await this.enqueue(() => this.rejoinFailed(close));
+    await this.enqueue(() => this.rejoinFailed(close, gaveUp));
   }
 
-  // Ends the session the rejoin gave up on, with the Restore session button.
-  private async rejoinFailed(close: MediaClose) {
+  // Ends the session the rejoin gave up on, with the Restore session button,
+  // unless another session has its huddle now.
+  private async rejoinFailed(close: MediaClose, gaveUp?: RejoinGiveUpReason) {
     if (this.state !== "suspended") return;
+    if (gaveUp === "superseded") return this.retire(close);
+    // Nothing was rejoined, so it doesn't count against the session's rejoins.
+    if (gaveUp) this.rejoinHuddle?.refund?.();
     this.state = this.rejoinFrom ?? "playing";
-    await this.end(undefined, "media connection ended", {
-      media: { ...close, autoRejoin: "failed" },
+    await this.end(
+      undefined,
+      gaveUp === "huddle_ended" ? "huddle ended" : "media connection ended",
+      { media: { ...close, autoRejoin: gaveUp ?? "failed" } },
+    );
+  }
+
+  /**
+   * Ends a session waiting on a rejoin whose huddle another session has
+   * taken over meanwhile, quietly: that session's channel and player stay as
+   * they are, and this one leaves no recap or Restore session button, only
+   * its old player saying where the music went.
+   */
+  private async retire(close: MediaClose) {
+    const state = this.rejoinFrom ?? "playing";
+    const reason = "another session took over the huddle";
+    this.log.info(
+      { event: "superseded", previousState: state },
+      "Another session has the huddle now; retiring this one",
+    );
+    this.state = "ended";
+    this.playbackScrobbling?.finish();
+    this.stopWork();
+    void this.closeVideoRequest("The session ended.");
+    clearTimeout(this.queueModalTimer);
+    this.queueViews.clear();
+    this.store.expireSession(this.id);
+    this.audit.record("session.ended", undefined, {
+      sessionId: this.id,
+      reason,
+      previousState: state,
+      tracksPlayed: this.history.length,
+      listenedSeconds: this.listenedSeconds,
+      ...close,
+      autoRejoin: "superseded",
+      participants: this.listenerCount(),
+      sessionSeconds: Math.round((Date.now() - this.createdAt) / 1000),
     });
+    this.sessionChanged();
+    this.rejoinHuddle?.retired?.();
+    if (!this.uiTs) return;
+    const text =
+      "Session ended: a new HuddleFM session is playing in this huddle";
+    await this.slack
+      .update(this.room.uiChannelId, this.uiTs, text, [section(text)])
+      .catch((error) =>
+        this.log.error(
+          { event: "superseded_player_update_failed", err: error },
+          "Could not update the superseded player message",
+        ),
+      );
   }
 
   /** The people in the huddle, leaving out the bot. */
