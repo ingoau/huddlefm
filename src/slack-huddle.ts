@@ -773,7 +773,7 @@ export class SlackHuddleAdapter {
       );
     log.info(
       { event: "invite_declined", channelId, callId },
-      "Declined inaccessible huddle invitation",
+      "Declined huddle invitation",
     );
   }
 }

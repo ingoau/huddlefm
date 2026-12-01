@@ -2338,8 +2338,9 @@ await slackHuddle.start((event) => {
   }
   if (event.type === "HuddleInvited") {
     // An excluded user is ignored everywhere else, so their invitation is
-    // too: it is declined, rather than joined only to sit alone until the
-    // alone timeout ends it.
+    // too, rather than joined only to sit alone until the alone timeout ends
+    // it. It is declined, as an inaccessible channel's is, unless HuddleFM is
+    // already in that huddle.
     if (config.excludedUserIds.has(event.inviterUserId)) {
       log.info(
         {
@@ -2348,9 +2349,19 @@ await slackHuddle.start((event) => {
           callId: event.callId,
           inviterUserId: event.inviterUserId,
         },
-        "Declined a huddle invitation from an excluded user",
+        "Ignored a huddle invitation from an excluded user",
       );
-      void slackHuddle.decline(event.channelId, event.callId).catch(() => {});
+      if (event.freeWilly && !huddleTaken(event.channelId, event.callId))
+        void slackHuddle.decline(event.channelId, event.callId).catch((error) =>
+          log.warn(
+            {
+              event: "invite_decline_failed",
+              channelId: event.channelId,
+              err: error,
+            },
+            "Could not decline a huddle invitation",
+          ),
+        );
       return;
     }
     log.info(
