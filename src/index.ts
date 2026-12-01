@@ -1448,8 +1448,9 @@ async function restoreSession(boot: SavedSession) {
     throw error;
   }
   hosted.delete(saved.id);
-  // A media host lost as it finished queued the session again.
-  if (pendingRestores.get(saved.id) === saved) pendingRestores.delete(saved.id);
+  // A media host lost as it finished queued the session again, as a new
+  // entry. The one this restore came from is `boot`; `saved` is a copy.
+  if (pendingRestores.get(boot.id) === boot) pendingRestores.delete(boot.id);
   log.info(
     { event: "restore_completed", sessionId: saved.id },
     "Interrupted session restored",
