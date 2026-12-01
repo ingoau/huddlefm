@@ -188,6 +188,20 @@ export async function probeDuration(url: string, signal: AbortSignal) {
     : undefined;
 }
 
+/**
+ * Ends an ffmpeg whose output is no longer wanted. SIGTERM is not enough:
+ * ffmpeg takes it as a cue to finish up, and waits for its output thread,
+ * which sits blocked writing to the full pipe nobody reads any more, so it
+ * never exits. Cancelling the reader gives back what the pipe holds.
+ */
+export function stopFfmpeg(
+  process: Bun.Subprocess,
+  reader: ReadableStreamDefaultReader<Uint8Array> | undefined,
+) {
+  process.kill("SIGKILL");
+  void reader?.cancel().catch(() => {});
+}
+
 /** Queued sample chunks, read from the front. */
 export class SampleQueue {
   private chunks: Float32Array[] = [];
@@ -232,6 +246,7 @@ export class SampleQueue {
 export class FfmpegDecoder implements Decoder {
   private queue = new SampleQueue();
   private process: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  private reader: ReadableStreamDefaultReader<Uint8Array>;
   private log: FfmpegLog;
   private finished = false;
   private closed = false;
@@ -264,6 +279,7 @@ export class FfmpegDecoder implements Decoder {
       { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
     );
     this.log = new FfmpegLog(this.process.stderr);
+    this.reader = this.process.stdout.getReader();
     void this.pump();
   }
 
@@ -285,13 +301,14 @@ export class FfmpegDecoder implements Decoder {
   }
 
   close() {
+    if (this.closed) return;
     this.closed = true;
     this.queue.clear();
-    this.process.kill();
+    stopFfmpeg(this.process, this.reader);
   }
 
   private async pump() {
-    const reader = this.process.stdout.getReader();
+    const reader = this.reader;
     let remainder = new Uint8Array(0);
     try {
       while (!this.closed) {

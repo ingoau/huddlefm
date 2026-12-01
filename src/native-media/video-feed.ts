@@ -242,7 +242,9 @@ export class VideoFeed {
     try {
       void encoder.stdin.end();
     } catch {}
-    encoder.kill();
+    // Killed outright: SIGTERM leaves ffmpeg waiting on an output pipe that
+    // read() stops reading once the encoder is replaced.
+    encoder.kill("SIGKILL");
   }
 
   private async read(encoder: Bun.Subprocess<"pipe", "pipe", "pipe">) {
@@ -268,6 +270,9 @@ export class VideoFeed {
           );
         }
       }
-    } catch {}
+    } catch {
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
   }
 }

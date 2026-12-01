@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { FfmpegLog, inputArgs } from "./decoder.ts";
+import { FfmpegDecoder, FfmpegLog, inputArgs, sampleRate } from "./decoder.ts";
 
 test("opens a prepared file at where it is to start", () => {
   expect(inputArgs("file.opus", 12.5)).toEqual([
@@ -72,3 +72,39 @@ test("reads where the input starts and the last error from ffmpeg's log", async 
     "Error opening input: Server returned 403 Forbidden",
   );
 });
+
+test.skipIf(!Bun.which("ffmpeg"))(
+  "closing a decoder ends its ffmpeg even when the pipe is full",
+  async () => {
+    const directory = `${process.env.TMPDIR ?? "/tmp"}/huddlefm-decoder-${crypto.randomUUID()}`;
+    await Bun.$`mkdir -p ${directory}`.quiet();
+    const track = `${directory}/track.flac`;
+    let ffmpeg: Bun.Subprocess | undefined;
+    try {
+      await Bun.$`ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=600 -ac 2 ${track}`.quiet();
+      const decoder = new FfmpegDecoder(track, 0);
+      ffmpeg = (decoder as unknown as { process: Bun.Subprocess }).process;
+      // It decodes ten seconds ahead, then stops reading, and ffmpeg blocks
+      // writing to the pipe.
+      for (let attempt = 0; attempt < 200; attempt++) {
+        if (decoder.bufferedFrames >= sampleRate * 10) break;
+        await Bun.sleep(10);
+      }
+      expect(decoder.bufferedFrames).toBeGreaterThanOrEqual(sampleRate * 10);
+      await Bun.sleep(200);
+      decoder.close();
+      const exited = await Promise.race([
+        ffmpeg.exited.then(() => true),
+        Bun.sleep(3000).then(() => false),
+      ]);
+      expect(exited).toBe(true);
+    } finally {
+      // Whatever failed, no ffmpeg is left behind.
+      if (ffmpeg && ffmpeg.exitCode === null && !ffmpeg.signalCode) {
+        ffmpeg.kill("SIGKILL");
+        await ffmpeg.exited;
+      }
+      await Bun.$`rm -rf ${directory}`.quiet();
+    }
+  },
+);

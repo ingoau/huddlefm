@@ -1448,8 +1448,9 @@ async function restoreSession(boot: SavedSession) {
     throw error;
   }
   hosted.delete(saved.id);
-  // A media host lost as it finished queued the session again.
-  if (pendingRestores.get(saved.id) === saved) pendingRestores.delete(saved.id);
+  // A media host lost as it finished queued the session again, as a new
+  // entry. The one this restore came from is `boot`; `saved` is a copy.
+  if (pendingRestores.get(boot.id) === boot) pendingRestores.delete(boot.id);
   log.info(
     { event: "restore_completed", sessionId: saved.id },
     "Interrupted session restored",
@@ -2337,6 +2338,33 @@ await slackHuddle.start((event) => {
     return;
   }
   if (event.type === "HuddleInvited") {
+    // An excluded user is ignored everywhere else, so their invitation is
+    // too, rather than joined only to sit alone until the alone timeout ends
+    // it. It is declined, as an inaccessible channel's is, unless HuddleFM is
+    // already in that huddle.
+    if (config.excludedUserIds.has(event.inviterUserId)) {
+      log.info(
+        {
+          event: "huddle_invite_ignored",
+          channelId: event.channelId,
+          callId: event.callId,
+          inviterUserId: event.inviterUserId,
+        },
+        "Ignored a huddle invitation from an excluded user",
+      );
+      if (event.freeWilly && !huddleTaken(event.channelId, event.callId))
+        void slackHuddle.decline(event.channelId, event.callId).catch((error) =>
+          log.warn(
+            {
+              event: "invite_decline_failed",
+              channelId: event.channelId,
+              err: error,
+            },
+            "Could not decline a huddle invitation",
+          ),
+        );
+      return;
+    }
     log.info(
       {
         event: "huddle_invited",
