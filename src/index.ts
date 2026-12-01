@@ -2337,6 +2337,22 @@ await slackHuddle.start((event) => {
     return;
   }
   if (event.type === "HuddleInvited") {
+    // An excluded user is ignored everywhere else, so their invitation is
+    // too: it is declined, rather than joined only to sit alone until the
+    // alone timeout ends it.
+    if (config.excludedUserIds.has(event.inviterUserId)) {
+      log.info(
+        {
+          event: "huddle_invite_ignored",
+          channelId: event.channelId,
+          callId: event.callId,
+          inviterUserId: event.inviterUserId,
+        },
+        "Declined a huddle invitation from an excluded user",
+      );
+      void slackHuddle.decline(event.channelId, event.callId).catch(() => {});
+      return;
+    }
     log.info(
       {
         event: "huddle_invited",

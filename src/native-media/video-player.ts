@@ -2,6 +2,7 @@ import {
   FfmpegLog,
   ffmpegLogArgs,
   inputArgs,
+  stopFfmpeg,
   type StreamInput,
 } from "./decoder.ts";
 import { frameBytes, type FeedInput } from "./video-feed.ts";
@@ -138,6 +139,7 @@ export class FfmpegFrameDecoder implements FrameDecoder {
   error: string | undefined;
   private closed = false;
   private process: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  private reader: ReadableStreamDefaultReader<Uint8Array>;
   private log: FfmpegLog;
   private frameSize: number;
   /** Memory of frames that were shown and given back, for the next ones. */
@@ -159,6 +161,7 @@ export class FfmpegFrameDecoder implements FrameDecoder {
       { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
     );
     this.log = new FfmpegLog(this.process.stderr);
+    this.reader = this.process.stdout.getReader();
     onProcess(this.process.pid);
     void this.process.exited.then(() => {
       if (!this.closed) this.onProcess(undefined);
@@ -175,7 +178,7 @@ export class FfmpegFrameDecoder implements FrameDecoder {
     this.closed = true;
     this.frames.length = 0;
     this.spare.length = 0;
-    this.process.kill();
+    stopFfmpeg(this.process, this.reader);
     this.onProcess(undefined);
   }
 
@@ -202,7 +205,7 @@ export class FfmpegFrameDecoder implements FrameDecoder {
   }
 
   private async pump() {
-    const reader = this.process.stdout.getReader();
+    const reader = this.reader;
     let frame = this.nextFrame();
     let filled = 0;
     try {
