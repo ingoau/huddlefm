@@ -14,7 +14,8 @@ import {
 import { logger } from "./logger.ts";
 
 const lastFmEndpoint = "https://ws.audioscrobbler.com/2.0/";
-const listenBrainzEndpoint = "https://api.listenbrainz.org/1";
+const listenBrainzEndpoint =
+  process.env.LISTENBRAINZ_ENDPOINT || "https://api.listenbrainz.org/1";
 const log = logger.child({ component: "scrobbling" });
 
 export type ScrobbleTrack = {
