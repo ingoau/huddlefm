@@ -57,6 +57,9 @@ test("disconnects saved scrobbling credentials", () => {
     listenBrainzConnected: false,
     listenBrainzUsername: undefined,
     listenBrainzEnabled: false,
+    lostfmConnected: false,
+    lostfmUsername: undefined,
+    lostfmEnabled: false,
     huddleMixOptIn: true,
     huddleMixSources: ["added"],
     huddleMixUsable: ["added"],
@@ -655,4 +658,26 @@ test("does not remember listens for someone who opted out of the mix", () => {
     120,
   );
   expect(store.recentPlays(["private"], 0)).toEqual([]);
+});
+
+test("lostfm is a separate target: plays go to ListenBrainz and lostfm alike", async () => {
+  const store = new Store(":memory:");
+  store.setListenBrainzToken("user", "lb-token", "lb-user");
+  store.setListenBrainzEnabled("user", true);
+  store.setLostfmToken("user", "lfm-token", "lostfm");
+  store.setLostfmEnabled("user", true);
+  const urls: string[] = [];
+  const request = (async (input) => {
+    urls.push(String(input));
+    return Response.json({ valid: true, user_name: "lostfm" });
+  }) as typeof fetch;
+  const dispatcher = new ScrobbleDispatcher(store, {}, request);
+  expect(dispatcher.settings("user")).toEqual(
+    expect.objectContaining({ lostfmConnected: true, lostfmEnabled: true, configured: true }),
+  );
+  dispatcher.nowPlaying(["user"], { id: "t1", title: "Song", artist: "Artist", requesterId: "user" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(urls.some((u) => u.startsWith("https://vs.izie.top/lostfm/1/submit-listens"))).toBeTrue();
+  expect(urls.some((u) => u.startsWith("https://api.listenbrainz.org/1/submit-listens"))).toBeTrue();
+  store.close();
 });

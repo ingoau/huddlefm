@@ -4364,6 +4364,7 @@ test("user settings remove saved scrobbling credentials", async () => {
   expect(userStore.getUserScrobbling("host")).toEqual({
     lastFmEnabled: false,
     listenBrainzEnabled: false,
+    lostfmEnabled: false,
     huddleMixOptIn: true,
     huddleMixSources: ["added"],
     mode: "always",

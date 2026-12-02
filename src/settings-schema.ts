@@ -56,6 +56,9 @@ export type UserSettingsView = {
   listenBrainzConnected: boolean;
   listenBrainzUsername?: string;
   listenBrainzEnabled: boolean;
+  lostfmConnected?: boolean;
+  lostfmUsername?: string;
+  lostfmEnabled?: boolean;
   huddleMixSources: readonly HuddleMixSource[];
   huddleMixUsable: readonly HuddleMixSource[];
   mode: ScrobblingMode;
@@ -152,11 +155,12 @@ export const huddleMixSourceLabels: Record<HuddleMixSource, string> = {
   lastfm: "My Last.fm listening",
   listenbrainz: "My ListenBrainz listening",
 };
-export const scrobbleServices = ["lastfm", "listenbrainz"] as const;
+export const scrobbleServices = ["lastfm", "listenbrainz", "lostfm"] as const;
 export type ScrobbleService = (typeof scrobbleServices)[number];
 export const scrobbleServiceLabels: Record<ScrobbleService, string> = {
   lastfm: "Last.fm",
   listenbrainz: "ListenBrainz",
+  lostfm: "lostfm",
 };
 const presetLabels: Record<keyof typeof permissionPresets, string> = {
   default: "Default",
@@ -199,7 +203,11 @@ export function volumePercent(volume: number) {
 
 function connectedServices(user: UserSettingsView) {
   return scrobbleServices.filter((service) =>
-    service === "lastfm" ? user.lastFmConnected : user.listenBrainzConnected,
+    service === "lastfm"
+      ? user.lastFmConnected
+      : service === "lostfm"
+        ? user.lostfmConnected
+        : user.listenBrainzConnected,
   );
 }
 
@@ -462,7 +470,11 @@ const entries: Entry[] = [
     visible: ({ user }) => Boolean(user?.configured),
     value: ({ user }) =>
       connectedServices(user!).filter((service) =>
-        service === "lastfm" ? user!.lastFmEnabled : user!.listenBrainzEnabled,
+        service === "lastfm"
+          ? user!.lastFmEnabled
+          : service === "lostfm"
+            ? user!.lostfmEnabled
+            : user!.listenBrainzEnabled,
       ),
     options: ({ user }) =>
       connectedServices(user!).map((value) => ({

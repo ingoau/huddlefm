@@ -16,6 +16,8 @@ import { logger } from "./logger.ts";
 const lastFmEndpoint = "https://ws.audioscrobbler.com/2.0/";
 const listenBrainzEndpoint =
   process.env.LISTENBRAINZ_ENDPOINT || "https://api.listenbrainz.org/1";
+// lostfm speaks the same ListenBrainz protocol; a per-user choice alongside ListenBrainz and Last.fm, not a replacement
+const lostfmEndpoint = process.env.LOSTFM_ENDPOINT || "https://vs.izie.top/lostfm/1";
 const log = logger.child({ component: "scrobbling" });
 
 export type ScrobbleTrack = {
@@ -28,8 +30,8 @@ export type ScrobbleTrack = {
   automatic?: boolean;
 };
 
-type Service = "lastfm" | "listenbrainz";
-const services: Service[] = ["lastfm", "listenbrainz"];
+type Service = "lastfm" | "listenbrainz" | "lostfm";
+const services: Service[] = ["lastfm", "listenbrainz", "lostfm"];
 
 class ScrobbleError extends Error {
   constructor(
@@ -87,6 +89,7 @@ export class ScrobbleDispatcher {
     const value = this.store.getUserScrobbling(userId);
     const lastFmConnected = Boolean(value.lastFmSessionKey);
     const listenBrainzConnected = Boolean(value.listenBrainzToken);
+    const lostfmConnected = Boolean(value.lostfmToken);
     return {
       lastFmAvailable: Boolean(
         this.config.lastFmApiKey && this.config.lastFmSharedSecret,
@@ -97,15 +100,19 @@ export class ScrobbleDispatcher {
       listenBrainzConnected,
       listenBrainzUsername: value.listenBrainzUsername,
       listenBrainzEnabled: value.listenBrainzEnabled,
+      lostfmConnected,
+      lostfmUsername: value.lostfmUsername,
+      lostfmEnabled: value.lostfmEnabled,
       huddleMixOptIn: value.huddleMixOptIn !== false,
       huddleMixSources: value.huddleMixSources,
       huddleMixUsable: usableHuddleMixSources(value),
       mode: value.mode,
       scrobbleOwnTracks: value.scrobbleOwnTracks,
-      configured: lastFmConnected || listenBrainzConnected,
+      configured: lastFmConnected || listenBrainzConnected || lostfmConnected,
       enabledIntegration:
         (lastFmConnected && value.lastFmEnabled) ||
-        (listenBrainzConnected && value.listenBrainzEnabled),
+        (listenBrainzConnected && value.listenBrainzEnabled) ||
+        (lostfmConnected && value.lostfmEnabled),
       ...(sessionId
         ? { sessionEnabled: this.sessionEnabled(sessionId, userId) }
         : {}),
@@ -284,6 +291,40 @@ export class ScrobbleDispatcher {
     return username;
   }
 
+  // lostfm: same token check and flow as ListenBrainz, against lostfm's own server
+  async setLostfm(userId: string, token: string | undefined, enabled: boolean) {
+    const current = this.store.getUserScrobbling(userId);
+    let username = current.lostfmUsername;
+    if (token) {
+      const response = await this.request(`${lostfmEndpoint}/validate-token`, {
+        headers: { authorization: `Token ${token}` },
+      });
+      const result = (await response.json()) as {
+        valid?: boolean;
+        user_name?: string;
+      };
+      if (!response.ok || !result.valid || !result.user_name)
+        throw new Error("That lostfm token is invalid");
+      username = result.user_name;
+      this.store.setLostfmToken(userId, token, username);
+    }
+    if (enabled && !(token || current.lostfmToken))
+      throw new Error("Enter a lostfm token before enabling scrobbling");
+    this.store.setLostfmEnabled(userId, enabled);
+    if (!enabled) this.store.clearPendingScrobbles(userId, "lostfm");
+    this.changed(userId, "lostfm_setting_changed", "lostfm setting changed", {
+      enabled,
+      connected: Boolean(username),
+    });
+    return username;
+  }
+
+  disconnectLostfm(userId: string) {
+    this.store.disconnectLostfm(userId);
+    this.store.clearPendingScrobbles(userId, "lostfm");
+    this.changed(userId, "lostfm_disconnected", "lostfm disconnected", {});
+  }
+
   disconnectListenBrainz(userId: string) {
     this.store.disconnectListenBrainz(userId);
     this.store.clearPendingScrobbles(userId, "listenbrainz");
@@ -400,6 +441,7 @@ export class ScrobbleDispatcher {
     const settings = this.store.getUserScrobbling(userId);
     const lastFm = enabled(settings, "lastfm");
     const listenBrainz = enabled(settings, "listenbrainz");
+    const lostfm = enabled(settings, "lostfm");
     const queue = (service: Service) =>
       this.store.queueScrobble(
         sessionId,
@@ -414,6 +456,7 @@ export class ScrobbleDispatcher {
     if (lastFm && (track.duration === undefined || track.duration > 30))
       queue("lastfm");
     if (listenBrainz) queue("listenbrainz");
+    if (lostfm) queue("lostfm");
     log.debug(
       {
         event: "eligible_listen_queued",
@@ -457,6 +500,7 @@ export class ScrobbleDispatcher {
   // Switches a service off once its credentials stop working.
   private async revoke(service: Service, userId: string) {
     if (service === "lastfm") this.disconnectLastFm(userId);
+    else if (service === "lostfm") await this.setLostfm(userId, undefined, false);
     else await this.setListenBrainz(userId, undefined, false);
   }
 
@@ -470,7 +514,9 @@ export class ScrobbleDispatcher {
     for (const item of pending) {
       const settings = this.store.getUserScrobbling(item.userId);
       const service: Service =
-        item.service === "lastfm" ? "lastfm" : "listenbrainz";
+        item.service === "lastfm" || item.service === "lostfm"
+          ? item.service
+          : "listenbrainz";
       try {
         if (
           !item.confirmed &&
@@ -536,6 +582,14 @@ export class ScrobbleDispatcher {
         track,
         listenedAt,
       );
+    if (service === "lostfm")
+      return this.listenBrainz(
+        settings.lostfmToken!,
+        listenedAt === undefined ? "playing_now" : "single",
+        track,
+        listenedAt,
+        "lostfm",
+      );
     const params = trackParams(track, settings.lastFmSessionKey!);
     if (listenedAt === undefined) {
       await this.lastFm("track.updateNowPlaying", params);
@@ -590,9 +644,10 @@ export class ScrobbleDispatcher {
     listenType: "single" | "playing_now",
     track: ScrobbleTrack,
     listenedAt?: number,
+    service: "listenbrainz" | "lostfm" = "listenbrainz",
   ) {
     const response = await this.request(
-      `${listenBrainzEndpoint}/submit-listens`,
+      `${service === "lostfm" ? lostfmEndpoint : listenBrainzEndpoint}/submit-listens`,
       {
         method: "POST",
         headers: {
@@ -622,9 +677,9 @@ export class ScrobbleDispatcher {
     );
     if (!response.ok)
       throw new ScrobbleError(
-        "listenbrainz",
+        service,
         response.status,
-        `ListenBrainz HTTP ${response.status}`,
+        `${service === "lostfm" ? "lostfm" : "ListenBrainz"} HTTP ${response.status}`,
       );
   }
 }
@@ -826,9 +881,11 @@ function newListener(): Listener {
 }
 
 function enabled(settings: UserScrobbling, service: Service) {
-  return service === "lastfm"
-    ? Boolean(settings.lastFmEnabled && settings.lastFmSessionKey)
-    : Boolean(settings.listenBrainzEnabled && settings.listenBrainzToken);
+  if (service === "lastfm")
+    return Boolean(settings.lastFmEnabled && settings.lastFmSessionKey);
+  if (service === "lostfm")
+    return Boolean(settings.lostfmEnabled && settings.lostfmToken);
+  return Boolean(settings.listenBrainzEnabled && settings.listenBrainzToken);
 }
 
 function trackParams(track: ScrobbleTrack, sessionKey: string) {

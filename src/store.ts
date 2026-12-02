@@ -352,6 +352,10 @@ export type UserScrobbling = {
   listenBrainzUsername?: string;
   listenBrainzToken?: string;
   listenBrainzEnabled: boolean;
+  // lostfm (vs.izie.top/lostfm): a ListenBrainz-compatible server with its own token, scrobbled to alongside the others
+  lostfmUsername?: string;
+  lostfmToken?: string;
+  lostfmEnabled?: boolean;
   // Whether the listener takes part in the huddle mix at all: true while any
   // of their sources is.
   huddleMixOptIn: boolean;
@@ -468,6 +472,9 @@ const addedColumns = [
   ["user_scrobbling", "huddle_mix_lastfm", "INTEGER NOT NULL DEFAULT 1"],
   ["user_scrobbling", "huddle_mix_listenbrainz", "INTEGER NOT NULL DEFAULT 1"],
   ["user_scrobbling", "scrobble_own_tracks", "INTEGER NOT NULL DEFAULT 0"],
+  ["user_scrobbling", "lostfm_username", "TEXT"],
+  ["user_scrobbling", "lostfm_token", "TEXT"],
+  ["user_scrobbling", "lostfm_enabled", "INTEGER NOT NULL DEFAULT 0"],
   ["scrobbles", "confirmed", "INTEGER NOT NULL DEFAULT 0"],
   ["sessions", "media_mode", "TEXT NOT NULL DEFAULT 'music'"],
   ["sessions", "captions", "INTEGER NOT NULL DEFAULT 0"],
@@ -788,6 +795,9 @@ export class Store {
         listenbrainz_username TEXT,
         listenbrainz_token TEXT,
         listenbrainz_enabled INTEGER NOT NULL DEFAULT 0,
+        lostfm_username TEXT,
+        lostfm_token TEXT,
+        lostfm_enabled INTEGER NOT NULL DEFAULT 0,
         huddle_mix_opt_in INTEGER NOT NULL DEFAULT 1,
         huddle_mix_added INTEGER NOT NULL DEFAULT 1,
         huddle_mix_lastfm INTEGER NOT NULL DEFAULT 1,
@@ -2575,6 +2585,7 @@ export class Store {
       return {
         lastFmEnabled: false,
         listenBrainzEnabled: false,
+        lostfmEnabled: false,
         huddleMixOptIn: true,
         huddleMixSources: ["added"],
         mode: "always",
@@ -2596,6 +2607,9 @@ export class Store {
       listenBrainzUsername: text(row.listenbrainz_username),
       listenBrainzToken: text(row.listenbrainz_token),
       listenBrainzEnabled: Boolean(row.listenbrainz_enabled),
+      lostfmUsername: text(row.lostfm_username),
+      lostfmToken: text(row.lostfm_token),
+      lostfmEnabled: Boolean(row.lostfm_enabled),
       huddleMixOptIn: sources.length > 0,
       huddleMixSources: sources,
       mode: modeOf(scrobblingModes, row.mode) ?? "always",
@@ -2716,6 +2730,26 @@ export class Store {
       token,
       username,
     );
+  }
+
+  setLostfmToken(userId: string, token: string, username: string) {
+    this.updateUserScrobbling(
+      userId,
+      "lostfm_token = ?, lostfm_username = ?",
+      token,
+      username,
+    );
+  }
+
+  disconnectLostfm(userId: string) {
+    this.updateUserScrobbling(
+      userId,
+      "lostfm_username = NULL, lostfm_token = NULL, lostfm_enabled = 0",
+    );
+  }
+
+  setLostfmEnabled(userId: string, enabled: boolean) {
+    this.updateUserScrobbling(userId, "lostfm_enabled = ?", enabled ? 1 : 0);
   }
 
   disconnectListenBrainz(userId: string) {

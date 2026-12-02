@@ -25,6 +25,7 @@ import {
   defaultUserSettings,
   dialogMetadata,
   listenBrainzTokenView,
+  lostfmTokenView,
   mergeForm,
   parseSettingsMetadata,
   selected,
@@ -318,6 +319,8 @@ export class UserSettings {
     if (interaction.type === "view_submission") {
       if (interaction.actionId === "listenbrainz_token")
         return this.listenBrainzTokenSubmission(interaction);
+      if (interaction.actionId === "lostfm_token")
+        return this.lostfmTokenSubmission(interaction);
       if (interaction.actionId === "save_settings")
         return this.submission(interaction);
       return;
@@ -331,6 +334,8 @@ export class UserSettings {
       disconnect_lastfm: () => this.disconnect(interaction, "lastfm"),
       disconnect_listenbrainz: () =>
         this.disconnect(interaction, "listenbrainz"),
+      disconnect_lostfm: () => this.disconnect(interaction, "lostfm"),
+      open_lostfm_token: () => this.lostfmTokenModal(interaction),
       open_listenbrainz_token: () => this.listenBrainzTokenModal(interaction),
       open_your_data: () => this.openYourData(interaction),
     };
@@ -431,6 +436,8 @@ export class UserSettings {
       lastFmScrobbling: settings.lastFmEnabled,
       listenBrainzScrobbling: settings.listenBrainzEnabled,
       listenBrainzConnected: settings.listenBrainzConnected,
+      lostfmScrobbling: settings.lostfmEnabled,
+      lostfmConnected: settings.lostfmConnected,
     };
   }
 
@@ -470,6 +477,10 @@ export class UserSettings {
       if (services?.lastfm !== undefined && settings.lastFmConnected) {
         newlyEnabled ||= services.lastfm && !settings.lastFmEnabled;
         scrobbling.setLastFmEnabled(userId, services.lastfm);
+      }
+      if (services?.lostfm !== undefined && settings.lostfmConnected) {
+        newlyEnabled ||= services.lostfm && !settings.lostfmEnabled;
+        await scrobbling.setLostfm(userId, undefined, services.lostfm);
       }
       if (
         services?.listenbrainz !== undefined &&
@@ -547,15 +558,50 @@ export class UserSettings {
 
   private async disconnect(
     interaction: Interaction,
-    service: "lastfm" | "listenbrainz",
+    service: "lastfm" | "listenbrainz" | "lostfm",
   ) {
     const { scrobbling } = this.services;
     if (!scrobbling) return;
     if (service === "lastfm") scrobbling.disconnectLastFm(interaction.userId);
+    else if (service === "lostfm") scrobbling.disconnectLostfm(interaction.userId);
     else scrobbling.disconnectListenBrainz(interaction.userId);
     this.changed(interaction.userId);
     if (interaction.viewHash)
       await this.redraw(interaction, interaction.viewId);
+  }
+
+  private async lostfmTokenModal(interaction: Interaction) {
+    if (!this.services.scrobbling || !interaction.triggerId) return;
+    await this.services.slack.pushModal(
+      interaction.triggerId,
+      lostfmTokenView(personalSettingsId, this.metadata(interaction)),
+    );
+  }
+
+  private async lostfmTokenSubmission(interaction: Interaction) {
+    const { scrobbling, log } = this.services;
+    if (!scrobbling) return;
+    const { userId } = interaction;
+    const token = interaction.state.lostfm_token?.value?.value?.trim();
+    if (!token) return;
+    let notice: string;
+    try {
+      const previous = this.snapshot(userId);
+      const wasEnabled = scrobbling.settings(userId).lostfmEnabled;
+      await scrobbling.setLostfm(userId, token, true);
+      this.changed(userId, !wasEnabled);
+      notice = "lostfm connected.";
+      this.audit(userId, "lostfm_token", previous);
+    } catch (error) {
+      log.warn(
+        { event: "lostfm_connect_failed", userId, err: error },
+        "Could not connect lostfm",
+      );
+      notice = `lostfm was not connected: ${escape(truncate(message(error), 500))}`;
+    }
+    if (interaction.previousViewId)
+      await this.redraw(interaction, interaction.previousViewId, { notice });
+    else await this.notice(userId, notice);
   }
 
   private async listenBrainzTokenModal(interaction: Interaction) {

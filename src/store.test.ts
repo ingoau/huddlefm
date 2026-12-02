@@ -788,6 +788,7 @@ test("persists global user scrobbling settings and deduplicates queued submissio
   expect(store.getUserScrobbling("user")).toEqual({
     lastFmEnabled: false,
     listenBrainzEnabled: false,
+    lostfmEnabled: false,
     huddleMixOptIn: true,
     huddleMixSources: ["added"],
     mode: "always",
@@ -804,6 +805,7 @@ test("persists global user scrobbling settings and deduplicates queued submissio
     listenBrainzUsername: "musicbrainz-user",
     listenBrainzToken: "lb-token",
     listenBrainzEnabled: true,
+    lostfmEnabled: false,
     huddleMixOptIn: true,
     huddleMixSources: ["added", "lastfm", "listenbrainz"],
     mode: "always",
@@ -815,6 +817,7 @@ test("persists global user scrobbling settings and deduplicates queued submissio
     lastFmSessionKey: "session-key",
     lastFmEnabled: true,
     listenBrainzEnabled: false,
+    lostfmEnabled: false,
     huddleMixOptIn: true,
     huddleMixSources: ["added", "lastfm"],
     mode: "always",

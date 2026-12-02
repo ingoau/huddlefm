@@ -127,7 +127,7 @@ export function settingsTabFromAction(actionId: string) {
 // later interaction with the modal. Settings no longer asks for a token
 // itself, but a token form's state must not be carried either, and a preset
 // is only ever a way to fill in the permissions.
-const undraftedBlocks = new Set(["listenbrainz_token", "permission_preset"]);
+const undraftedBlocks = new Set(["listenbrainz_token", "lostfm_token", "permission_preset"]);
 
 // Inputs whose block IDs change when Settings refills them, which the form
 // reads back under their usual ID.
@@ -284,6 +284,8 @@ export const defaultUserSettings: UserSettingsView = {
   lastFmEnabled: false,
   listenBrainzConnected: false,
   listenBrainzEnabled: false,
+  lostfmConnected: false,
+  lostfmEnabled: false,
   huddleMixSources: ["added"],
   huddleMixUsable: ["added"],
   mode: "always",
@@ -904,6 +906,11 @@ function youBlocks(options: SettingsViewOptions, form: FormState) {
       ? `Connected as ${escape(settings.listenBrainzUsername)}`
       : "Token saved"
     : "Not connected";
+  const lostfm = settings.lostfmConnected
+    ? settings.lostfmUsername
+      ? `Connected as ${escape(settings.lostfmUsername)}`
+      : "Token saved"
+    : "Not connected";
   return [
     ...settingBlocks(options, form, "you"),
 
@@ -939,6 +946,22 @@ function youBlocks(options: SettingsViewOptions, form: FormState) {
             ),
           })
         : button("open_listenbrainz_token", plain("Add token"), { value }),
+    },
+    {
+      type: "section",
+      block_id: "lostfm_account",
+      text: { type: "mrkdwn", text: `*lostfm*\n${lostfm}` },
+      accessory: settings.lostfmConnected
+        ? button("disconnect_lostfm", plain("Remove"), {
+            style: "danger",
+            value,
+            confirm: confirm(
+              "Remove lostfm token?",
+              "This removes your saved lostfm token and stops scrobbling to lostfm.",
+              "Remove",
+            ),
+          })
+        : button("open_lostfm_token", plain("Add token"), { value }),
     },
     ...when(options.jellyfin, {
       type: "section",
@@ -989,6 +1012,28 @@ export function listenBrainzTokenView(sessionId: string, settings: unknown) {
         "Paste your user token from <https://listenbrainz.org/settings/|your ListenBrainz settings>. HuddleFM checks it with ListenBrainz before saving it.",
       ),
       input("listenbrainz_token", "User token", {
+        type: "plain_text_input",
+        action_id: "value",
+        placeholder: plain("Paste token"),
+      }),
+    ],
+  };
+}
+
+/** The form a lostfm token is pasted into, over Settings. */
+export function lostfmTokenView(sessionId: string, settings: unknown) {
+  return {
+    type: "modal",
+    callback_id: "lostfm_token",
+    private_metadata: dialogMetadata(sessionId, settings),
+    title: plain("Connect lostfm"),
+    submit: plain("Connect"),
+    close: plain("Cancel"),
+    blocks: [
+      section(
+        "Paste your scrobble token from lostfm (vs.izie.top/lostfm/connect). HuddleFM checks it with lostfm before saving it.",
+      ),
+      input("lostfm_token", "Scrobble token", {
         type: "plain_text_input",
         action_id: "value",
         placeholder: plain("Paste token"),
