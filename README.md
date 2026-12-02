@@ -6,7 +6,7 @@ A self hosted music bot for Slack huddles, controlled from Slack.
 
 ## Features
 
-- Search YouTube for songs, albums and playlists, or paste links from YouTube, SoundCloud and more
+- Search YouTube for songs, albums and playlists, or paste links from YouTube, Spotify, SoundCloud and more
 - A shared queue to reorder, shuffle and loop
 - Playback, volume and permissions, all from buttons in Slack
 - Album art, progress and synced lyrics on the bot's video tile
@@ -33,6 +33,7 @@ Invite the bot to a huddle, or mention it in the huddle's thread. It joins and p
 - **DM the bot** to get a short note on how to start a session, with a button that opens your own settings (scrobbling, huddle mix, Jellyfin and Your data) outside any session.
 - **Video mode** takes one of the huddle's two screen share slots while it's on.
 - **Jellyfin**: paste a link from Jellyfin's web app into Add to queue and approve the Quick Connect code. The server has to be reachable from the internet, and only you can use servers you link.
+- **Spotify**: paste a track, album or playlist link into Add to queue, or mention the bot with it. Each song is matched on YouTube Music and played as usual; a playlist or album adds whole. Needs `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`, from an app registered at <https://developer.spotify.com/dashboard>.
 - **Mention it**: mention the bot with a command like `@HuddleFM skip`, `volume up`, `end session` or a link on its own, and it happens straight away, small typos included; `@HuddleFM help` lists them. With `OPENROUTER_API_KEY` set, anything else, like `@HuddleFM add three songs by Radiohead`, goes to an AI agent, which is rate limited. Either way it has your own permissions, and replies only to you.
 
 ## Self hosting

@@ -113,6 +113,10 @@ export function loadConfig() {
     optionalText(process.env.SLACK_XOXC);
   if (!xoxc) throw new Error("Missing SLACK_XOXC or SLACK_ENTERPRISE_XOXC");
 
+  // Spotify's Web API, which turns Spotify links on: both or neither.
+  const spotifyClientId = optionalText(process.env.SPOTIFY_CLIENT_ID);
+  const spotifyClientSecret = optionalText(process.env.SPOTIFY_CLIENT_SECRET);
+
   return {
     workspaceUrl: process.env.SLACK_WORKSPACE_URL!,
     xoxp: process.env.SLACK_XOXP!,
@@ -142,6 +146,11 @@ export function loadConfig() {
     loudnessNormalization: process.env.LOUDNESS_NORMALIZATION === "true",
     // Users linking their own Jellyfin servers; on unless turned off.
     jellyfin: process.env.JELLYFIN_ENABLED !== "false",
+    // Spotify's Web API, which turns Spotify links on.
+    spotify:
+      spotifyClientId && spotifyClientSecret
+        ? { clientId: spotifyClientId, clientSecret: spotifyClientSecret }
+        : undefined,
     preparationConcurrency: parseWholeNumber(
       process.env.TRACK_PREPARATION_CONCURRENCY,
       2,

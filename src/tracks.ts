@@ -28,6 +28,14 @@ import {
   parseJellyfinLink,
   type JellyfinPlayback,
 } from "./jellyfin.ts";
+import {
+  isSpotifyShortLink,
+  parseSpotifyLink,
+  resolveSpotifyShortLink,
+  SpotifyClient,
+  type SpotifyLink,
+  type SpotifyTrack,
+} from "./spotify.ts";
 import { timeoutSignal } from "./timeouts.ts";
 
 const log = logger.child({ component: "tracks" });
@@ -773,7 +781,9 @@ type Preparation = {
 type CollectionReference =
   | { type: "album"; id: string }
   | { type: "playlist"; id: string; url: string }
-  | { type: "navidrome-share"; url: string };
+  | { type: "navidrome-share"; url: string }
+  | { type: "spotify-album"; id: string; name: string }
+  | { type: "spotify-playlist"; id: string; name: string; url: string };
 
 /** A search result as the AI agent sees it. */
 export type SearchResult = {
@@ -805,6 +815,8 @@ export class TrackCatalog {
   private proxy?: PublicNetworkProxy;
   private tokens?: PoTokenServer;
   private cookies?: YouTubeCookies;
+  /** Spotify's Web API, when its credentials are set. */
+  private spotify?: SpotifyClient;
   private activePreparations = 0;
   private extractions = new Map<
     string,
@@ -849,6 +861,8 @@ export class TrackCatalog {
       potServerHome?: string;
       /** A YouTube account's cookies, to sign yt-dlp in with. */
       youtubeCookiesFile?: string;
+      /** Spotify's Web API credentials, which turn Spotify links on. */
+      spotify?: { clientId: string; clientSecret: string };
     },
     private loudness?: LoudnessStore,
     private relay?: StreamRelay,
@@ -875,6 +889,7 @@ export class TrackCatalog {
       this.tokens = new PoTokenServer(limits.potServerHome);
     if (limits.youtubeCookiesFile)
       this.cookies = new YouTubeCookies(limits.youtubeCookiesFile);
+    if (limits.spotify) this.spotify = new SpotifyClient(limits.spotify);
   }
 
   /** What video mode allows. */
@@ -1001,6 +1016,13 @@ export class TrackCatalog {
       return found;
     };
     const url = parseHttpUrl(query);
+    // A Spotify link, or a spotify: URI pasted whole, is read for the songs
+    // it names; anything else falls through to a search or the link itself.
+    const spotify = url ? await this.spotifyLink(url) : parseSpotifyLink(query);
+    if (spotify)
+      return completed("spotify_url", [
+        [await this.spotifyOptions(spotify, url?.href, allowed), Infinity],
+      ]);
     if (!url && video) {
       const videos = allowed.songs ? await this.searchVideos(query) : [];
       return completed(
@@ -1138,9 +1160,13 @@ export class TrackCatalog {
             )
           : stored.type === "navidrome-share"
             ? this.resolveNavidromeShare(stored.url)
-            : (await this.music.getPlaylistVideos(stored.id)).map((song) =>
-                songMetadata(song, stored.url),
-              ),
+            : stored.type === "spotify-album"
+              ? this.resolveSpotifyCollection("album", stored.id)
+              : stored.type === "spotify-playlist"
+                ? this.resolveSpotifyCollection("playlist", stored.id)
+                : (await this.music.getPlaylistVideos(stored.id)).map((song) =>
+                    songMetadata(song, stored.url),
+                  ),
       );
     if (typeof stored !== "string") {
       this.validate(stored, video);
@@ -1190,6 +1216,9 @@ export class TrackCatalog {
         "Paste Jellyfin links into Add to queue, which links your server",
       );
     await assertPublicUrl(url);
+    const spotify = await this.spotifyLink(url);
+    if (spotify || isSpotifyShortLink(url))
+      return this.resolveSpotifyUrl(spotify, video);
     if (navidromeShare(url)) {
       const tracks = await this.resolveNavidromeShare(url.href);
       if (!tracks.length)
@@ -1266,6 +1295,198 @@ export class TrackCatalog {
     // it was made in, and a live stream is extracted as it starts.
     if (!live) this.rememberExtraction(canonicalUrl, metadata, video);
     return urlResolved(track, startedAt);
+  }
+
+  /** What a Spotify URL points at, following Spotify's own short links. */
+  private async spotifyLink(url: URL): Promise<SpotifyLink | undefined> {
+    return isSpotifyShortLink(url)
+      ? resolveSpotifyShortLink(url)
+      : parseSpotifyLink(url.href);
+  }
+
+  /**
+   * A Spotify link as a track: the song it names, matched on YouTube Music
+   * and played as that. A playlist or album, or an artist, says how it is
+   * added instead, the way a YouTube playlist's own message does.
+   */
+  private async resolveSpotifyUrl(
+    link: SpotifyLink | undefined,
+    video: boolean,
+  ) {
+    const startedAt = Date.now();
+    if (!this.spotify)
+      throw new TrackError(
+        "Spotify links need SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET set; see docs/configuration.md",
+      );
+    if (!link)
+      throw new TrackError(
+        "That Spotify short link didn’t lead anywhere; share the link from Spotify’s share menu instead",
+      );
+    if (link.kind === "artist")
+      throw new TrackError(
+        "That link is a Spotify artist; share a playlist, album or track instead",
+      );
+    if (link.kind !== "track")
+      throw new TrackError(
+        "Spotify playlists and albums are added whole; paste the link into Add to queue or mention HuddleFM with it",
+      );
+    const track = await this.spotify.track(link.id);
+    const match = await this.spotifyMatch(track);
+    if (!match)
+      throw new TrackError(`Couldn’t find “${track.title}” on YouTube Music`);
+    this.validate(match, video);
+    return urlResolved(match, startedAt);
+  }
+
+  /**
+   * An album's or playlist's songs, each matched on YouTube Music as a
+   * search is, in the collection's own order. A song YouTube Music doesn't
+   * have is skipped rather than failing the rest; nothing left says so the
+   * way an empty YouTube collection does.
+   */
+  private async resolveSpotifyCollection(
+    kind: "album" | "playlist",
+    id: string,
+  ) {
+    if (!this.spotify)
+      throw new TrackError(
+        "Spotify links need SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET set",
+      );
+    const collection = await (kind === "album"
+      ? this.spotify.album(id)
+      : this.spotify.playlist(id));
+    const startedAt = Date.now();
+    const matches: (TrackMetadata | undefined)[] = new Array(
+      collection.tracks.length,
+    );
+    let next = 0;
+    // Each song costs a YouTube Music search, so a few run at a time, as the
+    // recommendations' own searches do.
+    const search = async () => {
+      for (
+        let current = next++;
+        current < collection.tracks.length;
+        current = next++
+      )
+        matches[current] = await this.spotifyMatch(
+          collection.tracks[current]!,
+        ).catch(() => undefined);
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, collection.tracks.length) }, search),
+    );
+    log.info(
+      {
+        event: "spotify_collection_matched",
+        collectionType: kind,
+        matched: matches.filter(Boolean).length,
+        total: collection.tracks.length,
+        durationMs: Date.now() - startedAt,
+      },
+      "Spotify collection matched on YouTube Music",
+    );
+    return matches.flatMap((track) => (track ? [track] : []));
+  }
+
+  /**
+   * What a Spotify link offers the add dialog: the song a track link stands
+   * for, already matched on YouTube Music, or a playlist or album to add
+   * whole. A link HuddleFM can't read still offers itself, so picking it
+   * says why rather than the dropdown quietly coming back empty.
+   */
+  private async spotifyOptions(
+    link: SpotifyLink,
+    href: string | undefined,
+    allowed: { songs: boolean; bulk: boolean },
+  ): Promise<Found[]> {
+    const plain = href
+      ? allowed.songs
+        ? [
+            {
+              label: `Link: ${href}`,
+              value: href,
+              result: { kind: "link", title: href } as const,
+            },
+          ]
+        : []
+      : [];
+    if (!this.spotify) return plain;
+    const offer = async (): Promise<Found[]> => {
+      if (link.kind === "artist") return plain;
+      if (link.kind === "track") {
+        if (!allowed.songs) return [];
+        const track = await this.spotify!.track(link.id);
+        const match = await this.spotifyMatch(track);
+        if (!match) return plain;
+        const artist = track.artists.join(", ");
+        return [
+          {
+            label: `${track.title} — ${artist}${track.durationMs ? ` · ${formatClock(track.durationMs / 1000)}` : ""}`,
+            value: match,
+            seconds: match.duration,
+            result: {
+              kind: "song",
+              title: track.title,
+              ...(artist ? { artist } : {}),
+            },
+          },
+        ];
+      }
+      if (!allowed.bulk) return plain;
+      const collection =
+        link.kind === "album"
+          ? await this.spotify!.album(link.id)
+          : await this.spotify!.playlist(link.id);
+      const whose = collection.owner ? ` — ${collection.owner}` : "";
+      const count =
+        collection.tracks.length < collection.total
+          ? ` · ${collection.tracks.length} of ${collection.total} tracks`
+          : ` · ${collection.tracks.length} tracks`;
+      return [
+        {
+          label: `Add ${link.kind}: ${collection.name}${whose}${count}`,
+          value:
+            link.kind === "album"
+              ? {
+                  type: "spotify-album",
+                  id: link.id,
+                  name: collection.name,
+                }
+              : {
+                  type: "spotify-playlist",
+                  id: link.id,
+                  name: collection.name,
+                  url: href ?? `https://open.spotify.com/playlist/${link.id}`,
+                },
+          result: {
+            kind: link.kind,
+            title: collection.name,
+            ...(collection.owner ? { artist: collection.owner } : {}),
+          },
+        },
+        ...plain,
+      ];
+    };
+    try {
+      return await offer();
+    } catch (error) {
+      // Reading the link failed; the link itself still says why when picked.
+      log.debug(
+        { event: "spotify_suggestions_failed", err: error },
+        "Spotify link could not be read for suggestions",
+      );
+      return plain;
+    }
+  }
+
+  /**
+   * A Spotify song's YouTube Music counterpart. searchSong already refuses a
+   * match it can't recognise as the song asked for, so what comes back plays
+   * as any YouTube Music search result does.
+   */
+  private async spotifyMatch(track: SpotifyTrack) {
+    const artist = track.artists[0];
+    return artist ? this.searchSong(track.title, artist) : undefined;
   }
 
   async upNextIds(videoId: string) {

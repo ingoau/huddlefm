@@ -113,6 +113,17 @@ The bot keeps only the file's YouTube and Google cookies, and writes the ones Yo
 | `BGUTIL_SERVER_HOME`   | `/opt/bgutil/server` | BgUtils token server to run; empty turns tokens off          |
 | `YOUTUBE_COOKIES_FILE` | unset                | Netscape cookies file of the YouTube account to sign in with |
 
+## Spotify
+
+Paste a Spotify track, album or playlist link into Add to queue, or mention the bot with one, and each song is matched on YouTube Music and played as usual: Spotify never lets its audio be downloaded, so a link only names the songs. A playlist or album adds whole, up to 100 tracks; songs YouTube Music doesn't have are skipped. An artist link says to share a track, album or playlist instead. A private playlist stays private: the API only reads what its owner made public.
+
+Set both of these from an app registered at <https://developer.spotify.com/dashboard>. With either unset, Spotify links behave like any other link.
+
+| Variable                | Default | Purpose                                                               |
+| ----------------------- | ------- | --------------------------------------------------------------------- |
+| `SPOTIFY_CLIENT_ID`     | unset   | Spotify app's client ID; turns Spotify links on with the secret below |
+| `SPOTIFY_CLIENT_SECRET` | unset   | Spotify app's client secret                                           |
+
 ## Logs
 
 HuddleFM writes structured JSON logs to stdout and, by default, rotated files under `data/logs`. Those files survive container recreation because `data` is bind-mounted from the host. Use `LOG_LEVEL=debug` for detailed API and queue activity, or `trace` for playback-position events.

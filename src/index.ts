@@ -28,7 +28,7 @@ import {
   stripMentions,
 } from "./agent.ts";
 import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, optionalText } from "./config.ts";
 import { Coordinator } from "./coordinator.ts";
 import { parseLikeValue, settingsMessageView } from "./coordinator-ui.ts";
 import { safeError } from "./error-message.ts";
@@ -93,6 +93,14 @@ log.info(
 const config = loadConfig();
 for (const warning of config.rolePermissions.warnings)
   log.warn({ event: "config_warning" }, warning);
+if (
+  Boolean(optionalText(process.env.SPOTIFY_CLIENT_ID)) !==
+  Boolean(optionalText(process.env.SPOTIFY_CLIENT_SECRET))
+)
+  log.warn(
+    { event: "config_warning" },
+    "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET must both be set; Spotify links stay off",
+  );
 await startAnalytics(
   config.posthogApiKey,
   config.posthogHost,
