@@ -157,6 +157,18 @@ export async function deleteUserData(
           : kind === "skips"
             ? store.deleteUserSkips(userId)
             : store.deleteUserScrobbles(userId);
+  if (
+    kind === "plays" ||
+    kind === "added" ||
+    kind === "skips" ||
+    kind === "likes"
+  ) {
+    if (services.wrapped) {
+      await services.wrapped.forget(userId);
+    } else {
+      store.queueWrappedDeletionsForUser(userId);
+    }
+  }
   const [one, many] = deletedNouns[kind];
   return {
     count,

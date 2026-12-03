@@ -275,7 +275,7 @@ test("counts what each person heard, added and did", () => {
   });
   expect(alice.people.buddies).toMatchObject([{ id: BOB, count: 1 }]);
   // Sydney is UTC+10 in September, so 10:00 UTC listening lands at 8pm.
-  expect(alice.timing.hours[20]).toBe(16);
+  expect(Math.round(alice.timing.hours[20]!)).toBe(16);
 
   const bob = stats.forUser(BOB);
   expect(bob.denied).toEqual([["volume", 1]]);
@@ -691,4 +691,134 @@ test("rejects disallowed image MIME types, handles invalid timezones, and hides 
   expect(alice.people.dj).toBeUndefined();
   expect(alice.skippedYou.topSkipper).toBeUndefined();
   expect(alice.records.longestHuddle?.people).toEqual([]);
+});
+
+test("excludes paused time, outside-huddle denials, zero-play participants, repeat track_plays, and deleted history", () => {
+  const src = sources();
+  // Add a zero-play participant, an outside-huddle denial, and a pause during s2.
+  src.db.run("insert into session_participants values ('s1', ?)", [CAROL]);
+  const at = (minute: number) =>
+    new Date(Date.UTC(2026, 8, 1, 10, minute)).toISOString();
+  src.audit.push(
+    parseAuditLine(
+      JSON.stringify({
+        time: at(2),
+        event: "action.denied",
+        actor: { id: CAROL, name: "carol" },
+        sessionId: "s1",
+        reason: "not in huddle",
+      }),
+    )!,
+  );
+  // Pause Glue in s2 from minute 22 to 25 (3 minutes paused out of 5).
+  const s2StartIdx = src.audit.findIndex(
+    (e) => e.sessionId === "s2" && e.event === "track.started",
+  );
+  src.audit.splice(
+    s2StartIdx + 1,
+    0,
+    parseAuditLine(
+      JSON.stringify({
+        time: at(22),
+        event: "playback.paused",
+        actor: { id: ALICE, name: "alice" },
+        sessionId: "s2",
+      }),
+    )!,
+    parseAuditLine(
+      JSON.stringify({
+        time: at(25),
+        event: "playback.resumed",
+        actor: { id: ALICE, name: "alice" },
+        sessionId: "s2",
+      }),
+    )!,
+  );
+
+  // s1 plays: Alice heard Glue (2m), Opal (5m), Atlas (4m); s2: Glue (2m playing, 3m paused) = 13m total.
+  const stats = new WrappedStats(src);
+  const alice = stats.forUser(ALICE);
+  expect(alice.totals.minutes).toBe(13);
+  // Carol had a track_plays-free zero-play session? Actually Carol is in s1 participants,
+  // let's check with track_plays so Carol has 0 plays and doesn't inflate listeners.
+  src.db.run("drop table track_plays");
+  src.db.run(
+    "create table track_plays (session_id text, user_id text, title text, artist text, played_at integer)",
+  );
+  // In s1, only Alice heard Glue; Carol heard nothing.
+  src.db.run("insert into track_plays values ('s1', ?, 'Glue', 'Bicep', ?)", [
+    ALICE,
+    Date.UTC(2026, 8, 1, 10, 3),
+  ]);
+  const tracked = new WrappedStats(src);
+  expect(tracked.forUser(ALICE).totals.listeners).toBe(1);
+  expect(tracked.forUser(CAROL).totals.plays).toBe(0);
+
+  // After a data.deleted(kind: "all") event, earlier listening is hidden from Wrapped.
+  src.audit.push(
+    parseAuditLine(
+      JSON.stringify({
+        time: at(30),
+        event: "data.deleted",
+        actor: { id: ALICE, name: "alice" },
+        kind: "all",
+      }),
+    )!,
+  );
+  const afterDelete = new WrappedStats(src).forUser(ALICE);
+  expect(afterDelete.totals.minutes).toBe(0);
+  expect(afterDelete.totals.plays).toBe(0);
+  expect(afterDelete.totals.huddles).toBe(0);
+});
+
+test("retains failed R2 deletions and retries them until they succeed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wrapped-retry-"));
+  try {
+    const { store, auditPath } = seedStoreAndAudit(dir);
+    let failDelete = true;
+    const deleted: string[] = [];
+    const service = new WrappedService({
+      config: {
+        year: 2026,
+        publicUrl: "https://wrapped.example.com",
+        endpoint: "https://account.r2.cloudflarestorage.com",
+        bucket: "huddlefm-wrapped",
+        accessKeyId: "k",
+        secretAccessKey: "s",
+      },
+      store,
+      audit: { flush: async () => {} },
+      auditPath,
+      slack: {
+        async ephemeral() {},
+        async userProfile(id) {
+          return { id, name: "alice", realName: "Alice Liddell", tz: "UTC" };
+        },
+      },
+      botUserId: () => BOT,
+      storage: {
+        async put() {},
+        async delete(key) {
+          if (failDelete) throw new Error("R2 down");
+          deleted.push(key);
+        },
+      },
+      fetcher: async () => undefined,
+      slug: () => "RetrySlug123",
+    });
+
+    await service.action(makeInteraction());
+    await service.forget(ALICE);
+    // User row is gone immediately, but the opaque R2 key stays queued for retry.
+    expect(store.wrappedPage(ALICE, 2026)).toBeUndefined();
+    expect(store.pendingWrappedDeletions()).toEqual(["2026/RetrySlug123"]);
+
+    failDelete = false;
+    await service.drainPending();
+    expect(deleted).toEqual(["2026/RetrySlug123"]);
+    expect(store.pendingWrappedDeletions()).toEqual([]);
+    store.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

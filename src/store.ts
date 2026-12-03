@@ -974,6 +974,12 @@ export class Store {
         generated_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, year)
       );
+      -- Opaque R2 object keys queued for deletion after a user deletes their
+      -- data or an upload is aborted, kept until R2 deletion succeeds.
+      CREATE TABLE IF NOT EXISTS wrapped_deletions (
+        object_key TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS sessions_status_resume
         ON sessions(status, resume_until);
       CREATE INDEX IF NOT EXISTS tracks_session_status
@@ -2335,9 +2341,46 @@ export class Store {
         .query("DELETE FROM jellyfin_servers WHERE user_id = ?")
         .run(userId);
       this.db.query("DELETE FROM user_notices WHERE user_id = ?").run(userId);
-      this.db.query("DELETE FROM wrapped_pages WHERE user_id = ?").run(userId);
+      this.queueWrappedDeletionsForUser(userId);
       if (!mixesAdded) this.setHuddleMixSources(userId, { added: false });
     })();
+  }
+
+  /**
+   * Moves any hosted Wrapped page keys for a user into the retryable deletion
+   * queue and removes their user-linked rows immediately.
+   */
+  queueWrappedDeletionsForUser(userId: string, now = Date.now()) {
+    return this.db.transaction(() => {
+      const pages = this.wrappedPagesForUser(userId);
+      const keys = pages.map(({ year, slug }) => `${year}/${slug}`);
+      for (const key of keys) this.queueWrappedDeletion(key, now);
+      this.deleteWrappedPages(userId);
+      return keys;
+    })();
+  }
+
+  queueWrappedDeletion(objectKey: string, now = Date.now()) {
+    this.db
+      .query(
+        "INSERT OR IGNORE INTO wrapped_deletions (object_key, created_at) VALUES (?, ?)",
+      )
+      .run(objectKey, now);
+  }
+
+  pendingWrappedDeletions() {
+    return this.db
+      .query<{ object_key: string }, []>(
+        "SELECT object_key FROM wrapped_deletions ORDER BY created_at ASC",
+      )
+      .all()
+      .map((row) => row.object_key);
+  }
+
+  completeWrappedDeletion(objectKey: string) {
+    this.db
+      .query("DELETE FROM wrapped_deletions WHERE object_key = ?")
+      .run(objectKey);
   }
 
   wrappedPage(userId: string, year: number) {

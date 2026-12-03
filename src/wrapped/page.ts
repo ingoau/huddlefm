@@ -315,12 +315,12 @@ async function pages(d: UserStats, im: Images, st: Style): Promise<Page[]> {
         st.timing === "hours"
           ? `<div class="stack"><p class="lede">Your huddles peaked at</p>${fit(hourLabel(peak), "wide")}</div>
           <figure class="clock" aria-label="Minutes listened by hour of day, peaking at ${hourLabel(peak)}">
-            <div class="bars">${bars(hours, Math.max(...hours), peak, (v) => `${n(v)} min`)}</div>
-            <div class="ticks"><span>12am</span><span>6am</span><span>12pm</span><span>6pm</span><span>12am</span></div></figure>
+            <div class="bars">${bars(hours, Math.max(...hours), peak, (v) => `${n(Math.round(v))} min`)}</div>
+          <div class="ticks"><span>12am</span><span>6am</span><span>12pm</span><span>6pm</span><span>12am</span></div></figure>
           <div class="stack"><p class="lede">${hoursSummary}</p>${lateLine}</div>`
           : `<div class="stack"><p class="lede">Your biggest day was</p>${fit(dayNames[busiestDay]!, head)}</div>
           <figure class="clock week" aria-label="Minutes listened by day of the week, peaking on ${dayNames[busiestDay]}">
-            <div class="bars">${bars(weekdays, Math.max(...weekdays), busiestDay, (v) => `${n(v)} min`)}</div>
+            <div class="bars">${bars(weekdays, Math.max(...weekdays), busiestDay, (v) => `${n(Math.round(v))} min`)}</div>
             <div class="ticks">${dayNames.map((day) => `<span>${day.slice(0, 3)}</span>`).join("")}</div></figure>
           <div class="stack"><p class="lede">${weekSummary}</p>${lateLine}</div>`,
     });
@@ -595,12 +595,13 @@ export async function buildWrapped(stats: UserStats, options: BuildOptions) {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "you";
+  const visibleTexts = list.map((page) => page.html.replace(/<[^>]+>/g, " "));
   const [css, fitJs, storyJs, screenshot, fonts] = await Promise.all([
     asset("./story.css"),
     asset("./fit.js"),
     asset("./story-client.js"),
     screenshotLibrary(),
-    fontCss([JSON.stringify(d)], options.fetcher),
+    fontCss(visibleTexts, options.fetcher),
   ]);
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">

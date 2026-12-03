@@ -104,13 +104,16 @@ export function parseVideoLimits(env: Record<string, string | undefined>) {
   };
 }
 
-export type WrappedConfig = {
-  year: number;
-  publicUrl: string;
+export type WrappedR2Config = {
   endpoint: string;
   bucket: string;
   accessKeyId: string;
   secretAccessKey: string;
+};
+
+export type WrappedConfig = WrappedR2Config & {
+  year: number;
+  publicUrl: string;
 };
 
 function requireHttpUrl(env: Record<string, string | undefined>, name: string) {
@@ -123,7 +126,39 @@ function requireHttpUrl(env: Record<string, string | undefined>, name: string) {
   ) {
     throw new Error(`${name} must be an http or https URL`);
   }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${name} must not include a query or fragment`);
+  }
   return value.replace(/\/+$/, "");
+}
+
+/**
+ * R2 credentials alone, when configured, so previously hosted Wrapped pages can
+ * still be deleted when a user deletes their data after WRAPPED is turned off.
+ */
+export function parseWrappedR2Config(
+  env: Record<string, string | undefined>,
+): WrappedR2Config | undefined {
+  const endpointRaw = optionalText(env.WRAPPED_R2_ENDPOINT);
+  const bucket = optionalText(env.WRAPPED_R2_BUCKET);
+  const accessKeyId = optionalText(env.WRAPPED_R2_ACCESS_KEY_ID);
+  const secretAccessKey = optionalText(env.WRAPPED_R2_SECRET_ACCESS_KEY);
+  if (!endpointRaw || !bucket || !accessKeyId || !secretAccessKey)
+    return undefined;
+  const parsed = URL.parse(endpointRaw);
+  if (
+    !parsed ||
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.search ||
+    parsed.hash
+  )
+    return undefined;
+  return {
+    endpoint: endpointRaw.replace(/\/+$/, ""),
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+  };
 }
 
 /**
@@ -238,5 +273,6 @@ export function loadConfig() {
     openRouterApiKey: optionalText(process.env.OPENROUTER_API_KEY),
     aprilFools: process.env.APRIL_FOOLS === "true",
     wrapped: parseWrappedConfig(process.env),
+    wrappedR2: parseWrappedR2Config(process.env),
   };
 }

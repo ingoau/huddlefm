@@ -2,7 +2,7 @@ import { S3Client } from "bun";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { AuditLog } from "../audit-log.ts";
-import type { WrappedConfig } from "../config.ts";
+import type { WrappedConfig, WrappedR2Config } from "../config.ts";
 import { actions, button, plain, section } from "../coordinator-ui.ts";
 import { logger } from "../logger.ts";
 import type { Interaction, SlackAppAdapter } from "../slack-app.ts";
@@ -23,7 +23,7 @@ export type WrappedStorage = {
   delete(key: string): Promise<void>;
 };
 
-function r2Storage(config: WrappedConfig): WrappedStorage {
+function r2Storage(config: WrappedR2Config): WrappedStorage {
   const client = new S3Client({
     endpoint: config.endpoint,
     bucket: config.bucket,
@@ -59,16 +59,57 @@ function readyBlocks(year: number, url: string) {
   ];
 }
 
+type DeletionStore = Pick<
+  Store,
+  | "queueWrappedDeletionsForUser"
+  | "queueWrappedDeletion"
+  | "pendingWrappedDeletions"
+  | "completeWrappedDeletion"
+>;
+
+async function drainDeletions(store: DeletionStore, storage: WrappedStorage) {
+  for (const key of store.pendingWrappedDeletions()) {
+    try {
+      await storage.delete(key);
+      store.completeWrappedDeletion(key);
+    } catch (err) {
+      log.warn(
+        { event: "r2_delete_failed", key, err },
+        "Could not delete Wrapped page from R2; will retry later",
+      );
+    }
+  }
+}
+
+/**
+ * Deletes hosted Wrapped pages even when WRAPPED=false, as long as R2
+ * credentials are configured. Failed deletes remain queued in SQLite and are
+ * retried on startup and subsequent deletions.
+ */
+export class WrappedCleanup {
+  private readonly storage: WrappedStorage;
+
+  constructor(
+    private readonly store: DeletionStore,
+    config: WrappedR2Config,
+    storage?: WrappedStorage,
+  ) {
+    this.storage = storage ?? r2Storage(config);
+  }
+
+  async forget(userId: string) {
+    this.store.queueWrappedDeletionsForUser(userId);
+    await drainDeletions(this.store, this.storage);
+  }
+
+  async drainPending() {
+    await drainDeletions(this.store, this.storage);
+  }
+}
+
 type WrappedServiceDeps = {
   config: WrappedConfig;
-  store: Pick<
-    Store,
-    | "db"
-    | "wrappedPage"
-    | "wrappedPagesForUser"
-    | "saveWrappedPage"
-    | "deleteWrappedPages"
-  >;
+  store: Pick<Store, "db" | "wrappedPage" | "saveWrappedPage"> & DeletionStore;
   audit: Pick<AuditLog, "flush">;
   auditPath?: string;
   slack: Pick<SlackAppAdapter, "ephemeral" | "userProfile">;
@@ -94,6 +135,7 @@ export class WrappedService {
   private readonly now: () => number;
   private readonly slug: () => string;
   private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly forgetting = new Map<string, number>();
   private readonly forgetEpoch = new Map<string, number>();
   private snapshotVersion = 0;
   private snapshot?: { createdAt: number; stats: WrappedStats };
@@ -116,12 +158,17 @@ export class WrappedService {
     return `${this.deps.config.publicUrl}/${year}/${slug}`;
   }
 
+  async drainPending() {
+    await drainDeletions(this.deps.store, this.storage);
+  }
+
   async action(interaction: Interaction, threadTs?: string) {
     if (interaction.actionId === WRAPPED_OPEN_URL_ACTION_ID) return;
     if (interaction.actionId !== WRAPPED_ACTION_ID) return;
     const { userId, channelId } = interaction;
     if (!channelId || !userId || userId === "unknown") return;
     if (this.deps.excludedUserIds?.has(userId)) return;
+    if ((this.forgetting.get(userId) ?? 0) > 0) return;
 
     const replyThread = threadTs ?? interaction.threadTs;
     const { year } = this.deps.config;
@@ -166,37 +213,36 @@ export class WrappedService {
     await task;
   }
 
-  /** Removes hosted Wrapped pages for a user, for Delete everything. */
+  /**
+   * Queues hosted Wrapped pages for deletion, removes user-linked rows
+   * synchronously, and drains R2 deletions (retaining any failed keys for
+   * retry).
+   */
   async forget(userId: string) {
-    // Synchronously invalidate in-flight builds, cached snapshots, and DB rows
-    // before awaiting R2 deletions so no concurrent click can serve or rebuild
-    // pre-forget data while deletion is in flight.
+    this.forgetting.set(userId, (this.forgetting.get(userId) ?? 0) + 1);
     this.forgetEpoch.set(userId, (this.forgetEpoch.get(userId) ?? 0) + 1);
     this.inFlight.delete(userId);
     this.snapshotVersion++;
     this.snapshot = undefined;
-    const pages = this.deps.store.wrappedPagesForUser(userId);
-    this.deps.store.deleteWrappedPages(userId);
+    this.deps.store.queueWrappedDeletionsForUser(userId, this.now());
 
-    await Promise.all(
-      pages.map(({ year, slug }) =>
-        this.storage
-          .delete(`${year}/${slug}`)
-          .catch((err) =>
-            log.warn(
-              { event: "r2_delete_failed", userId, year, err },
-              "Could not delete Wrapped page from R2",
-            ),
-          ),
-      ),
-    );
-    this.forgetEpoch.set(userId, (this.forgetEpoch.get(userId) ?? 0) + 1);
-    this.snapshotVersion++;
-    this.snapshot = undefined;
+    try {
+      await drainDeletions(this.deps.store, this.storage);
+    } finally {
+      const remaining = (this.forgetting.get(userId) ?? 1) - 1;
+      if (remaining > 0) this.forgetting.set(userId, remaining);
+      else this.forgetting.delete(userId);
+      this.forgetEpoch.set(userId, (this.forgetEpoch.get(userId) ?? 0) + 1);
+      this.snapshotVersion++;
+      this.snapshot = undefined;
+    }
   }
 
   private forgotten(userId: string, epoch: number) {
-    return (this.forgetEpoch.get(userId) ?? 0) !== epoch;
+    return (
+      (this.forgetting.get(userId) ?? 0) > 0 ||
+      (this.forgetEpoch.get(userId) ?? 0) !== epoch
+    );
   }
 
   private async generateAndReply(
@@ -239,14 +285,8 @@ export class WrappedService {
       await this.storage.put(key, built.html);
 
       if (this.forgotten(userId, epoch)) {
-        await this.storage
-          .delete(key)
-          .catch((err) =>
-            log.warn(
-              { event: "r2_delete_failed", userId, year, err },
-              "Could not remove aborted Wrapped upload from R2",
-            ),
-          );
+        this.deps.store.queueWrappedDeletion(key, this.now());
+        await drainDeletions(this.deps.store, this.storage);
         return;
       }
 
@@ -254,14 +294,8 @@ export class WrappedService {
         this.deps.store.saveWrappedPage(userId, year, slug, this.now());
       } catch (err) {
         if (!existing) {
-          await this.storage
-            .delete(key)
-            .catch((deleteErr) =>
-              log.warn(
-                { event: "r2_delete_failed", userId, year, err: deleteErr },
-                "Could not clean up Wrapped upload after store failure",
-              ),
-            );
+          this.deps.store.queueWrappedDeletion(key, this.now());
+          await drainDeletions(this.deps.store, this.storage);
         }
         throw err;
       }

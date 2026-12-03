@@ -144,6 +144,18 @@ test("wrapped is off unless WRAPPED=true and requires public URL and R2 settings
     parseWrappedConfig({ ...valid, WRAPPED_PUBLIC_URL: "not-a-url" }),
   ).toThrow("WRAPPED_PUBLIC_URL must be an http or https URL");
   expect(() =>
+    parseWrappedConfig({
+      ...valid,
+      WRAPPED_PUBLIC_URL: "https://wrapped.example.com?foo=1",
+    }),
+  ).toThrow("WRAPPED_PUBLIC_URL must not include a query or fragment");
+  expect(() =>
+    parseWrappedConfig({
+      ...valid,
+      WRAPPED_PUBLIC_URL: "https://wrapped.example.com#top",
+    }),
+  ).toThrow("WRAPPED_PUBLIC_URL must not include a query or fragment");
+  expect(() =>
     parseWrappedConfig({ ...valid, WRAPPED_R2_BUCKET: "   " }),
   ).toThrow("Missing WRAPPED_R2_BUCKET");
 });

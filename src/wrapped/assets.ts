@@ -1,7 +1,7 @@
 // Everything a Wrapped page embeds: pictures, fonts and the people's names Slack knows.
 // Downloads are cached on disk, so a rebuild doesn't fetch the same art twice.
 import { mkdirSync } from "node:fs";
-import { rename } from "node:fs/promises";
+import { rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { assertPublicUrl } from "../public-proxy.ts";
 import type { Person, Profile } from "./stats.ts";
@@ -119,10 +119,17 @@ export function cachedFetcher(dir: string): Fetcher {
     }
     failedAt.delete(url);
     const suffix = `.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-    await Bun.write(bodyPath + suffix, result.body);
-    await rename(bodyPath + suffix, bodyPath);
-    await Bun.write(typePath + suffix, result.type);
-    await rename(typePath + suffix, typePath);
+    const bodyTmp = bodyPath + suffix;
+    const typeTmp = typePath + suffix;
+    try {
+      await Bun.write(bodyTmp, result.body);
+      await rename(bodyTmp, bodyPath);
+      await Bun.write(typeTmp, result.type);
+      await rename(typeTmp, typePath);
+    } catch {
+      await unlink(bodyTmp).catch(() => {});
+      await unlink(typeTmp).catch(() => {});
+    }
     return result;
   };
 

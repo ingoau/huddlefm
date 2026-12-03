@@ -78,6 +78,7 @@ import { openPersonalSettingsAction, UserSettings } from "./user-settings.ts";
 import {
   WRAPPED_ACTION_ID,
   WRAPPED_OPEN_URL_ACTION_ID,
+  WrappedCleanup,
   WrappedService,
 } from "./wrapped/service.ts";
 
@@ -278,13 +279,17 @@ const wrapped = config.wrapped
       excludedUserIds: wrappedExcludedUserIds,
     })
   : undefined;
+const wrappedCleanup =
+  wrapped ??
+  (config.wrappedR2 ? new WrappedCleanup(store, config.wrappedR2) : undefined);
+if (wrappedCleanup) void wrappedCleanup.drainPending();
 // The user's own settings, opened from a DM with the bot outside any session.
 const userSettings = new UserSettings({
   slack: slackApp,
   store,
   scrobbling,
   ...(jellyfin ? { jellyfin } : {}),
-  ...(wrapped ? { wrapped } : {}),
+  ...(wrappedCleanup ? { wrapped: wrappedCleanup } : {}),
   recommendations,
   audit,
   log: logger.child({ component: "user-settings" }),
@@ -1151,7 +1156,7 @@ async function joinHuddle(
         [...runtimes.values()].filter((other) => other.coordinator?.videoMode)
           .length,
       jellyfin,
-      wrapped,
+      wrappedCleanup,
     ));
     coordinator.autoJoined = autoJoined;
     coordinator.rejoinHuddle = huddleRejoiner(coordinator.id);

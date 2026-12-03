@@ -18,6 +18,7 @@ export type AuditEvent = {
   volume?: number;
   previous?: unknown;
   mode?: string;
+  kind?: string;
   /** Seconds since the epoch, filled in on load. */
   t: number;
 };
@@ -132,6 +133,16 @@ export function parseAuditLine(line: string): AuditEvent | undefined {
     const event = parsed as AuditEvent;
     if (typeof event.time !== "string" || typeof event.event !== "string")
       return undefined;
+    if (
+      event.actor !== undefined &&
+      (typeof event.actor !== "object" ||
+        event.actor === null ||
+        (event.actor.id !== undefined && typeof event.actor.id !== "string") ||
+        (event.actor.name !== undefined &&
+          typeof event.actor.name !== "string"))
+    ) {
+      return undefined;
+    }
     const t = Date.parse(event.time) / 1000;
     if (!Number.isFinite(t)) return undefined;
     event.t = t;
@@ -278,7 +289,12 @@ export class WrappedStats {
   private readonly plays = new Map<string, Play[]>();
   private readonly userSessions = new Map<string, Set<string>>();
   private readonly trackPlaySessions = new Set<string>();
-  private readonly heardKeys = new Map<string, Set<string>>();
+  private readonly heardTimes = new Map<string, Map<string, number[]>>();
+  private readonly deletedAllAt = new Map<string, number>();
+  private readonly deletedPlaysAt = new Map<string, number>();
+  private readonly deletedAddedAt = new Map<string, number>();
+  private readonly deletedSkipsAt = new Map<string, number>();
+  private readonly deletedLikesAt = new Map<string, number>();
   private readonly minutesAll = new Map<string, number>();
   private readonly tracks: {
     requester_id: string;
@@ -298,6 +314,32 @@ export class WrappedStats {
     const yearEnd = Date.UTC(this.year + 1, 0, 1) / 1000;
     const { db } = src;
     this.audit = src.audit.filter((e) => e.t >= yearStart && e.t < yearEnd);
+
+    // Track data.deleted cutoffs across the entire audit log so a deletion
+    // recorded even in a later year still hides earlier history.
+    const bumpCutoff = (map: Map<string, number>, uid: string, t: number) => {
+      const prev = map.get(uid);
+      if (prev === undefined || t > prev) map.set(uid, t);
+    };
+    for (const event of src.audit) {
+      if (event.event !== "data.deleted" || !event.actor?.id) continue;
+      const uid = event.actor.id;
+      if (event.kind === "all") {
+        bumpCutoff(this.deletedAllAt, uid, event.t);
+        bumpCutoff(this.deletedPlaysAt, uid, event.t);
+        bumpCutoff(this.deletedAddedAt, uid, event.t);
+        bumpCutoff(this.deletedSkipsAt, uid, event.t);
+        bumpCutoff(this.deletedLikesAt, uid, event.t);
+      } else if (event.kind === "plays") {
+        bumpCutoff(this.deletedPlaysAt, uid, event.t);
+      } else if (event.kind === "added") {
+        bumpCutoff(this.deletedAddedAt, uid, event.t);
+      } else if (event.kind === "skips") {
+        bumpCutoff(this.deletedSkipsAt, uid, event.t);
+      } else if (event.kind === "likes") {
+        bumpCutoff(this.deletedLikesAt, uid, event.t);
+      }
+    }
 
     for (const event of this.audit) {
       const actor = typeof event.actor?.id === "string" ? event.actor.id : "";
@@ -332,6 +374,8 @@ export class WrappedStats {
     for (const [id, session] of sessions) member(id, session.creator_id);
     for (const [id, events] of this.eventsBySession)
       for (const event of events) {
+        if (event.event === "action.denied" && event.reason === "not in huddle")
+          continue;
         const actor = typeof event.actor?.id === "string" ? event.actor.id : "";
         if (isSlackUserId(actor)) member(id, actor);
       }
@@ -383,12 +427,13 @@ export class WrappedStats {
       )
       .all(yearStart * 1000, yearEnd * 1000);
 
-    // Every play, from track.started to whatever ended it.
+    // Every play, from track.started to whatever ended it, excluding paused time.
     for (const [id, events] of this.eventsBySession) {
       const list: Play[] = [];
-      let open: Play | undefined;
+      let open: (Play & { resumedAt: number; paused: boolean }) | undefined;
       const close = (end: number) => {
         if (!open) return;
+        if (!open.paused) open.secs += Math.max(0, end - open.resumedAt);
         open.end = end;
         list.push(open);
         open = undefined;
@@ -405,7 +450,15 @@ export class WrappedStats {
             start: event.t,
             end: event.t,
             secs: 0,
+            resumedAt: event.t,
+            paused: false,
           };
+        } else if (open && event.event === "playback.paused" && !open.paused) {
+          open.secs += Math.max(0, event.t - open.resumedAt);
+          open.paused = true;
+        } else if (open && event.event === "playback.resumed" && open.paused) {
+          open.resumedAt = event.t;
+          open.paused = false;
         } else if (
           open &&
           END_EVENTS.has(event.event) &&
@@ -424,7 +477,7 @@ export class WrappedStats {
       if (open) close(this.bounds.get(id)?.[1] ?? open.start);
       for (const play of list) {
         const duration = play.trackId ? durations.get(play.trackId) : undefined;
-        let secs = Math.max(0, play.end - play.start);
+        let secs = Math.max(0, play.secs);
         if (duration) secs = Math.min(secs, duration + 5);
         play.secs = Math.min(secs, 3 * 3600);
       }
@@ -432,21 +485,43 @@ export class WrappedStats {
     }
 
     // track_plays says who was actually there for each song when recorded.
+    const hasPlayedAt = db
+      .query<{ name: string }, []>("pragma table_info(track_plays)")
+      .all()
+      .some((col) => col.name === "played_at");
     for (const row of db
       .query<
-        { session_id: string; user_id: string; title: string; artist: string },
+        {
+          session_id: string;
+          user_id: string;
+          title: string;
+          artist: string;
+          played_at?: number;
+        },
         []
-      >("select session_id, user_id, title, artist from track_plays")
+      >(
+        hasPlayedAt
+          ? "select session_id, user_id, title, artist, played_at from track_plays"
+          : "select session_id, user_id, title, artist from track_plays",
+      )
       .all()) {
       this.trackPlaySessions.add(row.session_id);
-      const set = this.heardKeys.get(row.user_id) ?? new Set<string>();
-      set.add(heardKey(row.session_id, row.title, row.artist));
-      this.heardKeys.set(row.user_id, set);
+      let byKey = this.heardTimes.get(row.user_id);
+      if (!byKey) {
+        byKey = new Map();
+        this.heardTimes.set(row.user_id, byKey);
+      }
+      const key = heardKey(row.session_id, row.title, row.artist);
+      const list = byKey.get(key) ?? [];
+      list.push(row.played_at ? row.played_at / 1000 : 0);
+      byKey.set(key, list);
     }
 
     for (const [id, people] of this.participants) {
-      if (!this.bounds.has(id)) continue;
+      const bound = this.bounds.get(id);
+      if (!bound) continue;
       for (const user of people) {
+        if (bound[1] <= (this.deletedAllAt.get(user) ?? -Infinity)) continue;
         const set = this.userSessions.get(user) ?? new Set<string>();
         set.add(id);
         this.userSessions.set(user, set);
@@ -454,10 +529,8 @@ export class WrappedStats {
     }
     for (const user of this.userSessions.keys()) {
       if (!isSlackUserId(user) || this.isExcluded(user)) continue;
-      this.minutesAll.set(
-        user,
-        sum(this.heard(user).map(([, play]) => play.secs)) / 60,
-      );
+      const mins = sum(this.heard(user).map(([, play]) => play.secs)) / 60;
+      if (mins > 0) this.minutesAll.set(user, mins);
     }
   }
 
@@ -469,18 +542,31 @@ export class WrappedStats {
     );
   }
 
-  /** Songs this person was around for: every play in their huddles, or in later huddles only the ones track_plays saw them hear. */
+  /** Songs this person was around for: every play in their huddles, or in later huddles only the occurrences track_plays saw them hear. */
   private heard(user: string): [string, Play][] {
     const out: [string, Play][] = [];
-    const keys = this.heardKeys.get(user);
+    const playsCutoff = this.deletedPlaysAt.get(user) ?? -Infinity;
+    const byKey = this.heardTimes.get(user);
     for (const id of this.userSessions.get(user) ?? []) {
+      const remaining = new Map<string, number[]>();
+      const tracked = this.trackPlaySessions.has(id);
       for (const play of this.plays.get(id) ?? []) {
-        if (
-          this.trackPlaySessions.has(id) &&
-          !keys?.has(heardKey(id, play.title, play.artist))
-        )
-          continue;
+        if (play.start <= playsCutoff) continue;
         if (play.secs < 20) continue;
+        if (tracked) {
+          const key = heardKey(id, play.title, play.artist);
+          let times = remaining.get(key);
+          if (!times) {
+            times = [...(byKey?.get(key) ?? [])];
+            remaining.set(key, times);
+          }
+          if (!times.length) continue;
+          const exactIdx = times.findIndex(
+            (ts) => ts === 0 || (ts >= play.start - 5 && ts <= play.end + 120),
+          );
+          if (exactIdx === -1) continue;
+          times.splice(exactIdx, 1);
+        }
         out.push([id, play]);
       }
     }
@@ -524,7 +610,13 @@ export class WrappedStats {
 
   forUser(uid: string, userProfile?: Profile): UserStats {
     const tz = userProfile?.tz || this.users[uid]?.tz || "UTC";
-    const mine = this.audit.filter((e) => e.actor?.id === uid);
+    const allCutoff = this.deletedAllAt.get(uid) ?? -Infinity;
+    const addedCutoff = this.deletedAddedAt.get(uid) ?? -Infinity;
+    const skipsCutoff = this.deletedSkipsAt.get(uid) ?? -Infinity;
+    const likesCutoff = this.deletedLikesAt.get(uid) ?? -Infinity;
+    const mine = this.audit.filter(
+      (e) => e.actor?.id === uid && e.t > allCutoff,
+    );
     const byType = new Tally<string>();
     for (const event of mine) byType.add(event.event);
     const count = (type: string) => byType.get(type) ?? 0;
@@ -553,7 +645,9 @@ export class WrappedStats {
       if (!longest || end - start > span(this.bounds.get(longest)!))
         longest = id;
     }
-    const adds = mine.filter((e) => e.event === "track.added");
+    const adds = mine.filter(
+      (e) => e.event === "track.added" && e.t > addedCutoff,
+    );
     const addsPerSession = new Tally<string>();
     for (const event of adds)
       if (event.sessionId) addsPerSession.add(event.sessionId);
@@ -597,14 +691,23 @@ export class WrappedStats {
     // Skips of this person's songs
     const myPlays = [...this.plays.values()]
       .flat()
-      .filter((p) => p.requester === uid && p.origin !== "autoplay");
+      .filter(
+        (p) =>
+          p.requester === uid &&
+          p.origin !== "autoplay" &&
+          p.start > addedCutoff,
+      );
     const skippedByOthers = myPlays.filter(
       (p) => p.skippedBy && p.skippedBy !== uid,
     );
     const skippers = new Tally<string>();
     const skippedTitles = new Tally<string>();
     for (const play of skippedByOthers) {
-      if (play.skippedBy && !this.isExcluded(play.skippedBy))
+      if (
+        play.skippedBy &&
+        !this.isExcluded(play.skippedBy) &&
+        play.end > (this.deletedSkipsAt.get(play.skippedBy) ?? -Infinity)
+      )
         skippers.add(play.skippedBy);
       skippedTitles.add(JSON.stringify([play.title, play.artist]));
     }
@@ -614,11 +717,17 @@ export class WrappedStats {
     // Hands on the controls
     const volumes = mine.filter((e) => e.event === "volume.changed");
     const removed = mine.filter((e) => e.event === "track.removed");
-    const skips = mine.filter((e) => e.event === "track.skipped");
+    const skips = mine.filter(
+      (e) => e.event === "track.skipped" && e.t > skipsCutoff,
+    );
 
     const communismAll = new Tally<string>();
     for (const event of this.audit)
-      if (event.event === "communism.started" && event.actor?.id)
+      if (
+        event.event === "communism.started" &&
+        event.actor?.id &&
+        event.t > (this.deletedAllAt.get(event.actor.id) ?? -Infinity)
+      )
         communismAll.add(event.actor.id);
     const communism = count("communism.started");
     const deniedKey = (e: AuditEvent) =>
@@ -629,20 +738,32 @@ export class WrappedStats {
       if (event.event === "action.denied") denied.add(deniedKey(event));
     const deniedEveryone = new Tally<string>();
     for (const event of this.audit)
-      if (event.event === "action.denied") deniedEveryone.add(deniedKey(event));
+      if (
+        event.event === "action.denied" &&
+        event.t > (this.deletedAllAt.get(event.actor?.id ?? "") ?? -Infinity)
+      )
+        deniedEveryone.add(deniedKey(event));
 
     // People
     const buddies = new Tally<string>();
-    for (const id of sessions)
+    for (const id of sessions) {
+      const boundEnd = this.bounds.get(id)![1];
       for (const user of this.participants.get(id) ?? [])
-        if (user !== uid && !this.isExcluded(user)) buddies.add(user);
+        if (
+          user !== uid &&
+          !this.isExcluded(user) &&
+          boundEnd > (this.deletedAllAt.get(user) ?? -Infinity)
+        )
+          buddies.add(user);
+    }
     const dj = new Tally<string>();
     for (const [, play] of heard)
       if (
         play.origin !== "autoplay" &&
         play.requester &&
         play.requester !== uid &&
-        !this.isExcluded(play.requester)
+        !this.isExcluded(play.requester) &&
+        play.start > (this.deletedAddedAt.get(play.requester) ?? -Infinity)
       )
         dj.add(play.requester);
     const [topDj] = dj.top(1);
@@ -740,8 +861,8 @@ export class WrappedStats {
         },
       },
       timing: {
-        hours: hours.map(Math.round),
-        weekdays: weekdays.map(Math.round),
+        hours,
+        weekdays,
         months: Object.fromEntries(
           [...months]
             .sort(([a], [b]) => a.localeCompare(b))
@@ -791,7 +912,9 @@ export class WrappedStats {
         cleared: count("queue.cleared"),
         previous: count("track.previous"),
         paused: count("playback.paused"),
-        liked: count("track.liked"),
+        liked: mine.filter(
+          (e) => e.event === "track.liked" && e.t > likesCutoff,
+        ).length,
         playSomething: count("autoplay.play_something"),
         hostClaimed: count("host.claimed"),
         videoMode: mine.filter(
@@ -818,7 +941,12 @@ export class WrappedStats {
   private longestHuddle(id: string, uid: string, tz: string) {
     const [start, end] = this.bounds.get(id)!;
     const people = [...(this.participants.get(id) ?? [])]
-      .filter((u) => u !== uid && !this.isExcluded(u))
+      .filter(
+        (u) =>
+          u !== uid &&
+          !this.isExcluded(u) &&
+          end > (this.deletedAllAt.get(u) ?? -Infinity),
+      )
       .sort();
     return {
       seconds: end - start,
