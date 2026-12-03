@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Interaction } from "../slack-app.ts";
@@ -354,6 +354,79 @@ test("ignores songs that were queued but never played", () => {
   expect(alice.records.longestSong?.title).toBe("Glue");
 });
 
+test("leaves out people excluded after the stats are built, such as bots", () => {
+  const stats = new WrappedStats(sources());
+  expect(stats.listeners().sort()).toEqual([ALICE, BOB]);
+  expect(stats.forUser(ALICE).people.buddies).toMatchObject([{ id: BOB }]);
+  stats.exclude([BOB]);
+  expect(stats.listeners()).toEqual([ALICE]);
+  expect(stats.forUser(ALICE).people.buddies).toEqual([]);
+  expect(stats.forUser(ALICE).totals.rank).toBe(1);
+});
+
+test("WrappedService asks Slack which listeners are bots, leaves them out, and remembers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wrapped-bots-"));
+  try {
+    const { store, auditPath } = seedStoreAndAudit(dir);
+    const pages: string[] = [];
+    const lookups: string[] = [];
+    const make = () =>
+      new WrappedService({
+        config: {
+          year: 2026,
+          publicUrl: "https://wrapped.example.com",
+          endpoint: "https://account.r2.cloudflarestorage.com",
+          bucket: "huddlefm-wrapped",
+          accessKeyId: "k",
+          secretAccessKey: "s",
+        },
+        store,
+        audit: { flush: async () => {} },
+        auditPath,
+        slack: {
+          async ephemeral() {},
+          async dm() {
+            return undefined;
+          },
+          async userProfile(id) {
+            lookups.push(id);
+            return id === BOB
+              ? { id, name: "robo", realName: "Robo", isBot: true }
+              : { id, name: "alice", realName: "Alice Liddell", tz: "UTC" };
+          },
+        },
+        botUserId: () => BOT,
+        capture: () => {},
+        storage: {
+          async put(_key, html) {
+            pages.push(html);
+          },
+          async delete() {},
+        },
+        fetcher: async () => undefined,
+        cacheDir: dir,
+        regenMs: 0,
+      });
+
+    await make().requestFromDm(ALICE, "D123");
+    expect(pages).toHaveLength(1);
+    expect(pages[0]).not.toContain("Robo");
+    expect(JSON.parse(readFileSync(join(dir, "bots.json"), "utf8"))).toEqual({
+      [ALICE]: false,
+      [BOB]: true,
+    });
+
+    // A new service, as after a restart, reads the list instead of asking again.
+    lookups.length = 0;
+    await make().requestFromDm(ALICE, "D123");
+    expect(pages).toHaveLength(2);
+    expect(lookups).not.toContain(BOB);
+    store.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("splits artist credits", () => {
   expect(artistsOf("Bicep & Clara La San")).toEqual(["Bicep", "Clara La San"]);
   expect(artistsOf("Flume feat. MAY-A")).toEqual(["Flume", "MAY-A"]);
@@ -572,6 +645,7 @@ test("WrappedService generates under a random slug, caches for 24h, overwrites a
       excludedUserIds: new Set(["UEXCLUDED1"]),
       storage,
       fetcher: async () => undefined,
+      cacheDir: dir,
       now: () => now,
       slug: () => "AbCdEf123456",
     });
@@ -679,6 +753,7 @@ test("WrappedService aborts an in-flight upload if the user is forgotten mid-bui
         },
       },
       fetcher: async () => undefined,
+      cacheDir: dir,
       slug: () => "Slug12345678",
     });
 
@@ -844,6 +919,7 @@ test("retains failed R2 deletions and retries them until they succeed", async ()
         },
       },
       fetcher: async () => undefined,
+      cacheDir: dir,
       slug: () => "RetrySlug123",
     });
 
@@ -908,6 +984,7 @@ test("captures PostHog events and supports case-insensitive wrapped DMs", async 
         async delete() {},
       },
       fetcher: async () => undefined,
+      cacheDir: dir,
       slug: () => "DmSlug123456",
     });
 

@@ -276,7 +276,7 @@ export function zoned(seconds: number, timeZone: string) {
 export class WrappedStats {
   private readonly users: Record<string, Profile>;
   private readonly bot: string;
-  private readonly excluded: ReadonlySet<string>;
+  private readonly excluded: Set<string>;
   private readonly year: number;
   private readonly audit: AuditEvent[];
   private readonly explicitPeriod?: { from: string; to: string };
@@ -311,7 +311,7 @@ export class WrappedStats {
   constructor(private readonly src: Sources) {
     this.users = src.users ?? {};
     this.bot = src.botUserId;
-    this.excluded = src.excludedUserIds ?? new Set();
+    this.excluded = new Set(src.excludedUserIds ?? []);
     this.year = src.year;
     const yearStart = Date.UTC(this.year, 0, 1) / 1000;
     const yearEnd = Date.UTC(this.year + 1, 0, 1) / 1000;
@@ -532,11 +532,34 @@ export class WrappedStats {
         this.userSessions.set(user, set);
       }
     }
+    this.rankListeners();
+  }
+
+  private rankListeners() {
+    this.minutesAll.clear();
     for (const user of this.userSessions.keys()) {
       if (!isSlackUserId(user) || this.isExcluded(user)) continue;
       const mins = sum(this.heard(user).map(([, play]) => play.secs)) / 60;
       if (mins > 0) this.minutesAll.set(user, mins);
     }
+  }
+
+  /** Everyone who was in a huddle this year and isn't excluded, such as the people a page can name. */
+  listeners() {
+    return [...this.userSessions.keys()].filter(
+      (user) => isSlackUserId(user) && !this.isExcluded(user),
+    );
+  }
+
+  /** Leaves more people out, such as bots found after the stats were built, and ranks the rest again. */
+  exclude(users: Iterable<string>) {
+    let changed = false;
+    for (const user of users) {
+      if (this.excluded.has(user)) continue;
+      this.excluded.add(user);
+      changed = true;
+    }
+    if (changed) this.rankListeners();
   }
 
   private isExcluded(user: string) {
