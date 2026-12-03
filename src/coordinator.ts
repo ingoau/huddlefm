@@ -3594,10 +3594,6 @@ export class Coordinator {
     return this.participants.has(userId);
   }
 
-  isActive() {
-    return !this.inactive();
-  }
-
   hostUserId() {
     return this.hostId ?? this.room.huddleCreatorId;
   }
