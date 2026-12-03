@@ -1,6 +1,7 @@
 import { S3Client } from "bun";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { capture as captureAnalytics } from "../analytics.ts";
 import type { AuditLog } from "../audit-log.ts";
 import type { WrappedConfig, WrappedR2Config } from "../config.ts";
 import { actions, button, plain, section } from "../coordinator-ui.ts";
@@ -45,6 +46,10 @@ function generateSlug() {
   return randomBytes(9).toString("base64url");
 }
 
+export function isWrappedDm(text: string) {
+  return text.trim().toLowerCase() === "wrapped";
+}
+
 function readyBlocks(year: number, url: string) {
   return [
     section(
@@ -54,6 +59,7 @@ function readyBlocks(year: number, url: string) {
       button(WRAPPED_OPEN_URL_ACTION_ID, plain("Open my Wrapped"), {
         style: "primary",
         url,
+        value: String(year),
       }),
     ]),
   ];
@@ -107,14 +113,19 @@ export class WrappedCleanup {
   }
 }
 
+type WrappedSource = "player" | "dm";
+
+type ReplySender = (text: string, blocks?: unknown[]) => Promise<void>;
+
 type WrappedServiceDeps = {
   config: WrappedConfig;
   store: Pick<Store, "db" | "wrappedPage" | "saveWrappedPage"> & DeletionStore;
   audit: Pick<AuditLog, "flush">;
   auditPath?: string;
-  slack: Pick<SlackAppAdapter, "ephemeral" | "userProfile">;
+  slack: Pick<SlackAppAdapter, "ephemeral" | "dm" | "userProfile">;
   botUserId: () => string;
   excludedUserIds?: ReadonlySet<string>;
+  capture?: typeof captureAnalytics;
   storage?: WrappedStorage;
   fetcher?: Fetcher;
   cacheDir?: string;
@@ -134,6 +145,7 @@ export class WrappedService {
   private readonly regenMs: number;
   private readonly now: () => number;
   private readonly slug: () => string;
+  private readonly capture: typeof captureAnalytics;
   private readonly inFlight = new Map<string, Promise<void>>();
   private readonly forgetting = new Map<string, number>();
   private readonly forgetEpoch = new Map<string, number>();
@@ -152,6 +164,7 @@ export class WrappedService {
     this.regenMs = deps.regenMs ?? WRAPPED_REGEN_MS;
     this.now = deps.now ?? (() => Date.now());
     this.slug = deps.slug ?? generateSlug;
+    this.capture = deps.capture ?? captureAnalytics;
   }
 
   urlFor(year: number, slug: string) {
@@ -163,49 +176,105 @@ export class WrappedService {
   }
 
   async action(interaction: Interaction, threadTs?: string) {
-    if (interaction.actionId === WRAPPED_OPEN_URL_ACTION_ID) return;
-    if (interaction.actionId !== WRAPPED_ACTION_ID) return;
     const { userId, channelId } = interaction;
+    if (interaction.actionId === WRAPPED_OPEN_URL_ACTION_ID) {
+      if (
+        userId &&
+        userId !== "unknown" &&
+        !this.deps.excludedUserIds?.has(userId)
+      ) {
+        const parsedYear = Number(interaction.value);
+        this.capture("wrapped.opened", {
+          distinctId: userId,
+          properties: {
+            year:
+              Number.isInteger(parsedYear) && parsedYear > 0
+                ? parsedYear
+                : this.deps.config.year,
+          },
+        });
+      }
+      return;
+    }
+    if (interaction.actionId !== WRAPPED_ACTION_ID) return;
     if (!channelId || !userId || userId === "unknown") return;
+    const replyThread = threadTs ?? interaction.threadTs;
+    await this.request(userId, "player", async (text, blocks) => {
+      await this.deps.slack
+        .ephemeral(channelId, userId, text, replyThread, blocks)
+        .catch((err) =>
+          log.warn(
+            { event: "ephemeral_failed", userId, channelId, err },
+            "Could not post Wrapped ephemeral message",
+          ),
+        );
+    });
+  }
+
+  async requestFromDm(userId: string, channelId: string) {
+    if (!channelId || !userId || userId === "unknown") return;
+    await this.request(userId, "dm", async (text, blocks) => {
+      await this.deps.slack
+        .dm(userId, text, { channelId, ...(blocks ? { blocks } : {}) })
+        .catch((err) =>
+          log.warn(
+            { event: "dm_failed", userId, channelId, err },
+            "Could not post Wrapped DM",
+          ),
+        );
+    });
+  }
+
+  private async request(
+    userId: string,
+    source: WrappedSource,
+    send: ReplySender,
+  ) {
     if (this.deps.excludedUserIds?.has(userId)) return;
     if ((this.forgetting.get(userId) ?? 0) > 0) return;
 
-    const replyThread = threadTs ?? interaction.threadTs;
     const { year } = this.deps.config;
     const existing = this.deps.store.wrappedPage(userId, year);
     if (existing && this.now() - existing.generatedAt < this.regenMs) {
+      this.capture("wrapped.requested", {
+        distinctId: userId,
+        properties: { year, source, outcome: "cached" },
+      });
       const url = this.urlFor(year, existing.slug);
-      await this.sendReady(channelId, userId, year, url, replyThread);
+      await send(
+        `Your ${year} HuddleFM Wrapped is ready: ${url}`,
+        readyBlocks(year, url),
+      );
       return;
     }
 
     if (this.inFlight.has(userId)) {
-      await this.sendNotice(
-        channelId,
-        userId,
+      this.capture("wrapped.requested", {
+        distinctId: userId,
+        properties: { year, source, outcome: "in_flight" },
+      });
+      await send(
         `Still building your ${year} HuddleFM Wrapped — it’ll be ready in a moment.`,
-        replyThread,
       );
       return;
     }
 
+    this.capture("wrapped.requested", {
+      distinctId: userId,
+      properties: {
+        year,
+        source,
+        outcome: existing ? "refreshing" : "building",
+      },
+    });
     const epoch = this.forgetEpoch.get(userId) ?? 0;
     const task: Promise<void> = (async () => {
-      await this.sendNotice(
-        channelId,
-        userId,
+      await send(
         existing
           ? `Refreshing your ${year} HuddleFM Wrapped…`
           : `Building your ${year} HuddleFM Wrapped…`,
-        replyThread,
       );
-      await this.generateAndReply(
-        userId,
-        channelId,
-        replyThread,
-        existing,
-        epoch,
-      );
+      await this.generateAndReply(userId, source, send, existing, epoch);
     })().finally(() => {
       if (this.inFlight.get(userId) === task) this.inFlight.delete(userId);
     });
@@ -247,8 +316,8 @@ export class WrappedService {
 
   private async generateAndReply(
     userId: string,
-    channelId: string,
-    threadTs: string | undefined,
+    source: WrappedSource,
+    send: ReplySender,
     existing: { slug: string; generatedAt: number } | undefined,
     epoch: number,
   ) {
@@ -264,11 +333,12 @@ export class WrappedService {
       if (this.forgotten(userId, epoch)) return;
       const data = stats.forUser(userId, userProfile);
       if (data.totals.plays === 0 || data.totals.minutes === 0) {
-        await this.sendNotice(
-          channelId,
-          userId,
+        this.capture("wrapped.requested", {
+          distinctId: userId,
+          properties: { year, source, outcome: "insufficient_history" },
+        });
+        await send(
           `You don’t have enough ${year} huddle listening history for a Wrapped yet. Listen to a few songs in a huddle and try again.`,
-          threadTs,
         );
         return;
       }
@@ -299,41 +369,55 @@ export class WrappedService {
         }
         throw err;
       }
+      const durationMs = this.now() - startedAt;
       const url = this.urlFor(year, slug);
+      this.capture("wrapped.generated", {
+        distinctId: userId,
+        properties: {
+          year,
+          source,
+          refreshed: Boolean(existing),
+          pages: built.pages,
+          bytes: built.html.length,
+          durationMs,
+        },
+      });
       log.info(
         {
           event: "generated",
           userId,
           year,
+          source,
           pages: built.pages,
           bytes: built.html.length,
           style: built.style,
           refreshed: Boolean(existing),
-          durationMs: this.now() - startedAt,
+          durationMs,
         },
         "Generated and uploaded HuddleFM Wrapped",
       );
-      await this.sendReady(channelId, userId, year, url, threadTs);
+      await send(
+        `Your ${year} HuddleFM Wrapped is ready: ${url}`,
+        readyBlocks(year, url),
+      );
     } catch (err) {
       if (this.forgotten(userId, epoch)) return;
+      this.capture("wrapped.failed", {
+        distinctId: userId,
+        properties: { year, source, refreshed: Boolean(existing) },
+      });
       log.error(
-        { event: "generation_failed", userId, year, err },
+        { event: "generation_failed", userId, year, source, err },
         "Failed to generate HuddleFM Wrapped",
       );
       if (existing) {
         const url = this.urlFor(year, existing.slug);
-        await this.sendNotice(
-          channelId,
-          userId,
+        await send(
           `I couldn’t refresh your ${year} HuddleFM Wrapped right now, but your previous link still works: <${url}|Open your Wrapped>`,
-          threadTs,
         );
       } else {
-        await this.sendNotice(
-          channelId,
-          userId,
+        await send(
           `I couldn’t build your ${year} HuddleFM Wrapped right now. Please try again in a moment.`,
-          threadTs,
         );
       }
     }
@@ -374,44 +458,5 @@ export class WrappedService {
     });
     this.snapshotInFlight = { version, promise };
     return promise;
-  }
-
-  private async sendNotice(
-    channelId: string,
-    userId: string,
-    text: string,
-    threadTs?: string,
-  ) {
-    await this.deps.slack
-      .ephemeral(channelId, userId, text, threadTs)
-      .catch((err) =>
-        log.warn(
-          { event: "ephemeral_failed", userId, channelId, err },
-          "Could not post Wrapped ephemeral notice",
-        ),
-      );
-  }
-
-  private async sendReady(
-    channelId: string,
-    userId: string,
-    year: number,
-    url: string,
-    threadTs?: string,
-  ) {
-    await this.deps.slack
-      .ephemeral(
-        channelId,
-        userId,
-        `Your ${year} HuddleFM Wrapped is ready: ${url}`,
-        threadTs,
-        readyBlocks(year, url),
-      )
-      .catch((err) =>
-        log.warn(
-          { event: "ephemeral_failed", userId, channelId, err },
-          "Could not post Wrapped ready link",
-        ),
-      );
   }
 }

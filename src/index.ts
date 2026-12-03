@@ -76,6 +76,7 @@ import { ChannelManagers } from "./channel-managers.ts";
 import { WorkspaceAdmins } from "./workspace-admins.ts";
 import { openPersonalSettingsAction, UserSettings } from "./user-settings.ts";
 import {
+  isWrappedDm,
   WRAPPED_ACTION_ID,
   WRAPPED_OPEN_URL_ACTION_ID,
   WrappedCleanup,
@@ -517,6 +518,9 @@ async function handleIntegrationDm(event: {
 }) {
   if (event.userId === botUserId) return;
   if (config.excludedUserIds.has(event.userId)) return;
+  if (!event.botId && wrapped && isWrappedDm(event.text)) {
+    return wrapped.requestFromDm(event.userId, event.channelId);
+  }
   if (!isAllowlisted(config.integrationUserIds, event.userId, event.botId))
     return welcomeDm(event);
   const reply = (body: Record<string, unknown>) =>

@@ -16,6 +16,7 @@ import {
 } from "./format.ts";
 import { buildWrapped } from "./page.ts";
 import {
+  isWrappedDm,
   WRAPPED_ACTION_ID,
   WRAPPED_OPEN_URL_ACTION_ID,
   WRAPPED_REGEN_MS,
@@ -523,6 +524,9 @@ test("WrappedService generates under a random slug, caches for 24h, overwrites a
         async ephemeral(channel, user, text, threadTs, blocks) {
           ephemerals.push({ channel, user, text, threadTs, blocks });
         },
+        async dm() {
+          return undefined;
+        },
         async userProfile(id) {
           if (id === ALICE)
             return {
@@ -627,6 +631,9 @@ test("WrappedService aborts an in-flight upload if the user is forgotten mid-bui
       auditPath,
       slack: {
         async ephemeral() {},
+        async dm() {
+          return undefined;
+        },
         async userProfile(id) {
           await gate.promise;
           return { id, name: "alice", realName: "Alice Liddell", tz: "UTC" };
@@ -791,6 +798,9 @@ test("retains failed R2 deletions and retries them until they succeed", async ()
       auditPath,
       slack: {
         async ephemeral() {},
+        async dm() {
+          return undefined;
+        },
         async userProfile(id) {
           return { id, name: "alice", realName: "Alice Liddell", tz: "UTC" };
         },
@@ -817,6 +827,114 @@ test("retains failed R2 deletions and retries them until they succeed", async ()
     await service.drainPending();
     expect(deleted).toEqual(["2026/RetrySlug123"]);
     expect(store.pendingWrappedDeletions()).toEqual([]);
+    store.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("captures PostHog events and supports case-insensitive wrapped DMs", async () => {
+  expect(isWrappedDm("wrapped")).toBe(true);
+  expect(isWrappedDm("  WRAPPED \n")).toBe(true);
+  expect(isWrappedDm("Wrapped")).toBe(true);
+  expect(isWrappedDm("get wrapped")).toBe(false);
+
+  const dir = mkdtempSync(join(tmpdir(), "wrapped-analytics-"));
+  try {
+    const { store, auditPath } = seedStoreAndAudit(dir);
+    let failPut = false;
+    const dms: { userId: string; text: string; channelId?: string }[] = [];
+    const captured: [string, unknown][] = [];
+    const service = new WrappedService({
+      config: {
+        year: 2026,
+        publicUrl: "https://wrapped.example.com",
+        endpoint: "https://account.r2.cloudflarestorage.com",
+        bucket: "huddlefm-wrapped",
+        accessKeyId: "k",
+        secretAccessKey: "s",
+      },
+      store,
+      audit: { flush: async () => {} },
+      auditPath,
+      slack: {
+        async ephemeral() {},
+        async dm(userId, text, options) {
+          dms.push({ userId, text, channelId: options?.channelId });
+          return undefined;
+        },
+        async userProfile(id) {
+          return { id, name: "alice", realName: "Alice Liddell", tz: "UTC" };
+        },
+      },
+      botUserId: () => BOT,
+      capture: (event, context) => {
+        captured.push([event, context]);
+      },
+      storage: {
+        async put() {
+          if (failPut) throw new Error("R2 down");
+        },
+        async delete() {},
+      },
+      fetcher: async () => undefined,
+      slug: () => "DmSlug123456",
+    });
+
+    // DM request builds and replies via DM, capturing requested + generated.
+    await service.requestFromDm(ALICE, "D123");
+    expect(dms.map((m) => m.text)).toEqual([
+      "Building your 2026 HuddleFM Wrapped…",
+      "Your 2026 HuddleFM Wrapped is ready: https://wrapped.example.com/2026/DmSlug123456",
+    ]);
+    expect(dms[1]!.channelId).toBe("D123");
+    expect(captured[0]).toEqual([
+      "wrapped.requested",
+      {
+        distinctId: ALICE,
+        properties: { year: 2026, source: "dm", outcome: "building" },
+      },
+    ]);
+    expect(captured[1]).toEqual([
+      "wrapped.generated",
+      {
+        distinctId: ALICE,
+        properties: expect.objectContaining({
+          year: 2026,
+          source: "dm",
+          refreshed: false,
+        }),
+      },
+    ]);
+
+    // Cached hit + opening the URL button capture cached + opened.
+    await service.requestFromDm(ALICE, "D123");
+    await service.action(
+      makeInteraction({ actionId: WRAPPED_OPEN_URL_ACTION_ID, value: "2026" }),
+    );
+    expect(captured[2]).toEqual([
+      "wrapped.requested",
+      {
+        distinctId: ALICE,
+        properties: { year: 2026, source: "dm", outcome: "cached" },
+      },
+    ]);
+    expect(captured[3]).toEqual([
+      "wrapped.opened",
+      { distinctId: ALICE, properties: { year: 2026 } },
+    ]);
+
+    // Upload failure captures wrapped.failed.
+    failPut = true;
+    await service.action(makeInteraction({ userId: BOB }));
+    expect(captured.at(-1)).toEqual([
+      "wrapped.failed",
+      {
+        distinctId: BOB,
+        properties: { year: 2026, source: "player", refreshed: false },
+      },
+    ]);
+
     store.db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
