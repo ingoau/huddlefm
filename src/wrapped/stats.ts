@@ -289,6 +289,8 @@ export class WrappedStats {
   private readonly plays = new Map<string, Play[]>();
   private readonly userSessions = new Map<string, Set<string>>();
   private readonly trackPlaySessions = new Set<string>();
+  /** Tracks that started playing; a song queued and then removed or cleared never counts as added. */
+  private readonly startedTracks = new Set<string>();
   private readonly heardTimes = new Map<string, Map<string, number[]>>();
   private readonly deletedAllAt = new Map<string, number>();
   private readonly deletedPlaysAt = new Map<string, number>();
@@ -297,6 +299,7 @@ export class WrappedStats {
   private readonly deletedLikesAt = new Map<string, number>();
   private readonly minutesAll = new Map<string, number>();
   private readonly tracks: {
+    id: string;
     requester_id: string;
     title: string;
     artist: string;
@@ -322,6 +325,8 @@ export class WrappedStats {
       if (prev === undefined || t > prev) map.set(uid, t);
     };
     for (const event of src.audit) {
+      if (event.event === "track.started" && event.trackId)
+        this.startedTracks.add(event.trackId);
       if (event.event !== "data.deleted" || !event.actor?.id) continue;
       const uid = event.actor.id;
       if (event.kind === "all") {
@@ -423,7 +428,7 @@ export class WrappedStats {
     );
     this.tracks = db
       .query<(typeof this.tracks)[number], [number, number]>(
-        "select requester_id, title, artist, duration, automatic, live from tracks where created_at >= ? and created_at < ?",
+        "select id, requester_id, title, artist, duration, automatic, live from tracks where created_at >= ? and created_at < ?",
       )
       .all(yearStart * 1000, yearEnd * 1000);
 
@@ -646,7 +651,11 @@ export class WrappedStats {
         longest = id;
     }
     const adds = mine.filter(
-      (e) => e.event === "track.added" && e.t > addedCutoff,
+      (e) =>
+        e.event === "track.added" &&
+        e.t > addedCutoff &&
+        !!e.trackId &&
+        this.startedTracks.has(e.trackId),
     );
     const addsPerSession = new Tally<string>();
     for (const event of adds)
@@ -655,6 +664,7 @@ export class WrappedStats {
     const songsOnly = this.tracks.filter(
       (t) =>
         t.requester_id === uid &&
+        this.startedTracks.has(t.id) &&
         !t.automatic &&
         !t.live &&
         t.duration &&
@@ -768,7 +778,7 @@ export class WrappedStats {
         dj.add(play.requester);
     const [topDj] = dj.top(1);
 
-    // Top lists are what this person queued themselves; ties go to whatever played longer.
+    // Top lists are what this person queued themselves and went on to play; ties go to whatever played longer.
     const addSongs = new Tally<string>();
     const addLabels = new Map<string, [string, string]>();
     const addArtists = new Tally<string>();
