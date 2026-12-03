@@ -1,6 +1,7 @@
 import { S3Client } from "bun";
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { capture as captureAnalytics } from "../analytics.ts";
 import type { AuditLog } from "../audit-log.ts";
 import type { WrappedConfig, WrappedR2Config } from "../config.ts";
@@ -18,6 +19,7 @@ export const WRAPPED_ACTION_ID = "get_wrapped";
 export const WRAPPED_OPEN_URL_ACTION_ID = "open_wrapped_url";
 export const WRAPPED_REGEN_MS = 24 * 60 * 60 * 1000;
 const SNAPSHOT_TTL_MS = 60_000;
+const PROFILE_LOOKUPS = 8;
 
 export type WrappedStorage = {
   put(key: string, html: string): Promise<void>;
@@ -142,6 +144,10 @@ export class WrappedService {
   private readonly storage: WrappedStorage;
   private readonly fetcher: Fetcher;
   private readonly auditPath: string;
+  private readonly botsPath: string;
+  /** Whether Slack says each user is a bot, kept on disk so a restart doesn't look everyone up again. */
+  private readonly bots = new Map<string, boolean>();
+  private botsLoaded?: Promise<void>;
   private readonly regenMs: number;
   private readonly now: () => number;
   private readonly slug: () => string;
@@ -161,6 +167,7 @@ export class WrappedService {
     this.fetcher =
       deps.fetcher ?? cachedFetcher(deps.cacheDir ?? "data/wrapped-cache");
     this.auditPath = deps.auditPath ?? "data/audit.jsonl";
+    this.botsPath = join(deps.cacheDir ?? "data/wrapped-cache", "bots.json");
     this.regenMs = deps.regenMs ?? WRAPPED_REGEN_MS;
     this.now = deps.now ?? (() => Date.now());
     this.slug = deps.slug ?? generateSlug;
@@ -327,6 +334,8 @@ export class WrappedService {
       if (this.forgotten(userId, epoch)) return;
       const stats = await this.statsSnapshot();
       if (this.forgotten(userId, epoch)) return;
+      await this.excludeBots(stats);
+      if (this.forgotten(userId, epoch)) return;
       const resolveProfile: ProfileResolver = (id) =>
         this.deps.slack.userProfile(id);
       const userProfile = await resolveProfile(userId);
@@ -421,6 +430,45 @@ export class WrappedService {
         );
       }
     }
+  }
+
+  /** Leaves bots out of a person's people and the listener ranking: Slack knows which users are bots, the store doesn't. */
+  private async excludeBots(stats: WrappedStats) {
+    this.botsLoaded ??= readFile(this.botsPath, "utf8")
+      .then((text) => {
+        for (const [id, bot] of Object.entries(JSON.parse(text)))
+          if (typeof bot === "boolean") this.bots.set(id, bot);
+      })
+      .catch(() => {});
+    await this.botsLoaded;
+    const unknown = stats.listeners().filter((id) => !this.bots.has(id));
+    if (unknown.length) {
+      let next = 0;
+      const lookUp = async () => {
+        while (next < unknown.length) {
+          const id = unknown[next++]!;
+          const profile = await this.deps.slack.userProfile(id);
+          if (profile) this.bots.set(id, profile.isBot === true);
+        }
+      };
+      await Promise.all(
+        Array.from(
+          { length: Math.min(PROFILE_LOOKUPS, unknown.length) },
+          lookUp,
+        ),
+      );
+      await this.saveBots().catch((err) =>
+        log.warn({ event: "bots_save_failed", err }, "Could not save bot list"),
+      );
+    }
+    stats.exclude(stats.listeners().filter((id) => this.bots.get(id)));
+  }
+
+  private async saveBots() {
+    await mkdir(dirname(this.botsPath), { recursive: true });
+    const temp = `${this.botsPath}.${process.pid}.tmp`;
+    await writeFile(temp, JSON.stringify(Object.fromEntries(this.bots)));
+    await rename(temp, this.botsPath);
   }
 
   private async statsSnapshot() {
