@@ -266,10 +266,6 @@ const audit = new AuditLog(
 );
 if (store.needsUsageBackfill())
   store.importUsage(await audit.historicalUsage());
-const wrappedExcludedUserIds = new Set([
-  ...config.excludedUserIds,
-  ...[...config.integrationUserIds].filter((id) => id !== "*"),
-]);
 const wrapped = config.wrapped
   ? new WrappedService({
       config: config.wrapped,
@@ -277,7 +273,7 @@ const wrapped = config.wrapped
       audit,
       slack: slackApp,
       botUserId: () => botUserId,
-      excludedUserIds: wrappedExcludedUserIds,
+      excludedUserIds: config.excludedUserIds,
     })
   : undefined;
 const wrappedCleanup =
