@@ -966,6 +966,20 @@ export class Store {
         shown_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, notice)
       );
+      -- Random public slugs for hosted HuddleFM Wrapped pages, one per user per year.
+      CREATE TABLE IF NOT EXISTS wrapped_pages (
+        user_id TEXT NOT NULL,
+        year INTEGER NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        generated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, year)
+      );
+      -- Opaque R2 object keys queued for deletion after a user deletes their
+      -- data or an upload is aborted, kept until R2 deletion succeeds.
+      CREATE TABLE IF NOT EXISTS wrapped_deletions (
+        object_key TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS sessions_status_resume
         ON sessions(status, resume_until);
       CREATE INDEX IF NOT EXISTS tracks_session_status
@@ -2327,8 +2341,86 @@ export class Store {
         .query("DELETE FROM jellyfin_servers WHERE user_id = ?")
         .run(userId);
       this.db.query("DELETE FROM user_notices WHERE user_id = ?").run(userId);
+      this.queueWrappedDeletionsForUser(userId);
       if (!mixesAdded) this.setHuddleMixSources(userId, { added: false });
     })();
+  }
+
+  /**
+   * Moves any hosted Wrapped page keys for a user into the retryable deletion
+   * queue and removes their user-linked rows immediately.
+   */
+  queueWrappedDeletionsForUser(userId: string, now = Date.now()) {
+    return this.db.transaction(() => {
+      const pages = this.wrappedPagesForUser(userId);
+      const keys = pages.map(({ year, slug }) => `${year}/${slug}`);
+      for (const key of keys) this.queueWrappedDeletion(key, now);
+      this.deleteWrappedPages(userId);
+      return keys;
+    })();
+  }
+
+  queueWrappedDeletion(objectKey: string, now = Date.now()) {
+    this.db
+      .query(
+        "INSERT OR IGNORE INTO wrapped_deletions (object_key, created_at) VALUES (?, ?)",
+      )
+      .run(objectKey, now);
+  }
+
+  pendingWrappedDeletions() {
+    return this.db
+      .query<{ object_key: string }, []>(
+        "SELECT object_key FROM wrapped_deletions ORDER BY created_at ASC",
+      )
+      .all()
+      .map((row) => row.object_key);
+  }
+
+  completeWrappedDeletion(objectKey: string) {
+    this.db
+      .query("DELETE FROM wrapped_deletions WHERE object_key = ?")
+      .run(objectKey);
+  }
+
+  wrappedPage(userId: string, year: number) {
+    const row = this.db
+      .query<{ slug: string; generated_at: number }, [string, number]>(
+        "SELECT slug, generated_at FROM wrapped_pages WHERE user_id = ? AND year = ?",
+      )
+      .get(userId, year);
+    return row ? { slug: row.slug, generatedAt: row.generated_at } : undefined;
+  }
+
+  wrappedPagesForUser(userId: string) {
+    return this.db
+      .query<{ year: number; slug: string }, [string]>(
+        "SELECT year, slug FROM wrapped_pages WHERE user_id = ?",
+      )
+      .all(userId);
+  }
+
+  saveWrappedPage(
+    userId: string,
+    year: number,
+    slug: string,
+    generatedAt = Date.now(),
+  ) {
+    this.db
+      .query(
+        `INSERT INTO wrapped_pages (user_id, year, slug, generated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id, year) DO UPDATE SET
+          slug = excluded.slug,
+          generated_at = excluded.generated_at`,
+      )
+      .run(userId, year, slug, generatedAt);
+  }
+
+  deleteWrappedPages(userId: string) {
+    return this.db
+      .query("DELETE FROM wrapped_pages WHERE user_id = ?")
+      .run(userId).changes;
   }
 
   /** Whether a user has been shown a one-off notice. */

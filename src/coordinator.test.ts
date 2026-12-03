@@ -30,6 +30,7 @@ function setup(
     pausedMs: number;
     warningMs: number;
     footer?: string;
+    wrapped?: { year: number };
   } = {
     aloneMs: 60_000,
     idleMs: 600_000,
@@ -401,6 +402,78 @@ test("appends a configured mrkdwn footer under queue controls", async () => {
     ],
   });
   await result.coordinator.endFromSlack();
+});
+
+test("shows a Wrapped banner container on the player only when wrapped is enabled", async () => {
+  const off = setup();
+  await off.coordinator.start();
+  const [, , , offBlocks] = off.posted[0] as [
+    string,
+    string,
+    string,
+    { block_id?: string }[],
+  ];
+  expect(offBlocks).toHaveLength(2);
+  await off.coordinator.endFromSlack();
+
+  const on = setup(undefined, {
+    aloneMs: 60_000,
+    idleMs: 600_000,
+    pausedMs: 600_000,
+    warningMs: 120_000,
+    wrapped: { year: 2026 },
+  });
+  await on.coordinator.start();
+  const [, , , onBlocks] = on.posted[0] as [
+    string,
+    string,
+    string,
+    {
+      type: string;
+      block_id?: string;
+      title?: { text: string };
+      subtitle?: { text: string };
+      child_blocks?: {
+        type: string;
+        elements?: { action_id?: string; value?: string; style?: string }[];
+      }[];
+    }[],
+  ];
+  expect(onBlocks).toHaveLength(3);
+  expect(onBlocks[2]).toMatchObject({
+    type: "container",
+    block_id: expect.stringMatching(/^wrapped_/),
+    title: { type: "plain_text", text: "HuddleFM Wrapped 2026" },
+    subtitle: { type: "plain_text", text: "See your year of music in huddles" },
+    child_blocks: [
+      {
+        type: "actions",
+        elements: [
+          {
+            type: "button",
+            action_id: "get_wrapped",
+            style: "primary",
+            value: "2026",
+          },
+        ],
+      },
+    ],
+  });
+  // During restart updates, the actions-only Wrapped container must be omitted
+  // rather than sent with empty child_blocks.
+  await on.coordinator.suspendForRestart(60_000, true);
+  const [, , , updatingBlocks] = on.updates.at(-1) as [
+    string,
+    string,
+    string,
+    { block_id?: string; child_blocks: unknown[] }[],
+  ];
+  expect(updatingBlocks.every((block) => block.child_blocks.length > 0)).toBe(
+    true,
+  );
+  expect(
+    updatingBlocks.some((block) => block.block_id?.startsWith("wrapped_")),
+  ).toBe(false);
 });
 
 const interaction = (

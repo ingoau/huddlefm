@@ -116,6 +116,7 @@ export async function deleteUserData(
   services: {
     store: Store;
     jellyfinUi?: Pick<JellyfinUi, "forget">;
+    wrapped?: { forget(userId: string): Promise<void> };
   },
   userId: string,
   kind: UserDataKind,
@@ -133,8 +134,13 @@ export async function deleteUserData(
     return { count: 1, notice: `Deleted “${escape(save.name)}”.` };
   }
   if (kind === "all") {
-    await services.jellyfinUi?.forget(userId);
+    // Both forget hooks read their rows synchronously before any await; start
+    // them before store.forgetUser wipes all tables so no concurrent request
+    // sees pre-forget state while external cleanup runs.
+    const forgetJellyfin = services.jellyfinUi?.forget(userId);
+    const forgetWrapped = services.wrapped?.forget(userId);
     store.forgetUser(userId);
+    await Promise.all([forgetJellyfin, forgetWrapped]);
     return {
       count: 0,
       notice:
@@ -151,6 +157,18 @@ export async function deleteUserData(
           : kind === "skips"
             ? store.deleteUserSkips(userId)
             : store.deleteUserScrobbles(userId);
+  if (
+    kind === "plays" ||
+    kind === "added" ||
+    kind === "skips" ||
+    kind === "likes"
+  ) {
+    if (services.wrapped) {
+      await services.wrapped.forget(userId);
+    } else {
+      store.queueWrappedDeletionsForUser(userId);
+    }
+  }
   const [one, many] = deletedNouns[kind];
   return {
     count,
@@ -258,6 +276,7 @@ export class UserSettings {
       store: Store;
       scrobbling?: ScrobbleDispatcher;
       jellyfin?: Jellyfin;
+      wrapped?: { forget(userId: string): Promise<void> };
       recommendations?: Pick<RecommendationCatalog, "refreshUser">;
       audit: AuditLog;
       log: typeof logger;
@@ -619,7 +638,11 @@ export class UserSettings {
     const { store, audit, recommendations, scrobbling, slack } = this.services;
     const { userId } = interaction;
     const { count, notice } = await deleteUserData(
-      { store, ...(this.jellyfinUi ? { jellyfinUi: this.jellyfinUi } : {}) },
+      {
+        store,
+        ...(this.jellyfinUi ? { jellyfinUi: this.jellyfinUi } : {}),
+        ...(this.services.wrapped ? { wrapped: this.services.wrapped } : {}),
+      },
       userId,
       kind,
       interaction.value,

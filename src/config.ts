@@ -104,6 +104,96 @@ export function parseVideoLimits(env: Record<string, string | undefined>) {
   };
 }
 
+export type WrappedR2Config = {
+  endpoint: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+};
+
+export type WrappedConfig = WrappedR2Config & {
+  year: number;
+  publicUrl: string;
+};
+
+function requireHttpUrl(env: Record<string, string | undefined>, name: string) {
+  const value = optionalText(env[name]);
+  if (!value) throw new Error(`Missing ${name}`);
+  const parsed = URL.parse(value);
+  if (
+    !parsed ||
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+  ) {
+    throw new Error(`${name} must be an http or https URL`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${name} must not include a query or fragment`);
+  }
+  return value.replace(/\/+$/, "");
+}
+
+/**
+ * R2 credentials alone, when configured, so previously hosted Wrapped pages can
+ * still be deleted when a user deletes their data after WRAPPED is turned off.
+ */
+export function parseWrappedR2Config(
+  env: Record<string, string | undefined>,
+): WrappedR2Config | undefined {
+  const endpointRaw = optionalText(env.WRAPPED_R2_ENDPOINT);
+  const bucket = optionalText(env.WRAPPED_R2_BUCKET);
+  const accessKeyId = optionalText(env.WRAPPED_R2_ACCESS_KEY_ID);
+  const secretAccessKey = optionalText(env.WRAPPED_R2_SECRET_ACCESS_KEY);
+  if (!endpointRaw || !bucket || !accessKeyId || !secretAccessKey)
+    return undefined;
+  const parsed = URL.parse(endpointRaw);
+  if (
+    !parsed ||
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.search ||
+    parsed.hash
+  )
+    return undefined;
+  return {
+    endpoint: endpointRaw.replace(/\/+$/, ""),
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+  };
+}
+
+/**
+ * HuddleFM Wrapped settings. Off unless WRAPPED=true; when on, the public base
+ * URL and R2 credentials must be provided so generated pages can be hosted.
+ */
+export function parseWrappedConfig(
+  env: Record<string, string | undefined>,
+  now = new Date(),
+): WrappedConfig | undefined {
+  if (env.WRAPPED !== "true") return undefined;
+  const publicUrl = requireHttpUrl(env, "WRAPPED_PUBLIC_URL");
+  const endpoint = requireHttpUrl(env, "WRAPPED_R2_ENDPOINT");
+  const bucket = optionalText(env.WRAPPED_R2_BUCKET);
+  if (!bucket) throw new Error("Missing WRAPPED_R2_BUCKET");
+  const accessKeyId = optionalText(env.WRAPPED_R2_ACCESS_KEY_ID);
+  if (!accessKeyId) throw new Error("Missing WRAPPED_R2_ACCESS_KEY_ID");
+  const secretAccessKey = optionalText(env.WRAPPED_R2_SECRET_ACCESS_KEY);
+  if (!secretAccessKey) throw new Error("Missing WRAPPED_R2_SECRET_ACCESS_KEY");
+  const year = parseWholeNumber(
+    env.WRAPPED_YEAR,
+    now.getFullYear(),
+    2020,
+    2100,
+  );
+  return {
+    year,
+    publicUrl,
+    endpoint,
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+  };
+}
+
 export function loadConfig() {
   for (const name of required)
     if (!process.env[name]) throw new Error(`Missing ${name}`);
@@ -182,5 +272,7 @@ export function loadConfig() {
     posthogLlmContent: process.env.POSTHOG_LLM_CONTENT === "true",
     openRouterApiKey: optionalText(process.env.OPENROUTER_API_KEY),
     aprilFools: process.env.APRIL_FOOLS === "true",
+    wrapped: parseWrappedConfig(process.env),
+    wrappedR2: parseWrappedR2Config(process.env),
   };
 }

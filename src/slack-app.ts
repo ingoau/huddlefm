@@ -66,7 +66,7 @@ type Body = {
   response_url?: string;
   user?: { id?: string };
   channel?: { id?: string };
-  container?: { channel_id?: string; message_ts?: string };
+  container?: { channel_id?: string; message_ts?: string; thread_ts?: string };
   message?: { ts?: string; thread_ts?: string };
   actions?: {
     action_id?: string;
@@ -177,6 +177,9 @@ export function normalizeInteraction(body: Body) {
     value: action?.selected_option?.value ?? action?.value ?? body.value ?? "",
     channelId: body.container?.channel_id ?? body.channel?.id ?? "",
     messageTs: body.container?.message_ts ?? body.message?.ts ?? "",
+    ...(body.message?.thread_ts || body.container?.thread_ts
+      ? { threadTs: body.message?.thread_ts ?? body.container?.thread_ts }
+      : {}),
     triggerId: body.trigger_id ?? "",
     ...(body.response_url ? { responseUrl: body.response_url } : {}),
     ...(body.view?.id
@@ -195,6 +198,23 @@ export class SlackAppAdapter {
   private web: WebClient;
   private interactive: WebClient;
   private names = new Map<string, Promise<{ full: string; display: string }>>();
+  private profiles = new Map<
+    string,
+    {
+      expiresAt: number;
+      promise: Promise<
+        | {
+            id: string;
+            name?: string;
+            realName?: string;
+            avatar?: string;
+            tz?: string;
+            isBot?: boolean;
+          }
+        | undefined
+      >;
+    }
+  >();
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempts = 0;
   private stopHeartbeat?: () => void;
@@ -422,6 +442,49 @@ export class SlackAppAdapter {
   // the playing song.
   async displayName(userId: string) {
     return (await this.profile(userId)).display;
+  }
+
+  /**
+   * Fresh user details (names, avatar, time zone, bot flag) cached for an hour,
+   * for features like Wrapped that render profiles outside a live track row.
+   */
+  userProfile(userId: string) {
+    const now = Date.now();
+    const cached = this.profiles.get(userId);
+    if (cached && cached.expiresAt > now) return cached.promise;
+    const promise = this.web.users
+      .info({ user: userId })
+      .then((result) => {
+        const user = result.user;
+        if (!user) return undefined;
+        const display = user.profile?.display_name?.trim();
+        const realName =
+          user.profile?.real_name?.trim() || user.real_name?.trim();
+        const handle = user.name?.trim();
+        const avatar =
+          user.profile?.image_512 ||
+          user.profile?.image_192 ||
+          user.profile?.image_72 ||
+          undefined;
+        return {
+          id: userId,
+          name: display || handle || realName || undefined,
+          realName: realName || display || handle || undefined,
+          avatar,
+          tz: user.tz || undefined,
+          isBot: Boolean(user.is_bot || userId === "USLACKBOT"),
+        };
+      })
+      .catch((error) => {
+        log.warn(
+          { event: "user_profile_lookup_failed", userId, err: error },
+          "Slack user profile lookup failed",
+        );
+        this.profiles.delete(userId);
+        return undefined;
+      });
+    this.profiles.set(userId, { expiresAt: now + 60 * 60_000, promise });
+    return promise;
   }
 
   // Owners can do everything an admin can, so every flag counts as admin.

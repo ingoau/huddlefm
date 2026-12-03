@@ -189,6 +189,7 @@ import {
   yourData,
   type UserDataKind,
 } from "./user-settings.ts";
+import { WRAPPED_ACTION_ID } from "./wrapped/service.ts";
 
 // What redrawing Settings may change about it.
 type SkipVote = {
@@ -696,6 +697,7 @@ export class Coordinator {
       footer?: string;
       video?: { sessionLimit: number };
       aprilFools?: boolean;
+      wrapped?: { year: number };
     },
     private mediaToken: string,
     private sendMedia: (message: unknown) => void,
@@ -718,6 +720,7 @@ export class Coordinator {
     /** How many sessions, this one included, are in video mode. */
     private videoSessions: () => number = () => 0,
     jellyfin?: Jellyfin,
+    private wrapped?: { forget(userId: string): Promise<void> },
   ) {
     this.audit = {
       record: (event, actorId, details = {}) =>
@@ -8090,7 +8093,10 @@ export class Coordinator {
   private async deleteYourData(interaction: Interaction, kind: UserDataKind) {
     const { userId } = interaction;
     const { count, notice } = await deleteUserData(
-      { store: this.store, ...defined({ jellyfinUi: this.jellyfinUi }) },
+      {
+        store: this.store,
+        ...defined({ jellyfinUi: this.jellyfinUi, wrapped: this.wrapped }),
+      },
       userId,
       kind,
       interaction.value,
@@ -9362,22 +9368,24 @@ export class Coordinator {
     if (!this.updating) return blocks;
     // The app is restarting with the music playing on: nothing would answer
     // the controls, so the player says when they are back instead.
-    return blocks.map((block, index) => ({
-      ...block,
-      child_blocks: [
-        ...block.child_blocks.filter(
-          (child) => (child as { type?: string }).type !== "actions",
-        ),
-        ...(index === 0
-          ? [
-              context(
-                `updating_${this.id}_${this.revision}`,
-                "Updating HuddleFM. The controls are back in a few seconds.",
-              ),
-            ]
-          : []),
-      ],
-    }));
+    return blocks
+      .map((block, index) => ({
+        ...block,
+        child_blocks: [
+          ...block.child_blocks.filter(
+            (child) => (child as { type?: string }).type !== "actions",
+          ),
+          ...(index === 0
+            ? [
+                context(
+                  `updating_${this.id}_${this.revision}`,
+                  "Updating HuddleFM. The controls are back in a few seconds.",
+                ),
+              ]
+            : []),
+        ],
+      }))
+      .filter((block) => block.child_blocks.length > 0);
   }
 
   private liveBlocks() {
@@ -9564,6 +9572,24 @@ export class Coordinator {
           ...footerContext(this.config.footer, `footer_${id}`),
         ],
       },
+      ...(this.config.wrapped
+        ? [
+            {
+              type: "container",
+              block_id: `wrapped_${id}`,
+              title: plain(`HuddleFM Wrapped ${this.config.wrapped.year}`),
+              subtitle: plain("See your year of music in huddles"),
+              child_blocks: [
+                actions(`wrapped_actions_${id}`, [
+                  button(WRAPPED_ACTION_ID, plain("Get my Wrapped"), {
+                    style: "primary",
+                    value: String(this.config.wrapped.year),
+                  }),
+                ]),
+              ],
+            },
+          ]
+        : []),
     ];
   }
 

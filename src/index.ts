@@ -75,6 +75,12 @@ import { likeWindowMs, RecommendationCatalog } from "./recommendations.ts";
 import { ChannelManagers } from "./channel-managers.ts";
 import { WorkspaceAdmins } from "./workspace-admins.ts";
 import { openPersonalSettingsAction, UserSettings } from "./user-settings.ts";
+import {
+  WRAPPED_ACTION_ID,
+  WRAPPED_OPEN_URL_ACTION_ID,
+  WrappedCleanup,
+  WrappedService,
+} from "./wrapped/service.ts";
 
 const resumeTtlMs = 3 * 60_000;
 // Media on a media host plays on through a restart for as long as the host
@@ -259,12 +265,31 @@ const audit = new AuditLog(
 );
 if (store.needsUsageBackfill())
   store.importUsage(await audit.historicalUsage());
+const wrappedExcludedUserIds = new Set([
+  ...config.excludedUserIds,
+  ...[...config.integrationUserIds].filter((id) => id !== "*"),
+]);
+const wrapped = config.wrapped
+  ? new WrappedService({
+      config: config.wrapped,
+      store,
+      audit,
+      slack: slackApp,
+      botUserId: () => botUserId,
+      excludedUserIds: wrappedExcludedUserIds,
+    })
+  : undefined;
+const wrappedCleanup =
+  wrapped ??
+  (config.wrappedR2 ? new WrappedCleanup(store, config.wrappedR2) : undefined);
+if (wrappedCleanup) void wrappedCleanup.drainPending();
 // The user's own settings, opened from a DM with the bot outside any session.
 const userSettings = new UserSettings({
   slack: slackApp,
   store,
   scrobbling,
   ...(jellyfin ? { jellyfin } : {}),
+  ...(wrappedCleanup ? { wrapped: wrappedCleanup } : {}),
   recommendations,
   audit,
   log: logger.child({ component: "user-settings" }),
@@ -1131,6 +1156,7 @@ async function joinHuddle(
         [...runtimes.values()].filter((other) => other.coordinator?.videoMode)
           .length,
       jellyfin,
+      wrappedCleanup,
     ));
     coordinator.autoJoined = autoJoined;
     coordinator.rejoinHuddle = huddleRejoiner(coordinator.id);
@@ -2297,6 +2323,33 @@ slackApp.onSuggestion = (interaction) =>
   coordinatorFor(interaction)?.suggestions(interaction) ?? Promise.resolve([]);
 slackApp.onAction = async (interaction) => {
   await started.promise;
+  if (
+    interaction.actionId === WRAPPED_ACTION_ID ||
+    interaction.actionId === WRAPPED_OPEN_URL_ACTION_ID
+  ) {
+    if (wrapped) {
+      return wrapped.action(
+        interaction,
+        coordinatorFor(interaction)?.room.uiThreadTs,
+      );
+    }
+    if (
+      interaction.actionId === WRAPPED_ACTION_ID &&
+      interaction.channelId &&
+      interaction.userId !== "unknown" &&
+      !config.excludedUserIds.has(interaction.userId)
+    ) {
+      await slackApp
+        .ephemeral(
+          interaction.channelId,
+          interaction.userId,
+          "HuddleFM Wrapped is currently turned off.",
+          coordinatorFor(interaction)?.room.uiThreadTs ?? interaction.threadTs,
+        )
+        .catch(() => {});
+    }
+    return;
+  }
   return interaction.actionId === "restore_session"
     ? restoreEndedSession(interaction)
     : interaction.actionId === "unlike_track"

@@ -79,6 +79,7 @@ The coordinator talks to the process with JSON lines over stdin/stdout. Audio fi
 - `src/scrobbling.ts`: tracks each participant's actual listening time and submits eligible listens to Last.fm or ListenBrainz.
 - `src/audit-log.ts`: writes append-only JSONL audit events.
 - `src/canvas.ts`: generates aggregate statistics for an optional Slack Canvas.
+- `src/wrapped/`: HuddleFM Wrapped, a per-person year in review built on demand from the store, audit log, and Slack user profiles (`WRAPPED=true`). Each person gets one self-contained HTML story hosted on Cloudflare R2 under a random per-user slug (regenerated in place after 24 hours), styled from a generator seeded by their user ID, which draws its own PNGs for copying and saving.
 
 In short: Slack is the interface, each coordinator is the session brain, and a native media process is the virtual huddle participant that actually transmits the music and visuals.
 
