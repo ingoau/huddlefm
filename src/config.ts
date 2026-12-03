@@ -104,6 +104,61 @@ export function parseVideoLimits(env: Record<string, string | undefined>) {
   };
 }
 
+export type WrappedConfig = {
+  year: number;
+  publicUrl: string;
+  endpoint: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+};
+
+function requireHttpUrl(env: Record<string, string | undefined>, name: string) {
+  const value = optionalText(env[name]);
+  if (!value) throw new Error(`Missing ${name}`);
+  const parsed = URL.parse(value);
+  if (
+    !parsed ||
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+  ) {
+    throw new Error(`${name} must be an http or https URL`);
+  }
+  return value.replace(/\/+$/, "");
+}
+
+/**
+ * HuddleFM Wrapped settings. Off unless WRAPPED=true; when on, the public base
+ * URL and R2 credentials must be provided so generated pages can be hosted.
+ */
+export function parseWrappedConfig(
+  env: Record<string, string | undefined>,
+  now = new Date(),
+): WrappedConfig | undefined {
+  if (env.WRAPPED !== "true") return undefined;
+  const publicUrl = requireHttpUrl(env, "WRAPPED_PUBLIC_URL");
+  const endpoint = requireHttpUrl(env, "WRAPPED_R2_ENDPOINT");
+  const bucket = optionalText(env.WRAPPED_R2_BUCKET);
+  if (!bucket) throw new Error("Missing WRAPPED_R2_BUCKET");
+  const accessKeyId = optionalText(env.WRAPPED_R2_ACCESS_KEY_ID);
+  if (!accessKeyId) throw new Error("Missing WRAPPED_R2_ACCESS_KEY_ID");
+  const secretAccessKey = optionalText(env.WRAPPED_R2_SECRET_ACCESS_KEY);
+  if (!secretAccessKey) throw new Error("Missing WRAPPED_R2_SECRET_ACCESS_KEY");
+  const year = parseWholeNumber(
+    env.WRAPPED_YEAR,
+    now.getFullYear(),
+    2020,
+    2100,
+  );
+  return {
+    year,
+    publicUrl,
+    endpoint,
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+  };
+}
+
 export function loadConfig() {
   for (const name of required)
     if (!process.env[name]) throw new Error(`Missing ${name}`);
@@ -182,5 +237,6 @@ export function loadConfig() {
     posthogLlmContent: process.env.POSTHOG_LLM_CONTENT === "true",
     openRouterApiKey: optionalText(process.env.OPENROUTER_API_KEY),
     aprilFools: process.env.APRIL_FOOLS === "true",
+    wrapped: parseWrappedConfig(process.env),
   };
 }

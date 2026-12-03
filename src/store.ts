@@ -966,6 +966,14 @@ export class Store {
         shown_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, notice)
       );
+      -- Random public slugs for hosted HuddleFM Wrapped pages, one per user per year.
+      CREATE TABLE IF NOT EXISTS wrapped_pages (
+        user_id TEXT NOT NULL,
+        year INTEGER NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        generated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, year)
+      );
       CREATE INDEX IF NOT EXISTS sessions_status_resume
         ON sessions(status, resume_until);
       CREATE INDEX IF NOT EXISTS tracks_session_status
@@ -2327,8 +2335,49 @@ export class Store {
         .query("DELETE FROM jellyfin_servers WHERE user_id = ?")
         .run(userId);
       this.db.query("DELETE FROM user_notices WHERE user_id = ?").run(userId);
+      this.db.query("DELETE FROM wrapped_pages WHERE user_id = ?").run(userId);
       if (!mixesAdded) this.setHuddleMixSources(userId, { added: false });
     })();
+  }
+
+  wrappedPage(userId: string, year: number) {
+    const row = this.db
+      .query<{ slug: string; generated_at: number }, [string, number]>(
+        "SELECT slug, generated_at FROM wrapped_pages WHERE user_id = ? AND year = ?",
+      )
+      .get(userId, year);
+    return row ? { slug: row.slug, generatedAt: row.generated_at } : undefined;
+  }
+
+  wrappedPagesForUser(userId: string) {
+    return this.db
+      .query<{ year: number; slug: string }, [string]>(
+        "SELECT year, slug FROM wrapped_pages WHERE user_id = ?",
+      )
+      .all(userId);
+  }
+
+  saveWrappedPage(
+    userId: string,
+    year: number,
+    slug: string,
+    generatedAt = Date.now(),
+  ) {
+    this.db
+      .query(
+        `INSERT INTO wrapped_pages (user_id, year, slug, generated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id, year) DO UPDATE SET
+          slug = excluded.slug,
+          generated_at = excluded.generated_at`,
+      )
+      .run(userId, year, slug, generatedAt);
+  }
+
+  deleteWrappedPages(userId: string) {
+    return this.db
+      .query("DELETE FROM wrapped_pages WHERE user_id = ?")
+      .run(userId).changes;
   }
 
   /** Whether a user has been shown a one-off notice. */

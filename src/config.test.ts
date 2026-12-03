@@ -4,6 +4,7 @@ import {
   parseRolePermissions,
   parseVideoLimits,
   parseWholeNumber,
+  parseWrappedConfig,
 } from "./config.ts";
 
 test("parses comma and whitespace separated IDs", () => {
@@ -112,4 +113,37 @@ test("video limits default to an hour at 720p30 and keep their bounds", () => {
   expect(
     parseVideoLimits({ VIDEO_MAX_HEIGHT: "4320", VIDEO_MAX_FPS: "60" }),
   ).toMatchObject({ maxHeight: 720, maxFps: 30 });
+});
+
+test("wrapped is off unless WRAPPED=true and requires public URL and R2 settings", () => {
+  expect(parseWrappedConfig({})).toBeUndefined();
+  expect(parseWrappedConfig({ WRAPPED: "false" })).toBeUndefined();
+  expect(() => parseWrappedConfig({ WRAPPED: "true" })).toThrow(
+    "Missing WRAPPED_PUBLIC_URL",
+  );
+  const valid = {
+    WRAPPED: "true",
+    WRAPPED_PUBLIC_URL: "https://wrapped.example.com///",
+    WRAPPED_R2_ENDPOINT: "https://account.r2.cloudflarestorage.com/",
+    WRAPPED_R2_BUCKET: "huddlefm-wrapped",
+    WRAPPED_R2_ACCESS_KEY_ID: "key-id",
+    WRAPPED_R2_SECRET_ACCESS_KEY: "secret-key",
+  };
+  expect(parseWrappedConfig(valid, new Date(Date.UTC(2026, 11, 3)))).toEqual({
+    year: 2026,
+    publicUrl: "https://wrapped.example.com",
+    endpoint: "https://account.r2.cloudflarestorage.com",
+    bucket: "huddlefm-wrapped",
+    accessKeyId: "key-id",
+    secretAccessKey: "secret-key",
+  });
+  expect(parseWrappedConfig({ ...valid, WRAPPED_YEAR: "2025" })).toMatchObject({
+    year: 2025,
+  });
+  expect(() =>
+    parseWrappedConfig({ ...valid, WRAPPED_PUBLIC_URL: "not-a-url" }),
+  ).toThrow("WRAPPED_PUBLIC_URL must be an http or https URL");
+  expect(() =>
+    parseWrappedConfig({ ...valid, WRAPPED_R2_BUCKET: "   " }),
+  ).toThrow("Missing WRAPPED_R2_BUCKET");
 });

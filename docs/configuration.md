@@ -71,6 +71,22 @@ Every option HuddleFM reads from `.env`. Only the Slack credentials are required
 | `VIDEO_CACHE_LIMIT_BYTES`      | `5000000000` | Disk kept for prepared videos under `data/cache/video`, apart from the song cache; `0` disables and clears it |
 | `JELLYFIN_ENABLED`             | `true`       | Lets users link their own Jellyfin servers; `false` turns it off                                              |
 
+## Wrapped
+
+Set `WRAPPED=true` to show a Wrapped card on active huddle players so listeners can generate their own year-in-review story, hosted on Cloudflare R2 (or any S3-compatible bucket) under a random per-user slug. Clicking the button again returns the same link right away and refreshes it in place after 24 hours. Deleting all user data removes the hosted page too.
+
+| Variable                       | Default      | Purpose                                                                |
+| ------------------------------ | ------------ | ---------------------------------------------------------------------- |
+| `WRAPPED`                      | `false`      | `true` enables Wrapped on active players and lets users generate it    |
+| `WRAPPED_PUBLIC_URL`           | required\*   | Public base URL for the bucket (e.g. `https://wrapped.example.com`)    |
+| `WRAPPED_R2_ENDPOINT`          | required\*   | S3 API endpoint (e.g. `https://<account-id>.r2.cloudflarestorage.com`) |
+| `WRAPPED_R2_BUCKET`            | required\*   | Bucket name                                                            |
+| `WRAPPED_R2_ACCESS_KEY_ID`     | required\*   | Bucket read/write access key ID                                        |
+| `WRAPPED_R2_SECRET_ACCESS_KEY` | required\*   | Corresponding secret access key                                        |
+| `WRAPPED_YEAR`                 | current year | Pins the year label and data window (e.g. `2026`)                      |
+
+\*Required when `WRAPPED=true`.
+
 ## Runtime and logging
 
 | Variable         | Default                    | Purpose                                                              |
