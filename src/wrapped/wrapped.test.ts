@@ -324,6 +324,36 @@ test("finds a person's longest song among the ones they queued", () => {
   });
 });
 
+test("ignores songs that were queued but never played", () => {
+  const src = sources();
+  src.db.run(
+    "insert into tracks values ('t5', ?, 'Overture', 'Chris Roe', 400, 0, 0, null, ?)",
+    [ALICE, SEP_2026_MS],
+  );
+  // A whole album queued and cleared straight away, before any of it played.
+  for (let minute = 2; minute <= 4; minute++) {
+    const event = parseAuditLine(
+      JSON.stringify({
+        time: new Date(Date.UTC(2026, 8, 1, 10, minute)).toISOString(),
+        event: "track.added",
+        actor: { id: ALICE, name: "alice" },
+        sessionId: "s1",
+        trackId: `t5-${minute}`,
+        title: "Overture",
+        artist: "Chris Roe",
+        requesterId: ALICE,
+        origin: "manual",
+      }),
+    );
+    if (event) src.audit.push(event);
+  }
+  const alice = new WrappedStats(src).forUser(ALICE);
+  expect(alice.totals.added).toBe(2);
+  expect(alice.topArtists.map((a) => a.name)).toEqual(["Bicep"]);
+  expect(alice.topSongs.map((s) => s.title)).toEqual(["Glue"]);
+  expect(alice.records.longestSong?.title).toBe("Glue");
+});
+
 test("splits artist credits", () => {
   expect(artistsOf("Bicep & Clara La San")).toEqual(["Bicep", "Clara La San"]);
   expect(artistsOf("Flume feat. MAY-A")).toEqual(["Flume", "MAY-A"]);
