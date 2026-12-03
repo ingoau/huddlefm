@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { Analytics } from "./analytics.ts";
 import { AuditLog } from "./audit-log.ts";
 import {
+  RecentHuddleLeaves,
   USER_IN_ANOTHER_HUDDLE_REASON,
   findUserHuddleConflict,
+  joinRefusedMessage,
   recordJoinRefused,
   reserveUserHuddleJoin,
   sameHuddle,
@@ -270,6 +272,126 @@ test("reserveUserHuddleJoin serializes concurrent starts after a stale session c
     ok: false,
     conflict: { state: "joining", channelId: "C2", callId: "R2" },
   });
+});
+
+test("reserveUserHuddleJoin retries once after a short delay when a recent leave or overtaken reconcile may be lagging", async () => {
+  const s1 = session("S1", "C1", "R1", ["UBOT", "U1"]);
+  const leaves = new RecentHuddleLeaves(10_000);
+  leaves.record("R1", "U1", 1_000);
+  let reconcileCalls = 0;
+  const slept: number[] = [];
+
+  const result = await reserveUserHuddleJoin({
+    userId: "U1",
+    botUserId: "UBOT",
+    target: { channelId: "C2", callId: "R2" },
+    activeSessions: () => [s1],
+    inFlightJoins: () => [],
+    reconcileSession: async () => {
+      reconcileCalls++;
+      // Slack's participant list lags on the first fetch and drops U1 on the second.
+      if (reconcileCalls === 2) s1.participants.delete("U1");
+    },
+    shouldRetryReconcile: (conflict, res) =>
+      Boolean(res?.overtaken) || leaves.has(conflict.callId, "U1", 2_000),
+    retryDelayMs: 250,
+    sleep: async (ms) => {
+      slept.push(ms);
+    },
+    reserve: () => "reserved",
+  });
+
+  expect(reconcileCalls).toBe(2);
+  expect(slept).toEqual([250]);
+  expect(result).toEqual({ ok: true, value: "reserved" });
+});
+
+test("reserveUserHuddleJoin retries on an overtaken reconcile and still refuses if the user remains", async () => {
+  const s1 = session("S1", "C1", "R1", ["UBOT", "U1"]);
+  let reconcileCalls = 0;
+  const slept: number[] = [];
+
+  const result = await reserveUserHuddleJoin({
+    userId: "U1",
+    botUserId: "UBOT",
+    target: { channelId: "C2", callId: "R2" },
+    activeSessions: () => [s1],
+    inFlightJoins: () => [],
+    reconcileSession: async () => {
+      reconcileCalls++;
+      return { overtaken: reconcileCalls === 1 };
+    },
+    shouldRetryReconcile: (_conflict, res) => Boolean(res?.overtaken),
+    retryDelayMs: 100,
+    sleep: async (ms) => {
+      slept.push(ms);
+    },
+    reserve: () => "reserved",
+  });
+
+  expect(reconcileCalls).toBe(2);
+  expect(slept).toEqual([100]);
+  expect(result).toEqual({
+    ok: false,
+    conflict: {
+      state: "active",
+      channelId: "C1",
+      callId: "R1",
+      sessionId: "S1",
+    },
+  });
+});
+
+test("reserveUserHuddleJoin skips retry sleep when the first reconcile already cleared the user", async () => {
+  const s1 = session("S1", "C1", "R1", ["UBOT", "U1"]);
+  let reconcileCalls = 0;
+  const slept: number[] = [];
+
+  const result = await reserveUserHuddleJoin({
+    userId: "U1",
+    botUserId: "UBOT",
+    target: { channelId: "C2", callId: "R2" },
+    activeSessions: () => [s1],
+    inFlightJoins: () => [],
+    reconcileSession: async () => {
+      reconcileCalls++;
+      s1.participants.delete("U1");
+    },
+    shouldRetryReconcile: () => true,
+    sleep: async (ms) => {
+      slept.push(ms);
+    },
+    reserve: () => "reserved",
+  });
+
+  expect(reconcileCalls).toBe(1);
+  expect(slept).toEqual([]);
+  expect(result).toEqual({ ok: true, value: "reserved" });
+});
+
+test("RecentHuddleLeaves expires old entries and clears on rejoin or call end", () => {
+  const leaves = new RecentHuddleLeaves(5_000);
+  leaves.record("R1", "U1", 1_000);
+  leaves.record("R1", "U2", 1_000);
+  leaves.record("R2", "U1", 1_000);
+
+  expect(leaves.has("R1", "U1", 5_999)).toBe(true);
+  expect(leaves.has("R1", "U1", 6_000)).toBe(false);
+
+  leaves.clearUser("R1", "U2");
+  expect(leaves.has("R1", "U2", 2_000)).toBe(false);
+
+  leaves.clearCall("R2");
+  expect(leaves.has("R2", "U1", 2_000)).toBe(false);
+  expect(leaves.has(undefined, "U1", 2_000)).toBe(false);
+});
+
+test("joinRefusedMessage tailors copy for auto-join and manual restore", () => {
+  expect(joinRefusedMessage("auto_join")).toContain("auto-join");
+  expect(joinRefusedMessage("manual_restore")).toContain("restoring");
+  expect(joinRefusedMessage("invite")).toContain("starting another session");
+  expect(joinRefusedMessage("mention")).toBe(joinRefusedMessage("invite"));
+  expect(joinRefusedMessage("local_api")).toBe(joinRefusedMessage("invite"));
 });
 
 test("recordJoinRefused writes to the audit log, PostHog analytics, and logger", async () => {

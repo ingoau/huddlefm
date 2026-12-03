@@ -5,8 +5,16 @@ export type JoinSource =
 
 export const USER_IN_ANOTHER_HUDDLE_REASON = "user_in_another_huddle" as const;
 
-export const userInAnotherHuddleMessage =
-  "You’re already in a huddle with HuddleFM. Leave that huddle first before starting another session.";
+export const defaultLeaveRecheckDelayMs = 1_500;
+export const defaultRecentLeaveWindowMs = 10_000;
+
+export function joinRefusedMessage(source: JoinSource) {
+  if (source === "auto_join")
+    return "I didn’t auto-join this huddle because you’re already in another huddle with HuddleFM.";
+  if (source === "manual_restore")
+    return "You’re already in a huddle with HuddleFM. Leave that huddle first before restoring another session.";
+  return "You’re already in a huddle with HuddleFM. Leave that huddle first before starting another session.";
+}
 
 export type HuddleTarget = {
   channelId: string;
@@ -33,6 +41,55 @@ export type HuddleConflict = {
   callId?: string;
   sessionId?: string;
 };
+
+/**
+ * Remembers recent `MemberLeft` events per `(callId, userId)` for a short
+ * window so a conflict check can tell when Slack's participant list may simply
+ * be lagging behind a leave that just happened.
+ */
+export class RecentHuddleLeaves {
+  private readonly entries = new Map<string, number>();
+
+  constructor(private readonly windowMs = defaultRecentLeaveWindowMs) {}
+
+  private key(callId: string, userId: string) {
+    return `${callId}\0${userId}`;
+  }
+
+  private prune(now: number) {
+    for (const [key, recordedAt] of this.entries) {
+      if (now - recordedAt >= this.windowMs) this.entries.delete(key);
+    }
+  }
+
+  record(callId: string, userId: string, now = Date.now()) {
+    this.prune(now);
+    this.entries.set(this.key(callId, userId), now);
+  }
+
+  has(callId: string | undefined, userId: string, now = Date.now()) {
+    if (!callId) return false;
+    const key = this.key(callId, userId);
+    const recordedAt = this.entries.get(key);
+    if (recordedAt === undefined) return false;
+    if (now - recordedAt >= this.windowMs) {
+      this.entries.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  clearUser(callId: string, userId: string) {
+    this.entries.delete(this.key(callId, userId));
+  }
+
+  clearCall(callId: string) {
+    const prefix = `${callId}\0`;
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(prefix)) this.entries.delete(key);
+    }
+  }
+}
 
 /** Whether two huddle targets refer to the same channel or call. */
 export function sameHuddle(a: HuddleTarget, b: HuddleTarget) {
@@ -86,9 +143,11 @@ export function findUserHuddleConflict(options: {
  * check so two concurrent starts from the same user cannot both slip through.
  *
  * When local state shows a conflict with an active session, that session's
- * participants are reconciled against Slack once before refusing so someone
- * who just left the other huddle (or whose leave event was dropped) isn't
- * falsely blocked.
+ * participants are reconciled against Slack before refusing so someone who
+ * just left the other huddle (or whose leave event was dropped) isn't falsely
+ * blocked. If `shouldRetryReconcile` returns true (e.g. a recent leave event
+ * was seen or the reconcile snapshot was overtaken by a concurrent join), it
+ * retries once after `retryDelayMs` while still keeping the check bounded.
  */
 export async function reserveUserHuddleJoin<T>(options: {
   userId: string;
@@ -96,7 +155,15 @@ export async function reserveUserHuddleJoin<T>(options: {
   target: HuddleTarget;
   activeSessions: () => Iterable<ActiveSessionSnapshot>;
   inFlightJoins: () => Iterable<InFlightJoin>;
-  reconcileSession: (sessionId: string) => Promise<void>;
+  reconcileSession: (
+    sessionId: string,
+  ) => Promise<{ overtaken?: boolean } | void>;
+  shouldRetryReconcile?: (
+    conflict: HuddleConflict,
+    result: { overtaken?: boolean } | void,
+  ) => boolean;
+  retryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   reserve: () => T;
 }): Promise<{ ok: true; value: T } | { ok: false; conflict: HuddleConflict }> {
   const reconciled = new Set<string>();
@@ -116,7 +183,25 @@ export async function reserveUserHuddleJoin<T>(options: {
     )
       return { ok: false, conflict };
     reconciled.add(conflict.sessionId);
-    await options.reconcileSession(conflict.sessionId);
+    const result = await options.reconcileSession(conflict.sessionId);
+    if (options.shouldRetryReconcile?.(conflict, result)) {
+      const stillConflicting = findUserHuddleConflict({
+        userId: options.userId,
+        botUserId: options.botUserId,
+        target: options.target,
+        activeSessions: options.activeSessions(),
+        inFlightJoins: options.inFlightJoins(),
+      });
+      if (
+        stillConflicting?.state === "active" &&
+        stillConflicting.sessionId === conflict.sessionId
+      ) {
+        await (options.sleep ?? Bun.sleep)(
+          options.retryDelayMs ?? defaultLeaveRecheckDelayMs,
+        );
+        await options.reconcileSession(conflict.sessionId);
+      }
+    }
   }
 }
 
