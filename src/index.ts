@@ -52,6 +52,17 @@ import {
   type MediaMessage,
 } from "./native-media/session.ts";
 import { ScrobbleDispatcher } from "./scrobbling.ts";
+import {
+  RecentHuddleLeaves,
+  USER_IN_ANOTHER_HUDDLE_REASON,
+  findUserHuddleConflict,
+  joinRefusedMessage,
+  recordJoinRefused,
+  reserveUserHuddleJoin,
+  type ActiveSessionSnapshot,
+  type InFlightJoin,
+  type JoinSource,
+} from "./session-limits.ts";
 import { SlackAppAdapter, type Interaction } from "./slack-app.ts";
 import {
   SlackHuddleAdapter,
@@ -310,6 +321,8 @@ const channelManagers = new ChannelManagers(
 const runtimes = new Map<string, Runtime>();
 const joiningChannels = new Set<string>();
 const joiningCalls = new Set<string>();
+const inFlightJoins = new Set<InFlightJoin>();
+const recentLeaves = new RecentHuddleLeaves();
 const pendingRestores = new Map<string, SavedSession>();
 const restoreFailures = new Map<string, number>();
 const maxRestoreAttempts = 4;
@@ -336,7 +349,7 @@ let canvasDelay: ReturnType<typeof setTimeout> | undefined;
 // minute, and one that changes nothing isn't sent.
 const canvasDelayMs = 60_000;
 let canvasSent: string | undefined;
-const reconcilingSessions = new Set<string>();
+const reconcilingSessions = new Map<string, Promise<boolean>>();
 const reconcilePendingSessions = new Set<string>();
 let shuttingDown = false;
 
@@ -451,6 +464,22 @@ function activeCoordinators() {
   return [...runtimes.values()].flatMap((runtime) =>
     runtime.coordinator ? [runtime.coordinator] : [],
   );
+}
+
+function activeSessionSnapshots(): ActiveSessionSnapshot[] {
+  return [...runtimes.values()].flatMap((runtime) => {
+    const coordinator = runtime.coordinator;
+    if (!coordinator) return [];
+    return [
+      {
+        sessionId: coordinator.id,
+        channelId: runtime.sourceChannelId,
+        callId: runtime.callId,
+        active: coordinator.isActive(),
+        hasParticipant: (userId) => coordinator.hasParticipant(userId),
+      },
+    ];
+  });
 }
 
 // A person writing to the bot is answered, at most this often, with what the
@@ -695,6 +724,7 @@ async function attachHosted(channelId: string, hostedSession: HostedSession) {
 }
 
 async function discardRuntime(runtime: Runtime) {
+  recentLeaves.clearCall(runtime.callId);
   await runtime.media.close();
   runtimes.delete(runtime.bootstrap.sessionId);
 }
@@ -827,41 +857,51 @@ async function reconcileSessionParticipants(
 }
 
 // Sessions reconcile independently: one huddle whose Slack call is slow, or
-// whose queue is busy, must never hold up or silence the others.
-async function reconcileParticipants(runtime: Runtime) {
+// whose queue is busy, must never hold up or silence the others. Returns true
+// when the latest pass's snapshot was overtaken by a member event and dropped.
+function reconcileParticipants(runtime: Runtime): Promise<boolean> {
   const coordinator = runtime.coordinator;
-  if (!coordinator || shuttingDown) return;
-  if (reconcilingSessions.has(coordinator.id)) {
+  if (!coordinator || shuttingDown) return Promise.resolve(false);
+  const existing = reconcilingSessions.get(coordinator.id);
+  if (existing) {
     // The pass already running picks this request up when it finishes.
     reconcilePendingSessions.add(coordinator.id);
-    return;
+    return existing;
   }
-  reconcilingSessions.add(coordinator.id);
-  try {
-    do {
+  const run = (async () => {
+    let overtaken = false;
+    try {
+      do {
+        reconcilePendingSessions.delete(coordinator.id);
+        overtaken = false;
+        try {
+          // Check again shortly rather than leave a missed leave to the next
+          // timer. Not at once: Slack's list may not show a join that just
+          // overtook the snapshot, and would evict them.
+          if (await reconcileSessionParticipants(coordinator, runtime.callId)) {
+            overtaken = true;
+            recheckParticipants(runtime);
+          }
+        } catch (error) {
+          log.warn(
+            {
+              event: "participants_reconcile_failed",
+              sessionId: coordinator.id,
+              callId: runtime.callId,
+              err: error,
+            },
+            "Could not reconcile huddle participants",
+          );
+        }
+      } while (reconcilePendingSessions.has(coordinator.id) && !shuttingDown);
+      return overtaken;
+    } finally {
+      reconcilingSessions.delete(coordinator.id);
       reconcilePendingSessions.delete(coordinator.id);
-      try {
-        // Check again shortly rather than leave a missed leave to the next
-        // timer. Not at once: Slack's list may not show a join that just
-        // overtook the snapshot, and would evict them.
-        if (await reconcileSessionParticipants(coordinator, runtime.callId))
-          recheckParticipants(runtime);
-      } catch (error) {
-        log.warn(
-          {
-            event: "participants_reconcile_failed",
-            sessionId: coordinator.id,
-            callId: runtime.callId,
-            err: error,
-          },
-          "Could not reconcile huddle participants",
-        );
-      }
-    } while (reconcilePendingSessions.has(coordinator.id) && !shuttingDown);
-  } finally {
-    reconcilingSessions.delete(coordinator.id);
-    reconcilePendingSessions.delete(coordinator.id);
-  }
+    }
+  })();
+  reconcilingSessions.set(coordinator.id, run);
+  return run;
 }
 
 // Slack sends a leave for each connection, so someone in the huddle on two
@@ -937,50 +977,169 @@ async function joinsSettled(channelId: string, callId?: string) {
     await Bun.sleep(500);
 }
 
+type JoinHuddleOptions = {
+  callId?: string;
+  inviteFreeWilly?: Record<string, unknown>;
+  restored?: SavedSession;
+  resumeActorId?: string;
+  autoJoined?: boolean;
+  // Media for the restored session that played on, attached to again.
+  reattach?: { runtime: Runtime; participantIds: string[] };
+  source?: JoinSource;
+};
+
 async function joinHuddle(
   channelId: string,
   inviterUserId: string,
-  callId?: string,
-  inviteFreeWilly?: Record<string, unknown>,
-  restored?: SavedSession,
-  resumeActorId?: string,
-  autoJoined = false,
-  // Media for the restored session that played on, attached to again.
-  reattach?: { runtime: Runtime; participantIds: string[] },
+  options: JoinHuddleOptions = {},
 ) {
+  const {
+    callId,
+    inviteFreeWilly,
+    restored,
+    resumeActorId,
+    autoJoined = false,
+    reattach,
+    source,
+  } = options;
   if (shuttingDown) throw new Error("HuddleFM is shutting down");
   if (huddleTaken(channelId, callId))
     throw new HuddleTakenError(
       "HuddleFM is already joining or active in this huddle",
     );
-  if (!restored) scrobbling.syncAnalyticsUser(inviterUserId);
-  else if (resumeActorId) scrobbling.syncAnalyticsUser(resumeActorId);
+  const isSystemRestore = Boolean(restored && !resumeActorId);
+  const actorUserId = resumeActorId ?? inviterUserId;
+  const reserveJoin = () => {
+    if (shuttingDown) throw new Error("HuddleFM is shutting down");
+    if (huddleTaken(channelId, callId))
+      throw new HuddleTakenError(
+        "HuddleFM is already joining or active in this huddle",
+      );
+    joiningChannels.add(channelId);
+    if (callId) joiningCalls.add(callId);
+    const entry: InFlightJoin = {
+      channelId,
+      callId,
+      userIds: new Set(
+        isSystemRestore || actorUserId === botUserId ? [] : [actorUserId],
+      ),
+    };
+    inFlightJoins.add(entry);
+    return entry;
+  };
+  let inFlight: InFlightJoin;
+  if (!isSystemRestore) {
+    const reservation = await reserveUserHuddleJoin({
+      userId: actorUserId,
+      botUserId,
+      target: { channelId, callId },
+      activeSessions: activeSessionSnapshots,
+      inFlightJoins: () => inFlightJoins,
+      reconcileSession: async (sessionId) => {
+        const runtime = [...runtimes.values()].find(
+          (entry) => entry.coordinator?.id === sessionId,
+        );
+        if (!runtime) return;
+        return { overtaken: await reconcileParticipants(runtime) };
+      },
+      shouldRetryReconcile: (conflict, result) =>
+        !shuttingDown &&
+        (Boolean(result?.overtaken) ||
+          recentLeaves.has(conflict.callId, actorUserId)),
+      reserve: reserveJoin,
+    });
+    if (!reservation.ok) {
+      if (shuttingDown) throw new Error("HuddleFM is shutting down");
+      if (huddleTaken(channelId, callId))
+        throw new HuddleTakenError(
+          "HuddleFM is already joining or active in this huddle",
+        );
+      const joinSource = source ?? (autoJoined ? "auto_join" : "invite");
+      recordJoinRefused({
+        audit,
+        log,
+        userId: actorUserId,
+        source: joinSource,
+        target: { channelId, callId },
+        conflict: reservation.conflict,
+        restoredSessionId: restored?.id,
+      });
+      if (callId && inviteFreeWilly && !huddleTaken(channelId, callId))
+        await slackHuddle.decline(channelId, callId).catch((error) =>
+          log.warn(
+            {
+              event: "invite_decline_failed",
+              channelId,
+              err: error,
+            },
+            "Could not decline a huddle invitation",
+          ),
+        );
+      if (joinSource === "invite")
+        await slackApp
+          .dm(actorUserId, joinRefusedMessage("invite"))
+          .catch((error) =>
+            log.warn(
+              {
+                event: "join_refused_dm_failed",
+                channelId,
+                userId: actorUserId,
+                err: error,
+              },
+              "Could not DM user about refused huddle invitation",
+            ),
+          );
+      return {
+        refused: true as const,
+        reason: USER_IN_ANOTHER_HUDDLE_REASON,
+        conflict: reservation.conflict,
+      };
+    }
+    inFlight = reservation.value;
+  } else {
+    inFlight = reserveJoin();
+  }
   const startedAt = Date.now();
-  log.info(
-    {
-      event: "huddle_join_started",
-      channelId,
-      callId,
-      inviterUserId,
-      restoredSessionId: restored?.id,
-    },
-    restored ? "Restoring huddle session" : "Joining huddle",
-  );
-  captureAnalytics("huddle.join_started", {
-    distinctId: inviterUserId,
-    sessionId: restored?.id,
-    properties: {
-      channelId,
-      callId,
-      restored: Boolean(restored),
-    },
-  });
-  joiningChannels.add(channelId);
-  if (callId) joiningCalls.add(callId);
   let runtime: Runtime | undefined;
   let companionChannelId: string | undefined;
   let preparedParticipantIds = [inviterUserId];
   try {
+    if (autoJoined) {
+      log.info(
+        {
+          event: "huddle_auto_join",
+          channelId,
+          callId,
+          inviterUserId,
+        },
+        "Joining a new huddle in an auto join channel",
+      );
+      captureAnalytics("huddle.auto_joined", {
+        distinctId: inviterUserId,
+        properties: { channelId, callId },
+      });
+    }
+    if (!restored) scrobbling.syncAnalyticsUser(inviterUserId);
+    else if (resumeActorId) scrobbling.syncAnalyticsUser(resumeActorId);
+    log.info(
+      {
+        event: "huddle_join_started",
+        channelId,
+        callId,
+        inviterUserId,
+        restoredSessionId: restored?.id,
+      },
+      restored ? "Restoring huddle session" : "Joining huddle",
+    );
+    captureAnalytics("huddle.join_started", {
+      distinctId: inviterUserId,
+      sessionId: restored?.id,
+      properties: {
+        channelId,
+        callId,
+        restored: Boolean(restored),
+      },
+    });
     try {
       companionChannelId = await companions.prepare(
         channelId,
@@ -1026,6 +1185,10 @@ async function joinHuddle(
       preparedParticipantIds = [inviterUserId, ...joined.participantIds].filter(
         (userId) => !config.excludedUserIds.has(userId),
       );
+      inFlight.callId = joined.huddleCallId;
+      for (const userId of joined.participantIds)
+        if (userId !== botUserId && !config.excludedUserIds.has(userId))
+          inFlight.userIds.add(userId);
       if (companionChannelId) {
         await companions.activate(companionChannelId, preparedParticipantIds);
         joined.uiChannelId = companionChannelId;
@@ -1053,6 +1216,10 @@ async function joinHuddle(
       preparedParticipantIds = [inviterUserId, ...joined.participantIds].filter(
         (userId) => !config.excludedUserIds.has(userId),
       );
+      inFlight.callId = joined.huddleCallId;
+      for (const userId of joined.participantIds)
+        if (userId !== botUserId && !config.excludedUserIds.has(userId))
+          inFlight.userIds.add(userId);
       if (companionChannelId) {
         await companions.activate(companionChannelId, preparedParticipantIds);
         joined.uiChannelId = companionChannelId;
@@ -1158,6 +1325,7 @@ async function joinHuddle(
       jellyfin,
       wrappedCleanup,
     ));
+    inFlightJoins.delete(inFlight);
     coordinator.autoJoined = autoJoined;
     coordinator.rejoinHuddle = huddleRejoiner(coordinator.id);
     runtime.media.tag({ owner: coordinator.id });
@@ -1272,6 +1440,7 @@ async function joinHuddle(
   } finally {
     joiningChannels.delete(channelId);
     if (callId) joiningCalls.delete(callId);
+    inFlightJoins.delete(inFlight);
   }
 }
 
@@ -1343,13 +1512,10 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
       // Tracked as a restore, so shutdown waits for it before it suspends
       // the sessions, this one among them once it has resumed.
       restoring.add(sessionId);
-      const task = joinHuddle(
-        channelId,
-        saved.hostId ?? saved.creatorId,
-        room.callId,
-        undefined,
-        saved,
-      ).then((result) => {
+      const task = joinHuddle(channelId, saved.hostId ?? saved.creatorId, {
+        callId: room.callId,
+        restored: saved,
+      }).then((result) => {
         if ("declined" in result)
           throw new Error("Could not prepare the session's controls channel");
       });
@@ -1452,14 +1618,13 @@ async function restoreSession(boot: SavedSession) {
     const result = await joinHuddle(
       saved.sourceChannelId ?? saved.channelId,
       saved.hostId ?? saved.creatorId,
-      room.callId,
-      undefined,
-      saved,
-      undefined,
-      false,
-      reattached
-        ? { runtime: reattached, participantIds: room.participantIds }
-        : undefined,
+      {
+        callId: room.callId,
+        restored: saved,
+        reattach: reattached
+          ? { runtime: reattached, participantIds: room.participantIds }
+          : undefined,
+      },
     );
     // Counted as a failed attempt, so retrying or giving up ends it properly.
     if ("declined" in result)
@@ -1845,14 +2010,20 @@ async function restoreEndedSession(interaction: Interaction) {
       await notify("Join the huddle first, then I can restore that session.");
       return;
     }
-    await joinHuddle(
+    const result = await joinHuddle(
       session.sourceChannelId ?? session.channelId,
       interaction.userId,
-      room.callId,
-      undefined,
-      session,
-      interaction.userId,
+      {
+        callId: room.callId,
+        restored: session,
+        resumeActorId: interaction.userId,
+        source: "manual_restore",
+      },
     );
+    if ("refused" in result) {
+      await notify(joinRefusedMessage("manual_restore"));
+      return;
+    }
     clearTimeout(endCleanupTimers.get(session.id));
     endCleanupTimers.delete(session.id);
     log.info(
@@ -1995,7 +2166,14 @@ async function joinMentionedHuddle(
     );
     return false;
   }
-  await joinHuddle(event.channelId, event.userId, room.callId);
+  const result = await joinHuddle(event.channelId, event.userId, {
+    callId: room.callId,
+    source: "mention",
+  });
+  if ("refused" in result) {
+    await notify(joinRefusedMessage("mention"));
+    return false;
+  }
   return true;
 }
 
@@ -2017,13 +2195,17 @@ async function autoJoinHuddle(
     )
   )
     return;
-  const inviterUserId = [event.creatorUserId, ...event.participantIds].find(
-    (userId): userId is string =>
-      Boolean(userId) &&
-      userId !== botUserId &&
-      !config.excludedUserIds.has(userId!),
-  );
-  if (!inviterUserId) return;
+  const candidates = [
+    ...new Set(
+      [event.creatorUserId, ...event.participantIds].filter(
+        (userId): userId is string =>
+          Boolean(userId) &&
+          userId !== botUserId &&
+          !config.excludedUserIds.has(userId!),
+      ),
+    ),
+  ];
+  if (!candidates.length) return;
   // Joining a channel with no huddle in it would start one, so a huddle that
   // ended as soon as it began is left alone.
   const room = await slackHuddle.activeHuddleRoom(
@@ -2031,28 +2213,41 @@ async function autoJoinHuddle(
     event.threadTs,
   );
   if (room?.callId !== event.callId) return;
-  log.info(
-    {
-      event: "huddle_auto_join",
-      channelId: event.channelId,
-      callId: event.callId,
-      inviterUserId,
-    },
-    "Joining a new huddle in an auto join channel",
-  );
-  captureAnalytics("huddle.auto_joined", {
-    distinctId: inviterUserId,
-    properties: { channelId: event.channelId, callId: event.callId },
+  for (const userId of room.participantIds) {
+    if (
+      userId &&
+      userId !== botUserId &&
+      !config.excludedUserIds.has(userId) &&
+      !candidates.includes(userId)
+    )
+      candidates.push(userId);
+  }
+  // If another participant in this huddle isn't already in a different
+  // HuddleFM huddle, let auto-join start with them instead of blocking the
+  // whole huddle on one conflicted starter.
+  const inviterUserId =
+    candidates.find(
+      (userId) =>
+        !findUserHuddleConflict({
+          userId,
+          botUserId,
+          target: { channelId: event.channelId, callId: event.callId },
+          activeSessions: activeSessionSnapshots(),
+          inFlightJoins,
+        }),
+    ) ?? candidates[0]!;
+  const result = await joinHuddle(event.channelId, inviterUserId, {
+    callId: event.callId,
+    autoJoined: true,
+    source: "auto_join",
   });
-  await joinHuddle(
-    event.channelId,
-    inviterUserId,
-    event.callId,
-    undefined,
-    undefined,
-    undefined,
-    true,
-  );
+  if ("refused" in result) {
+    const notice = joinRefusedMessage("auto_join");
+    await slackApp
+      .ephemeral(event.channelId, inviterUserId, notice, event.threadTs)
+      .catch(() => slackApp.dm(inviterUserId, notice))
+      .catch(() => {});
+  }
 }
 
 /** The audio, stream and artwork routes the media processes fetch. */
@@ -2138,9 +2333,22 @@ const server = Bun.serve({
             { event: "local_join_requested", channelId, inviterUserId },
             "Local control requested huddle join",
           );
+          const result = await joinHuddle(channelId, inviterUserId, {
+            source: "local_api",
+          });
+          if ("refused" in result)
+            return Response.json(
+              {
+                ok: false,
+                refused: true,
+                reason: result.reason,
+                error: joinRefusedMessage("local_api"),
+              },
+              { status: 409 },
+            );
           return Response.json({
             ok: true,
-            ...(await joinHuddle(channelId, inviterUserId)),
+            ...result,
           });
         } catch (error) {
           log.error(
@@ -2431,12 +2639,11 @@ await slackHuddle.start((event) => {
       distinctId: event.inviterUserId,
       properties: { channelId: event.channelId, callId: event.callId },
     });
-    void joinHuddle(
-      event.channelId,
-      event.inviterUserId,
-      event.callId,
-      event.freeWilly,
-    ).catch(() => {});
+    void joinHuddle(event.channelId, event.inviterUserId, {
+      callId: event.callId,
+      inviteFreeWilly: event.freeWilly,
+      source: "invite",
+    }).catch(() => {});
     return;
   }
   if (event.type === "HuddleStarted") {
@@ -2633,6 +2840,7 @@ await slackHuddle.start((event) => {
     return;
   }
   if (event.type === "MemberJoined") {
+    recentLeaves.clearUser(runtime.callId, event.userId);
     runtime.coordinator.memberJoined(event.userId);
     store.addSessionParticipant(runtime.coordinator.id, event.userId);
     if (runtime.coordinator.room.companionChannelId)
@@ -2641,7 +2849,10 @@ await slackHuddle.start((event) => {
         event.userId,
       );
   }
-  if (event.type === "MemberLeft") verifyLeave(runtime);
+  if (event.type === "MemberLeft") {
+    recentLeaves.record(runtime.callId, event.userId);
+    verifyLeave(runtime);
+  }
   if (event.type === "HuddleEnded") void runtime.coordinator.endFromSlack();
 });
 if (config.canvasId) {
