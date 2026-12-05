@@ -234,5 +234,47 @@ test("reports one user-level join/leave across devices and reconnects", async ()
     userId: "UALEX",
     dropped: true,
   });
+
+  // Rejoining after leaving emits joined again; a late external_user_id on an
+  // already-tracked attendee and a stream leaving during resync also stay clean.
+  userChanges.length = 0;
+  tracker.handle(
+    streams(
+      {
+        audio_stream_id: 11,
+        attendee_id: "a3",
+        external_user_id: external("UALEX"),
+      },
+      { audio_stream_id: 12, attendee_id: "a3" },
+      { audio_stream_id: 13, attendee_id: "b1" },
+    ),
+  );
+  // Second stream for the same attendee leaves -> still connected on stream 11.
+  tracker.handle(streams({ audio_stream_id: 12 }));
+  // Late external_user_id arrives for attendee b1.
+  tracker.handle(
+    streams({
+      audio_stream_id: 14,
+      attendee_id: "b1",
+      external_user_id: external("UBOB"),
+    }),
+  );
+  // During a reconnect resync, a stream explicitly leaving before settle emits once.
+  tracker.reset();
+  tracker.handle(
+    streams({
+      audio_stream_id: 20,
+      attendee_id: "a3",
+      external_user_id: external("UALEX"),
+    }),
+  );
+  tracker.handle(streams({ audio_stream_id: 20 }));
+  await Bun.sleep(20);
+  expect(userChanges).toEqual([
+    { change: "joined", userId: "UALEX" },
+    { change: "joined", userId: "UBOB" },
+    { change: "left", userId: "UALEX" },
+    { change: "left", userId: "UBOB", afterReconnect: true },
+  ]);
   tracker.stop();
 });

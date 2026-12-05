@@ -77,7 +77,19 @@ export class AudioPresence {
         this.streams.set(stream.audio_stream_id, attendeeId);
         if (!this.tracked(attendeeId)) continue;
         this.unconfirmed?.delete(attendeeId);
-        if (this.attendees.has(attendeeId)) continue;
+        if (this.attendees.has(attendeeId)) {
+          if (this.attendees.get(attendeeId) === undefined) {
+            const userId = slackUserId(stream.external_user_id);
+            if (userId) {
+              this.attendees.set(attendeeId, userId);
+              if (!this.users.has(userId)) {
+                this.users.add(userId);
+                this.onUserChange?.({ change: "joined", userId });
+              }
+            }
+          }
+          continue;
+        }
         const userId = slackUserId(stream.external_user_id);
         this.attendees.set(attendeeId, userId);
         this.report("joined", attendeeId, userId);
@@ -113,7 +125,9 @@ export class AudioPresence {
    */
   reset() {
     this.streams.clear();
-    this.unconfirmed = new Set(this.attendees.keys());
+    this.unconfirmed = this.attendees.size
+      ? new Set(this.attendees.keys())
+      : undefined;
     this.stop();
   }
 
@@ -153,6 +167,20 @@ export class AudioPresence {
     const userAttendees = userId
       ? [...this.attendees.values()].filter((id) => id === userId).length
       : 0;
+    let userChange: UserPresenceChange | undefined;
+    if (userId) {
+      if (change === "joined" && !this.users.has(userId)) {
+        this.users.add(userId);
+        userChange = { change: "joined", userId };
+      } else if (
+        change === "left" &&
+        userAttendees === 0 &&
+        this.users.has(userId)
+      ) {
+        this.users.delete(userId);
+        userChange = { change: "left", userId, ...extra };
+      }
+    }
     this.onChange({
       change,
       attendeeId,
@@ -160,17 +188,6 @@ export class AudioPresence {
       userAttendees,
       ...extra,
     });
-    if (!userId) return;
-    if (change === "joined" && !this.users.has(userId)) {
-      this.users.add(userId);
-      this.onUserChange?.({ change: "joined", userId });
-    } else if (
-      change === "left" &&
-      userAttendees === 0 &&
-      this.users.has(userId)
-    ) {
-      this.users.delete(userId);
-      this.onUserChange?.({ change: "left", userId, ...extra });
-    }
+    if (userChange) this.onUserChange?.(userChange);
   }
 }

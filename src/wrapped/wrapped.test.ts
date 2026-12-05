@@ -1227,8 +1227,10 @@ test("uses member.joined and member.left intervals when present and falls back f
   const alice = stats.forUser(ALICE)!;
   // Legacy fallback (1.0h) + modern real intervals (1.5h) = 2.5h, not 1.0 + 2.0 = 3.0h.
   expect(alice.totals.huddleHours).toBe(2.5);
-  // Longest huddle uses Alice's real 90m (5400s) in modern, not the full 120m (7200s).
+  // Longest huddle uses Alice's real 90m (5400s) in modern, not the full 120m (7200s),
+  // and counts only the 1 song she actually heard in that session.
   expect(alice.records.longestHuddle?.seconds).toBe(5400);
+  expect(alice.records.longestHuddle?.songs).toBe(1);
   // Alice heard Old Song (5m) + Song One (3m) = 8m; Song Two (while absent) is excluded.
   expect(alice.totals.plays).toBe(2);
   expect(alice.totals.minutes).toBe(8);
@@ -1239,9 +1241,227 @@ test("uses member.joined and member.left intervals when present and falls back f
   // 10m = 0.1667h -> rounds to 0.2h.
   expect(carol.totals.huddleHours).toBe(0.2);
   expect(carol.records.longestHuddle?.seconds).toBe(600);
+  expect(carol.records.longestHuddle?.songs).toBe(1);
   // Carol joined while Song One was paused (2..4m) and heard only the unpaused 4..5m (1m).
   expect(carol.totals.plays).toBe(1);
   expect(carol.totals.minutes).toBe(1);
+
+  db.close();
+});
+
+test("presence intervals handle suspends, orphan leaves, capped tracks, deletions, and year boundaries", () => {
+  const db = new Database(":memory:");
+  db.run(
+    "create table sessions (id text, creator_id text, created_at integer)",
+  );
+  db.run("create table session_participants (session_id text, user_id text)");
+  db.run(
+    "create table tracks (id text, requester_id text, title text, artist text, duration integer, automatic integer, live integer, artwork text, created_at integer)",
+  );
+  db.run(
+    "create table track_plays (session_id text, user_id text, title text, artist text)",
+  );
+
+  const s1Start = Date.UTC(2026, 5, 1, 10, 0); // auto_rejoin + orphan leave + capped unclosed track + zero-presence user
+  const s2Start = Date.UTC(2026, 5, 2, 10, 0); // detached restart keeps presence open across suspend/resume
+  const s3Start = Date.UTC(2025, 11, 31, 23, 30); // crosses midnight into 2026
+
+  db.run(
+    "insert into sessions values ('s1', ?, ?), ('s2', ?, ?), ('s3', ?, ?)",
+    [ALICE, s1Start, ALICE, s2Start, ALICE, s3Start],
+  );
+  // BOB is in session_participants for s1, but never connects audio.
+  db.run("insert into session_participants values ('s1', ?)", [BOB]);
+  db.run(
+    `insert into tracks values
+      ('t-cap', ?, 'Short Song', 'Artist A', 180, 0, 0, null, ?),
+      ('t-ny', ?, 'New Year Track', 'Artist B', 240, 0, 0, null, ?)`,
+    [ALICE, s1Start, ALICE, Date.UTC(2026, 0, 1, 0, 5)],
+  );
+
+  const at = (base: number, minutes: number) =>
+    new Date(base + minutes * 60_000).toISOString();
+  const actor = (id: string) => ({ id, name: id });
+
+  const lines = [
+    // s1: Alice joins 0m, auto_rejoin suspend at 10m (closes Alice & Carol).
+    // On resume at 12m, only Alice rejoins (Carol left during outage).
+    // Duplicate orphan member.left for Carol at 40m must NOT stretch back to 0m.
+    // Unclosed Short Song (duration 180s -> capped 185s) starts at 12m; Carol rejoins at 50m..60m and must NOT hear it.
+    {
+      time: at(s1Start, 0),
+      event: "session.started",
+      actor: actor(ALICE),
+      sessionId: "s1",
+    },
+    {
+      time: at(s1Start, 0),
+      event: "member.joined",
+      actor: actor(ALICE),
+      sessionId: "s1",
+      source: "audio",
+    },
+    {
+      time: at(s1Start, 0),
+      event: "member.joined",
+      actor: actor(CAROL),
+      sessionId: "s1",
+      source: "audio",
+    },
+    {
+      time: at(s1Start, 10),
+      event: "session.suspended",
+      actor: actor("system"),
+      sessionId: "s1",
+      reason: "auto_rejoin",
+      detach: false,
+    },
+    {
+      time: at(s1Start, 12),
+      event: "session.resumed",
+      actor: actor("system"),
+      sessionId: "s1",
+    },
+    {
+      time: at(s1Start, 12),
+      event: "member.joined",
+      actor: actor(ALICE),
+      sessionId: "s1",
+      source: "audio",
+    },
+    {
+      time: at(s1Start, 12),
+      event: "track.started",
+      actor: actor("system"),
+      sessionId: "s1",
+      trackId: "t-cap",
+      title: "Short Song",
+      artist: "Artist A",
+      requesterId: ALICE,
+      origin: "manual",
+    },
+    {
+      time: at(s1Start, 40),
+      event: "member.left",
+      actor: actor(CAROL),
+      sessionId: "s1",
+      source: "audio",
+    },
+    {
+      time: at(s1Start, 50),
+      event: "member.joined",
+      actor: actor(CAROL),
+      sessionId: "s1",
+      source: "audio",
+    },
+    {
+      time: at(s1Start, 60),
+      event: "session.ended",
+      actor: actor("system"),
+      sessionId: "s1",
+    },
+
+    // s2: detached restart keeps Alice's interval open across suspend/resume (0..30m = 30m).
+    {
+      time: at(s2Start, 0),
+      event: "session.started",
+      actor: actor(ALICE),
+      sessionId: "s2",
+    },
+    {
+      time: at(s2Start, 0),
+      event: "member.joined",
+      actor: actor(ALICE),
+      sessionId: "s2",
+      source: "audio",
+    },
+    {
+      time: at(s2Start, 10),
+      event: "session.suspended",
+      actor: actor("system"),
+      sessionId: "s2",
+      reason: "restart",
+      detach: true,
+    },
+    {
+      time: at(s2Start, 11),
+      event: "session.resumed",
+      actor: actor("system"),
+      sessionId: "s2",
+    },
+    {
+      time: at(s2Start, 30),
+      event: "session.ended",
+      actor: actor("system"),
+      sessionId: "s2",
+    },
+
+    // s3: started Dec 31 23:30 with Alice joining before midnight; plays a song 00:05..00:09 Jan 1 and ends 00:30 Jan 1.
+    {
+      time: at(s3Start, 0),
+      event: "session.started",
+      actor: actor(ALICE),
+      sessionId: "s3",
+    },
+    {
+      time: at(s3Start, 0),
+      event: "member.joined",
+      actor: actor(ALICE),
+      sessionId: "s3",
+      source: "audio",
+    },
+    {
+      time: at(s3Start, 35),
+      event: "track.started",
+      actor: actor("system"),
+      sessionId: "s3",
+      trackId: "t-ny",
+      title: "New Year Track",
+      artist: "Artist B",
+      requesterId: ALICE,
+      origin: "manual",
+    },
+    {
+      time: at(s3Start, 39),
+      event: "track.finished",
+      actor: actor("system"),
+      sessionId: "s3",
+      trackId: "t-ny",
+    },
+    {
+      time: at(s3Start, 60),
+      event: "session.ended",
+      actor: actor("system"),
+      sessionId: "s3",
+    },
+  ];
+
+  const stats = new WrappedStats({
+    db,
+    audit: parseAuditLog(lines.map((line) => JSON.stringify(line)).join("\n")),
+    botUserId: BOT,
+    year: 2026,
+  });
+
+  // Carol: [0..10m] before auto_rejoin + [50..60m] = 20m (1200s); orphan leave at 40m ignored.
+  // Carol did NOT hear t-cap (capped at 12..15:05m, before she rejoined at 50m).
+  const carol = stats.forUser(CAROL)!;
+  expect(carol.totals.huddles).toBe(1);
+  expect(carol.totals.huddleHours).toBe(0.3);
+  expect(carol.totals.plays).toBe(0);
+
+  // Bob never connected audio in s1 -> excluded from huddles, listeners, and Alice's buddies.
+  expect(stats.listeners()).not.toContain(BOB);
+  expect(stats.forUser(BOB).totals.huddles).toBe(0);
+  expect(stats.forUser(BOB).totals.huddleHours).toBe(0);
+
+  // Alice: s1 (10m + 48m = 58m) + s2 (30m across detached restart) + s3 (00:05..00:30 = 25m in 2026) = 113m = 1.9h.
+  const alice = stats.forUser(ALICE)!;
+  expect(alice.totals.huddles).toBe(3);
+  expect(alice.totals.huddleHours).toBe(1.9);
+  expect(alice.people.buddies.map((b) => b.id)).toEqual([CAROL]);
+  // Alice heard both Short Song (185s) and New Year Track (240s) across the midnight boundary.
+  expect(alice.totals.plays).toBe(2);
 
   db.close();
 });

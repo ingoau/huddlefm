@@ -11385,6 +11385,22 @@ test("records audio presence joins and leaves without changing huddle membership
     at: "2026-12-05T01:20:00.000Z",
   });
   expect(auditOf(result, "member.left")).toHaveLength(1);
+
+  // audio_presence while suspended is ignored, and suspend records detach.
+  const suspended = setup();
+  await suspended.coordinator.start();
+  await suspended.coordinator.suspendForRestart(Date.now() + 60_000, true);
+  suspended.coordinator.mediaEvent("audio_presence", {
+    change: "joined",
+    userId: "UWHILE_SUSPENDED",
+    at: "2026-12-05T01:25:00.000Z",
+  });
+  expect(auditOf(suspended, "member.joined")).toEqual([]);
+  expect(auditOf(suspended, "session.suspended")[0]).toEqual([
+    "session.suspended",
+    undefined,
+    expect.objectContaining({ reason: "restart", detach: true }),
+  ]);
 });
 
 test("sends audio presence join and leave events to both audit.jsonl and PostHog", async () => {

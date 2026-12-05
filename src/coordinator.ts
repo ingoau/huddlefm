@@ -3868,6 +3868,7 @@ export class Coordinator {
       sessionId: this.id,
       resumeUntil,
       reason: options.reason,
+      detach,
     });
     this.dropIntegrations("session.suspended", options.reason);
     if (!detach) {
