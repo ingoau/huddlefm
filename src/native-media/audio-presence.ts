@@ -1,0 +1,132 @@
+import { contentSuffix } from "./content-shares.ts";
+import { slackUserId } from "./data-channel.ts";
+import type { SignalFrame } from "./signaling.ts";
+
+export type PresenceChange = {
+  change: "joined" | "left";
+  attendeeId: string;
+  /** The Slack user behind the attendee, when Chime names one. */
+  userId?: string;
+  /** How many of this user's attendees are still connected after it. */
+  userAttendees: number;
+  /** Chime marked the stream dropped rather than left. */
+  dropped?: boolean;
+  /** Not seen again after the bot's own connection was rebuilt. */
+  afterReconnect?: boolean;
+};
+
+/**
+ * Follows who is connected to the meeting's audio, from the attendee presence
+ * Chime sends, so the logs show when someone's audio joined or dropped. Slack's
+ * participant list and its member events are a separate view of the huddle;
+ * this is what the bot actually hears.
+ *
+ * Each device is its own attendee. Screen shares and the bot's own attendees
+ * are left out.
+ */
+export class AudioPresence {
+  private streams = new Map<number, string>();
+  private attendees = new Map<string, string | undefined>();
+  // After a rebuilt connection, Chime lists everyone again. Attendees from
+  // before it that aren't listed again by the deadline have left.
+  private unconfirmed?: Set<string>;
+  private resyncTimer?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private selfId: string,
+    private onChange: (change: PresenceChange) => void,
+    private resyncMs = 10_000,
+  ) {}
+
+  handle(frame: SignalFrame) {
+    const streams = frame.audio_stream_id_info?.streams;
+    if (!streams?.length) return;
+    for (const stream of streams) {
+      const attendeeId = stream.attendee_id;
+      if (attendeeId) {
+        this.streams.set(stream.audio_stream_id, attendeeId);
+        if (!this.tracked(attendeeId)) continue;
+        this.unconfirmed?.delete(attendeeId);
+        if (this.attendees.has(attendeeId)) continue;
+        const userId = slackUserId(stream.external_user_id);
+        this.attendees.set(attendeeId, userId);
+        this.report("joined", attendeeId, userId);
+        continue;
+      }
+      // An entry with neither an attendee nor a mute state means the stream
+      // left.
+      if (stream.muted !== undefined) continue;
+      const left = this.streams.get(stream.audio_stream_id);
+      this.streams.delete(stream.audio_stream_id);
+      // Another stream may still carry the same attendee.
+      if (
+        !left ||
+        !this.attendees.has(left) ||
+        [...this.streams.values()].includes(left)
+      )
+        continue;
+      this.unconfirmed?.delete(left);
+      const userId = this.attendees.get(left);
+      this.attendees.delete(left);
+      this.report(
+        "left",
+        left,
+        userId,
+        stream.dropped ? { dropped: true } : {},
+      );
+    }
+  }
+
+  /**
+   * A new signaling session is starting, which lists everyone again. Keeps
+   * who was here, so the new listing logs only real changes.
+   */
+  reset() {
+    this.streams.clear();
+    this.unconfirmed = new Set(this.attendees.keys());
+    clearTimeout(this.resyncTimer);
+    this.resyncTimer = setTimeout(() => this.settle(), this.resyncMs);
+  }
+
+  stop() {
+    clearTimeout(this.resyncTimer);
+    this.resyncTimer = undefined;
+  }
+
+  private settle() {
+    this.resyncTimer = undefined;
+    const missing = this.unconfirmed ?? new Set<string>();
+    this.unconfirmed = undefined;
+    for (const attendeeId of missing) {
+      const userId = this.attendees.get(attendeeId);
+      this.attendees.delete(attendeeId);
+      this.report("left", attendeeId, userId, { afterReconnect: true });
+    }
+  }
+
+  private tracked(attendeeId: string) {
+    return (
+      !attendeeId.endsWith(contentSuffix) &&
+      attendeeId !== this.selfId &&
+      attendeeId !== `${this.selfId}${contentSuffix}`
+    );
+  }
+
+  private report(
+    change: PresenceChange["change"],
+    attendeeId: string,
+    userId: string | undefined,
+    extra: Pick<PresenceChange, "dropped" | "afterReconnect"> = {},
+  ) {
+    const userAttendees = userId
+      ? [...this.attendees.values()].filter((id) => id === userId).length
+      : 0;
+    this.onChange({
+      change,
+      attendeeId,
+      ...(userId ? { userId } : {}),
+      userAttendees,
+      ...extra,
+    });
+  }
+}
