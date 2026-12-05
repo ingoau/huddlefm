@@ -67,3 +67,49 @@ test("counts successful control usage", async () => {
   );
   rmSync(directory, { recursive: true });
 });
+
+test("preserves valid event timestamps and strips invalid ones", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "huddlefm-audit-"));
+  const path = join(directory, "audit.jsonl");
+  const captured: unknown[] = [];
+  const audit = new AuditLog(
+    path,
+    async (id) => (id === "U123" ? "Sam Smith" : id),
+    (...args) => captured.push(args),
+  );
+  const at = "2026-12-05T01:02:03.456Z";
+  audit.record("member.joined", "U123", {
+    sessionId: "s1",
+    source: "audio",
+    time: at,
+  });
+  audit.record("member.left", "U123", {
+    sessionId: "s1",
+    source: "audio",
+    time: "not-a-timestamp",
+  });
+  await audit.flush();
+  const entries = readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(entries[0]).toEqual({
+    time: at,
+    event: "member.joined",
+    actor: { id: "U123", name: "Sam Smith" },
+    sessionId: "s1",
+    source: "audio",
+  });
+  expect(entries[1]).toMatchObject({
+    event: "member.left",
+    actor: { id: "U123", name: "Sam Smith" },
+    sessionId: "s1",
+    source: "audio",
+  });
+  expect(Number.isNaN(Date.parse(entries[1].time))).toBe(false);
+  expect(captured).toEqual([
+    ["member.joined", "U123", { sessionId: "s1", source: "audio", time: at }],
+    ["member.left", "U123", { sessionId: "s1", source: "audio" }],
+  ]);
+  rmSync(directory, { recursive: true });
+});

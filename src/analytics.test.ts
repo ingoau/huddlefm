@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Analytics } from "./analytics.ts";
+import { AuditLog } from "./audit-log.ts";
 import { timeoutSignal } from "./timeouts.ts";
 
 function fakeClient() {
@@ -227,4 +231,51 @@ test("keeps the session's end diagnostics", () => {
       sessionSeconds: 28_140,
     },
   });
+});
+
+test("forwards member.joined and member.left from AuditLog to PostHog", async () => {
+  const fake = fakeClient();
+  const analytics = new Analytics(fake.client, "installation");
+  const directory = mkdtempSync(join(tmpdir(), "huddlefm-analytics-audit-"));
+  const audit = new AuditLog(
+    join(directory, "audit.jsonl"),
+    async (id) => id,
+    (event, actorId, details) => analytics.audit(event, actorId, details),
+  );
+  const joinedAt = "2026-12-05T01:00:00.000Z";
+  const leftAt = "2026-12-05T01:15:00.000Z";
+  audit.record("member.joined", "UALICE", {
+    sessionId: "sess-1",
+    source: "audio",
+    time: joinedAt,
+  });
+  audit.record("member.left", "UALICE", {
+    sessionId: "sess-1",
+    source: "audio",
+    dropped: true,
+    time: leftAt,
+  });
+  await audit.flush();
+  expect(fake.events).toEqual([
+    {
+      distinctId: "UALICE",
+      event: "member.joined",
+      timestamp: new Date(joinedAt),
+      properties: {
+        source: "audio",
+        $session_id: "sess-1",
+      },
+    },
+    {
+      distinctId: "UALICE",
+      event: "member.left",
+      timestamp: new Date(leftAt),
+      properties: {
+        source: "audio",
+        dropped: true,
+        $session_id: "sess-1",
+      },
+    },
+  ]);
+  rmSync(directory, { recursive: true });
 });

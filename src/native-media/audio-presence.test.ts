@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { AudioPresence, type PresenceChange } from "./audio-presence.ts";
+import {
+  AudioPresence,
+  type PresenceChange,
+  type UserPresenceChange,
+} from "./audio-presence.ts";
 import type { AudioStreamIdInfo, SignalFrame } from "./signaling.ts";
 
 const streams = (...entries: AudioStreamIdInfo[]) =>
@@ -163,5 +167,72 @@ test("devices gone over a reconnect all count as gone", async () => {
     ["left", "a1", 0],
     ["left", "a2", 0],
   ]);
+  tracker.stop();
+});
+
+test("reports one user-level join/leave across devices and reconnects", async () => {
+  const userChanges: UserPresenceChange[] = [];
+  const tracker = new AudioPresence("bot", () => {}, {
+    resyncMs: 5,
+    onUserChange: (change) => userChanges.push(change),
+  });
+  tracker.handle(
+    streams(
+      { audio_stream_id: 1, attendee_id: "bot" },
+      { audio_stream_id: 2, attendee_id: "unknown" },
+      {
+        audio_stream_id: 3,
+        attendee_id: "s1",
+        external_user_id: external("USAM"),
+      },
+      {
+        audio_stream_id: 4,
+        attendee_id: "s2",
+        external_user_id: external("USAM"),
+      },
+      {
+        audio_stream_id: 5,
+        attendee_id: "a1",
+        external_user_id: external("UALEX"),
+      },
+    ),
+  );
+  // First device leaving while a second stays connected does not emit a user leave.
+  tracker.handle(streams({ audio_stream_id: 3 }));
+  expect(userChanges).toEqual([
+    { change: "joined", userId: "USAM" },
+    { change: "joined", userId: "UALEX" },
+  ]);
+
+  // Reconnect: UALEX switches devices over the reconnect (no churn), while
+  // USAM vanishes on all remaining devices (emits one leave after resync).
+  tracker.handle(
+    streams({
+      audio_stream_id: 6,
+      attendee_id: "s3",
+      external_user_id: external("USAM"),
+    }),
+  );
+  userChanges.length = 0;
+  tracker.reset();
+  tracker.handle(
+    streams({
+      audio_stream_id: 10,
+      attendee_id: "a2",
+      external_user_id: external("UALEX"),
+    }),
+  );
+  await Bun.sleep(20);
+  expect(userChanges).toEqual([
+    { change: "left", userId: "USAM", afterReconnect: true },
+  ]);
+
+  // Dropping the last device preserves dropped: true.
+  tracker.handle(streams({ audio_stream_id: 10, dropped: true }));
+  expect(userChanges.at(-1)).toEqual({
+    change: "left",
+    userId: "UALEX",
+    dropped: true,
+  });
   tracker.stop();
 });

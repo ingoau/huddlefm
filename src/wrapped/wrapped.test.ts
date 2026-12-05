@@ -1047,3 +1047,201 @@ test("captures PostHog events and supports case-insensitive wrapped DMs", async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("uses member.joined and member.left intervals when present and falls back for older sessions", () => {
+  const db = new Database(":memory:");
+  db.run(
+    "create table sessions (id text, creator_id text, created_at integer)",
+  );
+  db.run("create table session_participants (session_id text, user_id text)");
+  db.run(
+    "create table tracks (id text, requester_id text, title text, artist text, duration integer, automatic integer, live integer, artwork text, created_at integer)",
+  );
+  db.run(
+    "create table track_plays (session_id text, user_id text, title text, artist text)",
+  );
+
+  const legacyStart = Date.UTC(2026, 2, 1, 10, 0);
+  const modernStart = Date.UTC(2026, 11, 5, 10, 0);
+  db.run("insert into sessions values ('legacy', ?, ?), ('modern', ?, ?)", [
+    ALICE,
+    legacyStart,
+    ALICE,
+    modernStart,
+  ]);
+  db.run("insert into session_participants values ('legacy', ?)", [ALICE]);
+  db.run(
+    `insert into tracks values
+      ('t-old', ?, 'Old Song', 'Artist A', 300, 0, 0, null, ?),
+      ('t-1', ?, 'Song One', 'Artist B', 300, 0, 0, null, ?),
+      ('t-2', ?, 'Song Two', 'Artist C', 300, 0, 0, null, ?)`,
+    [ALICE, legacyStart, ALICE, modernStart, ALICE, modernStart],
+  );
+
+  const at = (base: number, minutes: number) =>
+    new Date(base + minutes * 60_000).toISOString();
+  const actor = (id: string) => ({ id, name: id });
+
+  // Legacy session: 60 minutes long, no member.joined/member.left events -> falls back to full session span + song plays.
+  // Modern session: 120 minutes long (0..120m):
+  // - Alice is present [0..60m] and [90..120m] (90m = 1.5h total, closed at session.ended).
+  // - Carol is a silent lurker who only has member.joined at 2m and member.left at 12m (10m total).
+  // - Song One plays 0..5m (paused 2..4m -> active [0..2m] and [4..5m], 180s total):
+  //   Alice hears all 180s (3m); Carol hears [4..5m] = 60s (1m).
+  // - Song Two plays 65..70m (300s): neither Alice nor Carol is present!
+  const lines = [
+    {
+      time: at(legacyStart, 0),
+      event: "session.started",
+      actor: actor(ALICE),
+      sessionId: "legacy",
+    },
+    {
+      time: at(legacyStart, 1),
+      event: "track.started",
+      actor: actor("system"),
+      sessionId: "legacy",
+      trackId: "t-old",
+      title: "Old Song",
+      artist: "Artist A",
+      requesterId: ALICE,
+      origin: "manual",
+    },
+    {
+      time: at(legacyStart, 6),
+      event: "track.finished",
+      actor: actor("system"),
+      sessionId: "legacy",
+      trackId: "t-old",
+    },
+    {
+      time: at(legacyStart, 60),
+      event: "session.ended",
+      actor: actor("system"),
+      sessionId: "legacy",
+    },
+    {
+      time: at(modernStart, 0),
+      event: "session.started",
+      actor: actor(ALICE),
+      sessionId: "modern",
+    },
+    {
+      time: at(modernStart, 0),
+      event: "member.joined",
+      actor: actor(ALICE),
+      sessionId: "modern",
+      source: "audio",
+    },
+    {
+      time: at(modernStart, 0),
+      event: "track.started",
+      actor: actor("system"),
+      sessionId: "modern",
+      trackId: "t-1",
+      title: "Song One",
+      artist: "Artist B",
+      requesterId: ALICE,
+      origin: "manual",
+    },
+    {
+      time: at(modernStart, 2),
+      event: "playback.paused",
+      actor: actor(ALICE),
+      sessionId: "modern",
+    },
+    {
+      time: at(modernStart, 2),
+      event: "member.joined",
+      actor: actor(CAROL),
+      sessionId: "modern",
+      source: "audio",
+    },
+    {
+      time: at(modernStart, 4),
+      event: "playback.resumed",
+      actor: actor(ALICE),
+      sessionId: "modern",
+    },
+    {
+      time: at(modernStart, 5),
+      event: "track.finished",
+      actor: actor("system"),
+      sessionId: "modern",
+      trackId: "t-1",
+    },
+    {
+      time: at(modernStart, 12),
+      event: "member.left",
+      actor: actor(CAROL),
+      sessionId: "modern",
+      source: "audio",
+    },
+    {
+      time: at(modernStart, 60),
+      event: "member.left",
+      actor: actor(ALICE),
+      sessionId: "modern",
+      source: "audio",
+    },
+    {
+      time: at(modernStart, 65),
+      event: "track.started",
+      actor: actor("system"),
+      sessionId: "modern",
+      trackId: "t-2",
+      title: "Song Two",
+      artist: "Artist C",
+      requesterId: ALICE,
+      origin: "manual",
+    },
+    {
+      time: at(modernStart, 70),
+      event: "track.finished",
+      actor: actor("system"),
+      sessionId: "modern",
+      trackId: "t-2",
+    },
+    {
+      time: at(modernStart, 90),
+      event: "member.joined",
+      actor: actor(ALICE),
+      sessionId: "modern",
+      source: "audio",
+    },
+    {
+      time: at(modernStart, 120),
+      event: "session.ended",
+      actor: actor("system"),
+      sessionId: "modern",
+    },
+  ];
+
+  const stats = new WrappedStats({
+    db,
+    audit: parseAuditLog(lines.map((line) => JSON.stringify(line)).join("\n")),
+    botUserId: BOT,
+    year: 2026,
+  });
+
+  const alice = stats.forUser(ALICE)!;
+  // Legacy fallback (1.0h) + modern real intervals (1.5h) = 2.5h, not 1.0 + 2.0 = 3.0h.
+  expect(alice.totals.huddleHours).toBe(2.5);
+  // Longest huddle uses Alice's real 90m (5400s) in modern, not the full 120m (7200s).
+  expect(alice.records.longestHuddle?.seconds).toBe(5400);
+  // Alice heard Old Song (5m) + Song One (3m) = 8m; Song Two (while absent) is excluded.
+  expect(alice.totals.plays).toBe(2);
+  expect(alice.totals.minutes).toBe(8);
+
+  // Silent lurker Carol is discovered from member.joined/member.left alone.
+  const carol = stats.forUser(CAROL)!;
+  expect(carol.totals.huddles).toBe(1);
+  // 10m = 0.1667h -> rounds to 0.2h.
+  expect(carol.totals.huddleHours).toBe(0.2);
+  expect(carol.records.longestHuddle?.seconds).toBe(600);
+  // Carol joined while Song One was paused (2..4m) and heard only the unpaused 4..5m (1m).
+  expect(carol.totals.plays).toBe(1);
+  expect(carol.totals.minutes).toBe(1);
+
+  db.close();
+});

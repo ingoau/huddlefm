@@ -446,6 +446,8 @@ type Runtime = {
   mediaState?: { type: string; details?: unknown };
   /** What media attached again after a restart said before its session resumed. */
   held?: MediaMessage[];
+  /** Audio presence reported while the session is still starting. */
+  heldPresence?: MediaMessage[];
   /** Its media host stopped; see mediaHostLost. */
   hostLost?: boolean;
   /** Its coordinator is still starting or resuming. */
@@ -1248,6 +1250,7 @@ async function joinHuddle(
         callId: joined.huddleCallId,
         bootstrap,
         media: createMediaSession(() => runtime),
+        heldPresence: [],
       };
       runtimes.set(bootstrap.sessionId, runtime);
       log.debug(
@@ -1341,6 +1344,12 @@ async function joinHuddle(
         void coordinator.requestMediaStatus();
       } else if (restored) await coordinator.resume(resumeActorId);
       else await coordinator.start();
+      if (runtime.heldPresence) {
+        const heldPresence = runtime.heldPresence;
+        runtime.heldPresence = undefined;
+        for (const message of heldPresence)
+          handleMediaMessage(runtime, message);
+      }
       runtime.starting = false;
       // The media host stopped while the session was starting.
       if (runtime.hostLost) {
@@ -2470,6 +2479,20 @@ function handleMediaMessage(runtime: Runtime, message: MediaMessage) {
   // Client mods' messages say nothing about the media connection.
   if (message.type === "data_message") {
     if (ownSession) runtime.coordinator?.dataMessage(message.details);
+    return;
+  }
+  // Audio presence is already logged by the media process and says nothing
+  // about the bot's own media connection state.
+  if (message.type === "audio_presence") {
+    if (!ownSession) return;
+    if (runtime.heldPresence) {
+      runtime.heldPresence.push(message);
+      return;
+    }
+    runtime.coordinator?.mediaEvent(
+      message.type,
+      message.details as Parameters<Coordinator["mediaEvent"]>[1],
+    );
     return;
   }
   runtime.mediaState = { type: message.type, details: message.details };

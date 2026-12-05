@@ -189,6 +189,57 @@ describe("media host", () => {
     expect(replayed[0]).toMatchObject({ type: "track_ended" });
   });
 
+  test("replays every audio_presence change buffered while detached", async () => {
+    const { children, session } = await setup();
+    const first = session([]);
+    await first.start(bootstrap());
+    await until(() => children.length === 1);
+    await first.detach();
+    const child = children[0]!;
+    child.say({
+      type: "audio_presence",
+      details: {
+        change: "joined",
+        userId: "UALICE",
+        at: "2026-12-05T01:00:00.000Z",
+      },
+      sessionId: "media-1",
+    });
+    child.say({
+      type: "audio_presence",
+      details: {
+        change: "left",
+        userId: "UALICE",
+        at: "2026-12-05T01:05:00.000Z",
+      },
+      sessionId: "media-1",
+    });
+    await Bun.sleep(20);
+    const replayed: MediaMessage[] = [];
+    expect(await session(replayed).attach("media-1")).toBe(true);
+    await until(() => replayed.length === 2);
+    expect(replayed).toEqual([
+      {
+        type: "audio_presence",
+        details: {
+          change: "joined",
+          userId: "UALICE",
+          at: "2026-12-05T01:00:00.000Z",
+        },
+        sessionId: "media-1",
+      },
+      {
+        type: "audio_presence",
+        details: {
+          change: "left",
+          userId: "UALICE",
+          at: "2026-12-05T01:05:00.000Z",
+        },
+        sessionId: "media-1",
+      },
+    ]);
+  });
+
   test("answers missing for media that ended while the app was away", async () => {
     const { children, session } = await setup();
     const first = session([]);

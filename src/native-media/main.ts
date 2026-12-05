@@ -164,15 +164,21 @@ async function start(bootstrap: ChimeBootstrap) {
   speech = new SpeechSignals(chime.attendeeId, audio.ducking, audio.applyDuck);
   // Who the bot hears, next to Slack's own view of the huddle, so a report
   // that HuddleFM missed someone can be checked against their audio.
-  audioPresence = new AudioPresence(chime.attendeeId, (change) =>
-    log(
-      "info",
-      `huddle_audio_${change.change}`,
-      change.change === "joined"
-        ? "Huddle audio attendee joined"
-        : "Huddle audio attendee left",
-      change,
-    ),
+  audioPresence = new AudioPresence(
+    chime.attendeeId,
+    (change) =>
+      log(
+        "info",
+        `huddle_audio_${change.change}`,
+        change.change === "joined"
+          ? "Huddle audio attendee joined"
+          : "Huddle audio attendee left",
+        change,
+      ),
+    {
+      onUserChange: (change) =>
+        emit("audio_presence", { ...change, at: new Date().toISOString() }),
+    },
   );
   contentShares = new ContentShares(chime.attendeeId, (count) =>
     emit("content_shares", { count }),

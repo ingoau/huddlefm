@@ -172,6 +172,8 @@ type Play = {
   end: number;
   skippedBy?: string;
   secs: number;
+  /** Unpaused intervals while the track was playing. */
+  segments: [number, number][];
 };
 
 const END_EVENTS = new Set([
@@ -287,6 +289,11 @@ export class WrappedStats {
   private readonly participants = new Map<string, Set<string>>();
   private readonly bounds = new Map<string, [number, number]>();
   private readonly plays = new Map<string, Play[]>();
+  private readonly presenceSessions = new Set<string>();
+  private readonly presence = new Map<
+    string,
+    Map<string, [number, number][]>
+  >();
   private readonly userSessions = new Map<string, Set<string>>();
   private readonly trackPlaySessions = new Set<string>();
   /** Tracks that started playing; a song queued and then removed or cleared never counts as added. */
@@ -438,7 +445,10 @@ export class WrappedStats {
       let open: (Play & { resumedAt: number; paused: boolean }) | undefined;
       const close = (end: number) => {
         if (!open) return;
-        if (!open.paused) open.secs += Math.max(0, end - open.resumedAt);
+        if (!open.paused) {
+          if (end > open.resumedAt) open.segments.push([open.resumedAt, end]);
+          open.secs += Math.max(0, end - open.resumedAt);
+        }
         open.end = end;
         list.push(open);
         open = undefined;
@@ -455,10 +465,13 @@ export class WrappedStats {
             start: event.t,
             end: event.t,
             secs: 0,
+            segments: [],
             resumedAt: event.t,
             paused: false,
           };
         } else if (open && event.event === "playback.paused" && !open.paused) {
+          if (event.t > open.resumedAt)
+            open.segments.push([open.resumedAt, event.t]);
           open.secs += Math.max(0, event.t - open.resumedAt);
           open.paused = true;
         } else if (open && event.event === "playback.resumed" && open.paused) {
@@ -487,6 +500,52 @@ export class WrappedStats {
         play.secs = Math.min(secs, 3 * 3600);
       }
       this.plays.set(id, list);
+    }
+
+    // Durable audio join/leave intervals per session, when recorded.
+    for (const [id, events] of this.eventsBySession) {
+      const bound = this.bounds.get(id);
+      if (!bound) continue;
+      const [boundStart, boundEnd] = bound;
+      const ordered = [...events].sort((a, b) => a.t - b.t);
+      let hasPresence = false;
+      const open = new Map<string, number>();
+      const byUser = new Map<string, [number, number][]>();
+      const recordInterval = (uid: string, start: number, end: number) => {
+        const from = Math.max(start, boundStart);
+        const to = Math.min(end, boundEnd);
+        if (to <= from) return;
+        const list = byUser.get(uid) ?? [];
+        const prev = list.at(-1);
+        if (prev && from <= prev[1]) prev[1] = Math.max(prev[1], to);
+        else list.push([from, to]);
+        byUser.set(uid, list);
+      };
+      for (const event of ordered) {
+        if (event.event === "member.joined" || event.event === "member.left") {
+          hasPresence = true;
+          const uid = typeof event.actor?.id === "string" ? event.actor.id : "";
+          if (!isSlackUserId(uid) || uid === this.bot || this.excluded.has(uid))
+            continue;
+          if (event.event === "member.joined") {
+            if (!open.has(uid)) open.set(uid, event.t);
+          } else {
+            const joinedAt = open.get(uid) ?? boundStart;
+            open.delete(uid);
+            recordInterval(uid, joinedAt, event.t);
+          }
+        } else if (event.event === "session.ended") {
+          for (const [uid, joinedAt] of open)
+            recordInterval(uid, joinedAt, event.t);
+          open.clear();
+        }
+      }
+      for (const [uid, joinedAt] of open)
+        recordInterval(uid, joinedAt, boundEnd);
+      if (hasPresence) {
+        this.presenceSessions.add(id);
+        this.presence.set(id, byUser);
+      }
     }
 
     // track_plays says who was actually there for each song when recorded.
@@ -570,17 +629,53 @@ export class WrappedStats {
     );
   }
 
-  /** Songs this person was around for: every play in their huddles, or in later huddles only the occurrences track_plays saw them hear. */
+  private presenceIntervals(
+    sessionId: string,
+    user: string,
+    cutoff = -Infinity,
+  ): [number, number][] | undefined {
+    if (!this.presenceSessions.has(sessionId)) return undefined;
+    const intervals = this.presence.get(sessionId)?.get(user) ?? [];
+    if (cutoff === -Infinity) return intervals;
+    const filtered: [number, number][] = [];
+    for (const [start, end] of intervals) {
+      if (end <= cutoff) continue;
+      filtered.push([Math.max(start, cutoff), end]);
+    }
+    return filtered;
+  }
+
+  private sessionSecondsFor(sessionId: string, user: string) {
+    const intervals = this.presenceIntervals(
+      sessionId,
+      user,
+      this.deletedAllAt.get(user) ?? -Infinity,
+    );
+    if (intervals !== undefined) return sum(intervals.map(span));
+    return span(this.bounds.get(sessionId)!);
+  }
+
+  /** Songs this person was around for: real join/leave intervals when recorded, otherwise track_plays or every play in their huddles. */
   private heard(user: string): [string, Play][] {
     const out: [string, Play][] = [];
     const playsCutoff = this.deletedPlaysAt.get(user) ?? -Infinity;
     const byKey = this.heardTimes.get(user);
     for (const id of this.userSessions.get(user) ?? []) {
       const remaining = new Map<string, number[]>();
+      const presence = this.presenceIntervals(id, user, playsCutoff);
       const tracked = this.trackPlaySessions.has(id);
       for (const play of this.plays.get(id) ?? []) {
         if (play.start <= playsCutoff) continue;
         if (play.secs < 20) continue;
+        if (presence !== undefined) {
+          const secs = Math.min(
+            overlapSeconds(play.segments, presence),
+            play.secs,
+          );
+          if (secs < 20) continue;
+          out.push([id, secs === play.secs ? play : { ...play, secs }]);
+          continue;
+        }
         if (tracked) {
           const key = heardKey(id, play.title, play.artist);
           let times = remaining.get(key);
@@ -667,11 +762,15 @@ export class WrappedStats {
 
     // Records
     let longest: string | undefined;
+    let longestSecs = 0;
     for (const id of sessions) {
       if (!this.plays.get(id)?.length) continue;
-      const [start, end] = this.bounds.get(id)!;
-      if (!longest || end - start > span(this.bounds.get(longest)!))
+      const secs = this.sessionSecondsFor(id, uid);
+      if (secs <= 0 && this.presenceSessions.has(id)) continue;
+      if (!longest || secs > longestSecs) {
         longest = id;
+        longestSecs = secs;
+      }
     }
     const adds = mine.filter(
       (e) =>
@@ -856,7 +955,9 @@ export class WrappedStats {
         huddles: sessions.length,
         huddleHours:
           Math.round(
-            (sum(sessions.map((id) => span(this.bounds.get(id)!))) / 3600) * 10,
+            (sum(sessions.map((id) => this.sessionSecondsFor(id, uid))) /
+              3600) *
+              10,
           ) / 10,
         added: adds.length,
         rank: everyone.filter((value) => value > minutes).length + 1,
@@ -982,13 +1083,27 @@ export class WrappedStats {
       )
       .sort();
     return {
-      seconds: end - start,
+      seconds: this.sessionSecondsFor(id, uid),
       date: zoned(start, tz).iso,
       songs: this.plays.get(id)?.length ?? 0,
       people: people.slice(0, 6).map((u) => this.person(u)),
       peopleCount: people.length,
     };
   }
+}
+
+function overlapSeconds(a: [number, number][], b: [number, number][]) {
+  let total = 0;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const start = Math.max(a[i]![0], b[j]![0]);
+    const end = Math.min(a[i]![1], b[j]![1]);
+    if (end > start) total += end - start;
+    if (a[i]![1] < b[j]![1]) i++;
+    else j++;
+  }
+  return total;
 }
 
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);

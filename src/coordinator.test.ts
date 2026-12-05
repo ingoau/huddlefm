@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import type { AuditLog } from "./audit-log.ts";
+import { join } from "node:path";
+import { Analytics } from "./analytics.ts";
+import { AuditLog } from "./audit-log.ts";
 import { RejoinCancelled, RejoinGiveUp } from "./auto-rejoin.ts";
 import { Coordinator } from "./coordinator.ts";
 import type { LyricsCatalog } from "./lyrics.ts";
@@ -46,6 +49,7 @@ function setup(
   workspaceAdmins?: WorkspaceAdmins,
   duckingMode: DuckingMode = "gentle",
   channelManagers?: ChannelManagers,
+  auditOverride?: AuditLog,
 ) {
   const posted: unknown[] = [];
   const updates: unknown[] = [];
@@ -225,11 +229,12 @@ function setup(
     store,
     tracks,
     lyrics,
-    {
-      record: (...args: unknown[]) => {
-        audit.push(args);
-      },
-    } as AuditLog,
+    auditOverride ??
+      ({
+        record: (...args: unknown[]) => {
+          audit.push(args);
+        },
+      } as AuditLog),
     {
       queueLimit: 50,
       initialVolume: 0.6,
@@ -11306,4 +11311,186 @@ test("a session's end says how long it ran and who was left", async () => {
   await restored.coordinator.resume();
   await restored.coordinator.endFromSlack();
   expect(seconds(auditOf(restored, "session.ended")[0])).toBeWithin(90, 93);
+});
+
+test("records audio presence joins and leaves without changing huddle membership", async () => {
+  const result = setup(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    new Set(["excluded"]),
+  );
+  await result.coordinator.start();
+  const beforeParticipants = [...result.coordinator.participantIds()].sort();
+
+  const joinedAt = "2026-12-05T01:00:00.000Z";
+  const leftAt = "2026-12-05T01:12:00.000Z";
+  result.coordinator.mediaEvent("audio_presence", {
+    change: "joined",
+    userId: "UOUTSIDER",
+    at: joinedAt,
+  });
+  result.coordinator.mediaEvent("audio_presence", {
+    change: "joined",
+    userId: "bot",
+    at: joinedAt,
+  });
+  result.coordinator.mediaEvent("audio_presence", {
+    change: "joined",
+    userId: "excluded",
+    at: joinedAt,
+  });
+  result.coordinator.mediaEvent("audio_presence", {
+    change: "left",
+    userId: "UOUTSIDER",
+    afterReconnect: true,
+    at: leftAt,
+  });
+
+  // Membership and permissions stay untouched (Slack membership is unchanged).
+  expect([...result.coordinator.participantIds()].sort()).toEqual(
+    beforeParticipants,
+  );
+  expect(auditOf(result, "member.joined")).toEqual([
+    [
+      "member.joined",
+      "UOUTSIDER",
+      {
+        sessionId: result.coordinator.id,
+        source: "audio",
+        time: joinedAt,
+      },
+    ],
+  ]);
+  expect(auditOf(result, "member.left")).toEqual([
+    [
+      "member.left",
+      "UOUTSIDER",
+      {
+        sessionId: result.coordinator.id,
+        source: "audio",
+        afterReconnect: true,
+        time: leftAt,
+      },
+    ],
+  ]);
+
+  // Late audio_presence after session end is ignored.
+  await result.coordinator.endFromSlack();
+  result.coordinator.mediaEvent("audio_presence", {
+    change: "left",
+    userId: "host",
+    at: "2026-12-05T01:20:00.000Z",
+  });
+  expect(auditOf(result, "member.left")).toHaveLength(1);
+});
+
+test("sends audio presence join and leave events to both audit.jsonl and PostHog", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "huddlefm-presence-posthog-"));
+  try {
+    const auditPath = join(dir, "audit.jsonl");
+    const posthogEvents: unknown[] = [];
+    const analytics = new Analytics(
+      {
+        capture(event) {
+          posthogEvents.push(event);
+        },
+        captureException() {},
+        setPersonProperties() {},
+        async shutdown() {},
+        withContext(_context, fn) {
+          return fn();
+        },
+      },
+      "installation",
+    );
+    const auditLog = new AuditLog(
+      auditPath,
+      async (id) => (id === "UPOSTHOG" ? "PostHog Listener" : id),
+      (event, actorId, details) => analytics.audit(event, actorId, details),
+    );
+    const result = setup(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new Set(),
+      undefined,
+      undefined,
+      undefined,
+      "gentle",
+      undefined,
+      auditLog,
+    );
+    await result.coordinator.start();
+    const joinedAt = "2026-12-05T02:00:00.000Z";
+    const leftAt = "2026-12-05T02:10:00.000Z";
+    result.coordinator.mediaEvent("audio_presence", {
+      change: "joined",
+      userId: "UPOSTHOG",
+      at: joinedAt,
+    });
+    result.coordinator.mediaEvent("audio_presence", {
+      change: "left",
+      userId: "UPOSTHOG",
+      dropped: true,
+      at: leftAt,
+    });
+    await auditLog.flush();
+
+    const entries = readFileSync(auditPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.event.startsWith("member."));
+    expect(entries).toEqual([
+      {
+        time: joinedAt,
+        event: "member.joined",
+        actor: { id: "UPOSTHOG", name: "PostHog Listener" },
+        sessionId: result.coordinator.id,
+        source: "audio",
+      },
+      {
+        time: leftAt,
+        event: "member.left",
+        actor: { id: "UPOSTHOG", name: "PostHog Listener" },
+        sessionId: result.coordinator.id,
+        source: "audio",
+        dropped: true,
+      },
+    ]);
+
+    const memberPosthog = posthogEvents.filter(
+      (event) =>
+        (event as { event: string }).event === "member.joined" ||
+        (event as { event: string }).event === "member.left",
+    );
+    expect(memberPosthog).toEqual([
+      {
+        distinctId: "UPOSTHOG",
+        event: "member.joined",
+        timestamp: new Date(joinedAt),
+        properties: {
+          source: "audio",
+          $session_id: result.coordinator.id,
+        },
+      },
+      {
+        distinctId: "UPOSTHOG",
+        event: "member.left",
+        timestamp: new Date(leftAt),
+        properties: {
+          source: "audio",
+          dropped: true,
+          $session_id: result.coordinator.id,
+        },
+      },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

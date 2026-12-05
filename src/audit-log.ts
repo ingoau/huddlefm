@@ -41,7 +41,17 @@ export class AuditLog {
     actorId: string | undefined,
     details: Record<string, unknown> = {},
   ) {
-    this.capture(event, actorId, details);
+    const { time: givenTime, ...rest } = details;
+    const validTime =
+      typeof givenTime === "string" && !Number.isNaN(Date.parse(givenTime))
+        ? givenTime
+        : undefined;
+    const time = validTime ?? new Date().toISOString();
+    this.capture(
+      event,
+      actorId,
+      validTime ? { ...rest, time: validTime } : rest,
+    );
     this.pending = this.pending
       .then(async () => {
         const id = actorId ?? "system";
@@ -51,10 +61,10 @@ export class AuditLog {
         await appendFile(
           this.path,
           `${JSON.stringify({
-            time: new Date().toISOString(),
+            time,
             event,
             actor: { id, name },
-            ...details,
+            ...rest,
           })}\n`,
         );
       })
