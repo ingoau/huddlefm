@@ -727,8 +727,8 @@ export class Coordinator {
         auditLog.record(
           event,
           actorId,
-          // The bot control events say who acted themselves.
-          event.startsWith("integration.")
+          // The bot control and audio presence events say who acted themselves.
+          event.startsWith("integration.") || event.startsWith("member.")
             ? details
             : this.fromDataChannel(actorId)
               ? { ...details, ...this.dataChannelDetails() }
@@ -1506,6 +1506,11 @@ export class Coordinator {
       playing?: boolean;
       code?: number;
       message?: string;
+      change?: "joined" | "left";
+      userId?: string;
+      dropped?: boolean;
+      afterReconnect?: boolean;
+      at?: string;
     },
   ) {
     if (this.state === "suspended") return;
@@ -1573,6 +1578,10 @@ export class Coordinator {
       this.contentShares = Math.max(0, Number(details?.count) || 0);
       return;
     }
+    if (type === "audio_presence") {
+      this.recordAudioPresence(details);
+      return;
+    }
     if (type === "status")
       return this.enqueue(() => this.syncWithMedia(details));
     this.log.info(
@@ -1587,6 +1596,36 @@ export class Coordinator {
       return this.enqueue(() => this.advance(type, details?.entryId));
     if (type === "fatal" || type === "ended")
       return this.enqueue(() => this.mediaEnded(mediaClose(type, details)));
+  }
+
+  private recordAudioPresence(details?: {
+    change?: "joined" | "left";
+    userId?: string;
+    dropped?: boolean;
+    afterReconnect?: boolean;
+    at?: string;
+  }) {
+    if (this.inactive()) return;
+    const { change, userId } = details ?? {};
+    if (
+      (change !== "joined" && change !== "left") ||
+      typeof userId !== "string" ||
+      !userId ||
+      userId === this.botUserId ||
+      this.isExcluded(userId)
+    )
+      return;
+    const time =
+      typeof details?.at === "string" && !Number.isNaN(Date.parse(details.at))
+        ? details.at
+        : undefined;
+    this.audit.record(`member.${change}`, userId, {
+      sessionId: this.id,
+      source: "audio",
+      ...(details?.dropped ? { dropped: true } : {}),
+      ...(details?.afterReconnect ? { afterReconnect: true } : {}),
+      ...(time ? { time } : {}),
+    });
   }
 
   /**
@@ -3829,6 +3868,7 @@ export class Coordinator {
       sessionId: this.id,
       resumeUntil,
       reason: options.reason,
+      detach,
     });
     this.dropIntegrations("session.suspended", options.reason);
     if (!detach) {

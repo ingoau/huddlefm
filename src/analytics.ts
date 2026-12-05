@@ -17,6 +17,7 @@ type Client = Pick<
 type Context = {
   distinctId?: string;
   sessionId?: string;
+  timestamp?: Date;
   properties?: Properties;
 };
 
@@ -141,6 +142,7 @@ export class Analytics {
       client.capture({
         distinctId: context.distinctId ?? this.systemId,
         event,
+        ...(context.timestamp ? { timestamp: context.timestamp } : {}),
         properties: this.contextProperties(context),
       }),
     );
@@ -152,6 +154,11 @@ export class Analytics {
       typeof properties.sessionId === "string"
         ? String(properties.sessionId)
         : undefined;
+    const timestamp =
+      typeof properties.time === "string" &&
+      !Number.isNaN(Date.parse(properties.time))
+        ? new Date(properties.time)
+        : undefined;
     // A song whose adder took their name off it has an empty requester.
     const requesterId =
       properties.origin !== "autoplay" &&
@@ -160,11 +167,13 @@ export class Analytics {
         ? properties.requesterId
         : undefined;
     delete properties.sessionId;
+    delete properties.time;
     if (!actorId || actorId === properties.requesterId || !requesterId)
       delete properties.requesterId;
     this.capture(event, {
       distinctId: actorId ?? requesterId,
       sessionId,
+      timestamp,
       properties,
     });
   }

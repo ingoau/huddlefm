@@ -19,6 +19,7 @@ export type AuditEvent = {
   previous?: unknown;
   mode?: string;
   kind?: string;
+  detach?: boolean;
   /** Seconds since the epoch, filled in on load. */
   t: number;
 };
@@ -172,6 +173,8 @@ type Play = {
   end: number;
   skippedBy?: string;
   secs: number;
+  /** Unpaused intervals while the track was playing. */
+  segments: [number, number][];
 };
 
 const END_EVENTS = new Set([
@@ -287,6 +290,11 @@ export class WrappedStats {
   private readonly participants = new Map<string, Set<string>>();
   private readonly bounds = new Map<string, [number, number]>();
   private readonly plays = new Map<string, Play[]>();
+  private readonly presenceSessions = new Set<string>();
+  private readonly presence = new Map<
+    string,
+    Map<string, [number, number][]>
+  >();
   private readonly userSessions = new Map<string, Set<string>>();
   private readonly trackPlaySessions = new Set<string>();
   /** Tracks that started playing; a song queued and then removed or cleared never counts as added. */
@@ -393,11 +401,44 @@ export class WrappedStats {
       ...this.eventsBySession.keys(),
     ])) {
       const events = this.eventsBySession.get(id) ?? [];
-      let start = events.find((e) => e.event === "session.started")?.t;
-      let end = events.findLast((e) => e.event === "session.ended")?.t;
+      let minEventT = Infinity;
+      let maxEventT = -Infinity;
+      let startedT: number | undefined;
+      let lastEnded: { t: number; idx: number } | undefined;
+      let lastResumed: { t: number; idx: number } | undefined;
+      for (let i = 0; i < events.length; i++) {
+        const event = events[i]!;
+        if (event.t < minEventT) minEventT = event.t;
+        if (event.t > maxEventT) maxEventT = event.t;
+        if (event.event === "session.started" && startedT === undefined)
+          startedT = event.t;
+        if (
+          event.event === "session.ended" &&
+          (!lastEnded || event.t >= lastEnded.t)
+        )
+          lastEnded = { t: event.t, idx: i };
+        if (
+          event.event === "session.resumed" &&
+          (!lastResumed || event.t >= lastResumed.t)
+        )
+          lastResumed = { t: event.t, idx: i };
+      }
       const row = sessions.get(id);
-      start ??= events[0]?.t ?? (row ? row.created_at / 1000 : undefined);
-      end ??= events.at(-1)?.t;
+      const start =
+        startedT ??
+        (Number.isFinite(minEventT) ? minEventT : undefined) ??
+        (row ? row.created_at / 1000 : undefined);
+      const resumedAfterEnd =
+        lastEnded &&
+        lastResumed &&
+        (lastResumed.t > lastEnded.t ||
+          (lastResumed.t === lastEnded.t && lastResumed.idx > lastEnded.idx));
+      const end =
+        lastEnded && !resumedAfterEnd
+          ? lastEnded.t
+          : Number.isFinite(maxEventT)
+            ? maxEventT
+            : undefined;
       if (
         start &&
         end &&
@@ -438,7 +479,10 @@ export class WrappedStats {
       let open: (Play & { resumedAt: number; paused: boolean }) | undefined;
       const close = (end: number) => {
         if (!open) return;
-        if (!open.paused) open.secs += Math.max(0, end - open.resumedAt);
+        if (!open.paused) {
+          if (end > open.resumedAt) open.segments.push([open.resumedAt, end]);
+          open.secs += Math.max(0, end - open.resumedAt);
+        }
         open.end = end;
         list.push(open);
         open = undefined;
@@ -455,10 +499,13 @@ export class WrappedStats {
             start: event.t,
             end: event.t,
             secs: 0,
+            segments: [],
             resumedAt: event.t,
             paused: false,
           };
         } else if (open && event.event === "playback.paused" && !open.paused) {
+          if (event.t > open.resumedAt)
+            open.segments.push([open.resumedAt, event.t]);
           open.secs += Math.max(0, event.t - open.resumedAt);
           open.paused = true;
         } else if (open && event.event === "playback.resumed" && open.paused) {
@@ -485,8 +532,123 @@ export class WrappedStats {
         let secs = Math.max(0, play.secs);
         if (duration) secs = Math.min(secs, duration + 5);
         play.secs = Math.min(secs, 3 * 3600);
+        let remaining = play.secs;
+        const trimmed: [number, number][] = [];
+        for (const [segStart, segEnd] of play.segments) {
+          if (remaining <= 0) break;
+          const take = Math.min(segEnd - segStart, remaining);
+          if (take > 0) {
+            trimmed.push([segStart, segStart + take]);
+            remaining -= take;
+          }
+        }
+        play.segments = trimmed;
       }
       this.plays.set(id, list);
+    }
+
+    // Pre-year lifecycle & presence events for sessions that span midnight on Jan 1.
+    const preYearBySession = new Map<string, AuditEvent[]>();
+    for (const event of src.audit) {
+      if (event.t >= yearStart || !event.sessionId) continue;
+      if (!this.eventsBySession.has(event.sessionId)) continue;
+      if (
+        event.event !== "member.joined" &&
+        event.event !== "member.left" &&
+        event.event !== "session.ended" &&
+        event.event !== "session.suspended" &&
+        event.event !== "session.resumed"
+      )
+        continue;
+      const list = preYearBySession.get(event.sessionId) ?? [];
+      list.push(event);
+      preYearBySession.set(event.sessionId, list);
+    }
+
+    // Durable audio join/leave intervals per session, when recorded.
+    for (const [id, events] of this.eventsBySession) {
+      const bound = this.bounds.get(id);
+      if (!bound) continue;
+      const [boundStart, boundEnd] = bound;
+      const preYear = preYearBySession.get(id) ?? [];
+      const ordered = [...preYear, ...events].sort((a, b) => a.t - b.t);
+      let hasPresence = false;
+      let sawSessionEnd = false;
+      const open = new Map<string, number>();
+      const byUser = new Map<string, [number, number][]>();
+      const recordInterval = (uid: string, start: number, end: number) => {
+        const from = Math.max(start, boundStart);
+        const to = Math.min(end, boundEnd);
+        if (to <= from) return;
+        const list = byUser.get(uid) ?? [];
+        const prev = list.at(-1);
+        if (prev && from <= prev[1]) prev[1] = Math.max(prev[1], to);
+        else list.push([from, to]);
+        byUser.set(uid, list);
+      };
+      const shouldCloseOnSuspend = (index: number, event: AuditEvent) => {
+        if (event.detach === true) return false;
+        if (event.detach === false || event.reason === "auto_rejoin")
+          return true;
+        // Legacy log without `detach`: close if the session never resumed, or
+        // if an already-open user emits a fresh `member.joined` before the next
+        // suspend/end (indicating a new media process rather than a reattach).
+        let sawResume = false;
+        for (let j = index + 1; j < ordered.length; j++) {
+          const next = ordered[j]!;
+          if (
+            next.event === "session.ended" ||
+            next.event === "session.suspended"
+          )
+            break;
+          if (next.event === "session.resumed") {
+            sawResume = true;
+            continue;
+          }
+          if (next.event === "member.joined") {
+            const uid = typeof next.actor?.id === "string" ? next.actor.id : "";
+            if (open.has(uid)) return true;
+          }
+        }
+        return !sawResume;
+      };
+      for (let i = 0; i < ordered.length; i++) {
+        const event = ordered[i]!;
+        if (event.event === "member.joined" || event.event === "member.left") {
+          hasPresence = true;
+          const uid = typeof event.actor?.id === "string" ? event.actor.id : "";
+          if (!isSlackUserId(uid) || uid === this.bot || this.excluded.has(uid))
+            continue;
+          if (event.event === "member.joined") {
+            if (!open.has(uid)) open.set(uid, event.t);
+          } else if (open.has(uid)) {
+            const joinedAt = open.get(uid)!;
+            open.delete(uid);
+            recordInterval(uid, joinedAt, event.t);
+          } else if (!byUser.has(uid) && !sawSessionEnd) {
+            recordInterval(uid, boundStart, event.t);
+          }
+        } else if (event.event === "session.ended") {
+          sawSessionEnd = true;
+          for (const [uid, joinedAt] of open)
+            recordInterval(uid, joinedAt, event.t);
+          open.clear();
+        } else if (
+          event.event === "session.suspended" &&
+          shouldCloseOnSuspend(i, event)
+        ) {
+          for (const [uid, joinedAt] of open)
+            recordInterval(uid, joinedAt, event.t);
+          open.clear();
+        }
+      }
+      for (const [uid, joinedAt] of open)
+        recordInterval(uid, joinedAt, boundEnd);
+      if (hasPresence) {
+        this.presenceSessions.add(id);
+        this.presence.set(id, byUser);
+        for (const uid of byUser.keys()) member(id, uid);
+      }
     }
 
     // track_plays says who was actually there for each song when recorded.
@@ -527,6 +689,11 @@ export class WrappedStats {
       if (!bound) continue;
       for (const user of people) {
         if (bound[1] <= (this.deletedAllAt.get(user) ?? -Infinity)) continue;
+        if (
+          this.presenceSessions.has(id) &&
+          this.sessionSecondsFor(id, user) <= 0
+        )
+          continue;
         const set = this.userSessions.get(user) ?? new Set<string>();
         set.add(id);
         this.userSessions.set(user, set);
@@ -570,17 +737,53 @@ export class WrappedStats {
     );
   }
 
-  /** Songs this person was around for: every play in their huddles, or in later huddles only the occurrences track_plays saw them hear. */
+  private presenceIntervals(
+    sessionId: string,
+    user: string,
+    cutoff = -Infinity,
+  ): [number, number][] | undefined {
+    if (!this.presenceSessions.has(sessionId)) return undefined;
+    const intervals = this.presence.get(sessionId)?.get(user) ?? [];
+    if (cutoff === -Infinity) return intervals;
+    const filtered: [number, number][] = [];
+    for (const [start, end] of intervals) {
+      if (end <= cutoff) continue;
+      filtered.push([Math.max(start, cutoff), end]);
+    }
+    return filtered;
+  }
+
+  private sessionSecondsFor(sessionId: string, user: string) {
+    const intervals = this.presenceIntervals(
+      sessionId,
+      user,
+      this.deletedAllAt.get(user) ?? -Infinity,
+    );
+    if (intervals !== undefined) return sum(intervals.map(span));
+    return span(this.bounds.get(sessionId)!);
+  }
+
+  /** Songs this person was around for: real join/leave intervals when recorded, otherwise track_plays or every play in their huddles. */
   private heard(user: string): [string, Play][] {
     const out: [string, Play][] = [];
     const playsCutoff = this.deletedPlaysAt.get(user) ?? -Infinity;
     const byKey = this.heardTimes.get(user);
     for (const id of this.userSessions.get(user) ?? []) {
       const remaining = new Map<string, number[]>();
+      const presence = this.presenceIntervals(id, user, playsCutoff);
       const tracked = this.trackPlaySessions.has(id);
       for (const play of this.plays.get(id) ?? []) {
         if (play.start <= playsCutoff) continue;
         if (play.secs < 20) continue;
+        if (presence !== undefined) {
+          const secs = Math.min(
+            overlapSeconds(play.segments, presence),
+            play.secs,
+          );
+          if (secs < 20) continue;
+          out.push([id, secs === play.secs ? play : { ...play, secs }]);
+          continue;
+        }
         if (tracked) {
           const key = heardKey(id, play.title, play.artist);
           let times = remaining.get(key);
@@ -667,11 +870,15 @@ export class WrappedStats {
 
     // Records
     let longest: string | undefined;
+    let longestSecs = 0;
     for (const id of sessions) {
       if (!this.plays.get(id)?.length) continue;
-      const [start, end] = this.bounds.get(id)!;
-      if (!longest || end - start > span(this.bounds.get(longest)!))
+      const secs = this.sessionSecondsFor(id, uid);
+      if (secs <= 0 && this.presenceSessions.has(id)) continue;
+      if (!longest || secs > longestSecs) {
         longest = id;
+        longestSecs = secs;
+      }
     }
     const adds = mine.filter(
       (e) =>
@@ -785,7 +992,9 @@ export class WrappedStats {
         if (
           user !== uid &&
           !this.isExcluded(user) &&
-          boundEnd > (this.deletedAllAt.get(user) ?? -Infinity)
+          boundEnd > (this.deletedAllAt.get(user) ?? -Infinity) &&
+          (!this.presenceSessions.has(id) ||
+            this.sessionSecondsFor(id, user) > 0)
         )
           buddies.add(user);
     }
@@ -825,7 +1034,12 @@ export class WrappedStats {
 
     const everyone = [...this.minutesAll.values()];
     const longestInfo = longest
-      ? this.longestHuddle(longest, uid, tz)
+      ? this.longestHuddle(
+          longest,
+          uid,
+          tz,
+          heard.filter(([sessionId]) => sessionId === longest).length,
+        )
       : undefined;
 
     const clampDate = (date: string) =>
@@ -856,7 +1070,9 @@ export class WrappedStats {
         huddles: sessions.length,
         huddleHours:
           Math.round(
-            (sum(sessions.map((id) => span(this.bounds.get(id)!))) / 3600) * 10,
+            (sum(sessions.map((id) => this.sessionSecondsFor(id, uid))) /
+              3600) *
+              10,
           ) / 10,
         added: adds.length,
         rank: everyone.filter((value) => value > minutes).length + 1,
@@ -971,24 +1187,46 @@ export class WrappedStats {
     };
   }
 
-  private longestHuddle(id: string, uid: string, tz: string) {
+  private longestHuddle(
+    id: string,
+    uid: string,
+    tz: string,
+    heardSongs: number,
+  ) {
     const [start, end] = this.bounds.get(id)!;
     const people = [...(this.participants.get(id) ?? [])]
       .filter(
         (u) =>
           u !== uid &&
           !this.isExcluded(u) &&
-          end > (this.deletedAllAt.get(u) ?? -Infinity),
+          end > (this.deletedAllAt.get(u) ?? -Infinity) &&
+          (!this.presenceSessions.has(id) || this.sessionSecondsFor(id, u) > 0),
       )
       .sort();
     return {
-      seconds: end - start,
+      seconds: this.sessionSecondsFor(id, uid),
       date: zoned(start, tz).iso,
-      songs: this.plays.get(id)?.length ?? 0,
+      songs: this.presenceSessions.has(id)
+        ? heardSongs
+        : (this.plays.get(id)?.length ?? 0),
       people: people.slice(0, 6).map((u) => this.person(u)),
       peopleCount: people.length,
     };
   }
+}
+
+function overlapSeconds(a: [number, number][], b: [number, number][]) {
+  let total = 0;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const start = Math.max(a[i]![0], b[j]![0]);
+    const end = Math.min(a[i]![1], b[j]![1]);
+    if (end > start) total += end - start;
+    if (a[i]![1] < b[j]![1]) i++;
+    else j++;
+  }
+  return total;
 }
 
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);

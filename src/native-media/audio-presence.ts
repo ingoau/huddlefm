@@ -15,6 +15,21 @@ export type PresenceChange = {
   afterReconnect?: boolean;
 };
 
+export type UserPresenceChange = {
+  change: "joined" | "left";
+  userId: string;
+  /** Chime marked the stream dropped rather than left. */
+  dropped?: boolean;
+  /** Not seen again after the bot's own connection was rebuilt. */
+  afterReconnect?: boolean;
+};
+
+export type AudioPresenceOptions = {
+  resyncMs?: number;
+  /** Fires once per Slack user when their first device joins or last leaves. */
+  onUserChange?: (change: UserPresenceChange) => void;
+};
+
 /**
  * Follows who is connected to the meeting's audio, from the attendee presence
  * Chime sends, so the logs show when someone's audio joined or dropped. Slack's
@@ -27,17 +42,27 @@ export type PresenceChange = {
 export class AudioPresence {
   private streams = new Map<number, string>();
   private attendees = new Map<string, string | undefined>();
+  private users = new Set<string>();
   // After a rebuilt connection, Chime lists everyone again once it has
   // joined. Attendees from before it that aren't listed again by the deadline,
   // counted from that listing, have left.
   private unconfirmed?: Set<string>;
   private resyncTimer?: ReturnType<typeof setTimeout>;
+  private resyncMs: number;
+  private onUserChange?: (change: UserPresenceChange) => void;
 
   constructor(
     private selfId: string,
     private onChange: (change: PresenceChange) => void,
-    private resyncMs = 10_000,
-  ) {}
+    options: number | AudioPresenceOptions = 10_000,
+  ) {
+    if (typeof options === "number") {
+      this.resyncMs = options;
+    } else {
+      this.resyncMs = options.resyncMs ?? 10_000;
+      this.onUserChange = options.onUserChange;
+    }
+  }
 
   handle(frame: SignalFrame) {
     const streams = frame.audio_stream_id_info?.streams;
@@ -52,7 +77,19 @@ export class AudioPresence {
         this.streams.set(stream.audio_stream_id, attendeeId);
         if (!this.tracked(attendeeId)) continue;
         this.unconfirmed?.delete(attendeeId);
-        if (this.attendees.has(attendeeId)) continue;
+        if (this.attendees.has(attendeeId)) {
+          if (this.attendees.get(attendeeId) === undefined) {
+            const userId = slackUserId(stream.external_user_id);
+            if (userId) {
+              this.attendees.set(attendeeId, userId);
+              if (!this.users.has(userId)) {
+                this.users.add(userId);
+                this.onUserChange?.({ change: "joined", userId });
+              }
+            }
+          }
+          continue;
+        }
         const userId = slackUserId(stream.external_user_id);
         this.attendees.set(attendeeId, userId);
         this.report("joined", attendeeId, userId);
@@ -88,7 +125,9 @@ export class AudioPresence {
    */
   reset() {
     this.streams.clear();
-    this.unconfirmed = new Set(this.attendees.keys());
+    this.unconfirmed = this.attendees.size
+      ? new Set(this.attendees.keys())
+      : undefined;
     this.stop();
   }
 
@@ -128,6 +167,20 @@ export class AudioPresence {
     const userAttendees = userId
       ? [...this.attendees.values()].filter((id) => id === userId).length
       : 0;
+    let userChange: UserPresenceChange | undefined;
+    if (userId) {
+      if (change === "joined" && !this.users.has(userId)) {
+        this.users.add(userId);
+        userChange = { change: "joined", userId };
+      } else if (
+        change === "left" &&
+        userAttendees === 0 &&
+        this.users.has(userId)
+      ) {
+        this.users.delete(userId);
+        userChange = { change: "left", userId, ...extra };
+      }
+    }
     this.onChange({
       change,
       attendeeId,
@@ -135,5 +188,6 @@ export class AudioPresence {
       userAttendees,
       ...extra,
     });
+    if (userChange) this.onUserChange?.(userChange);
   }
 }
