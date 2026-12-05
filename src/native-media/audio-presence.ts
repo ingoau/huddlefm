@@ -27,8 +27,9 @@ export type PresenceChange = {
 export class AudioPresence {
   private streams = new Map<number, string>();
   private attendees = new Map<string, string | undefined>();
-  // After a rebuilt connection, Chime lists everyone again. Attendees from
-  // before it that aren't listed again by the deadline have left.
+  // After a rebuilt connection, Chime lists everyone again once it has
+  // joined. Attendees from before it that aren't listed again by the deadline,
+  // counted from that listing, have left.
   private unconfirmed?: Set<string>;
   private resyncTimer?: ReturnType<typeof setTimeout>;
 
@@ -41,6 +42,10 @@ export class AudioPresence {
   handle(frame: SignalFrame) {
     const streams = frame.audio_stream_id_info?.streams;
     if (!streams?.length) return;
+    // The first listing of a new session: only now has Chime started to say
+    // who is here, however long the connection took to come back.
+    if (this.unconfirmed && !this.resyncTimer)
+      this.resyncTimer = setTimeout(() => this.settle(), this.resyncMs);
     for (const stream of streams) {
       const attendeeId = stream.attendee_id;
       if (attendeeId) {
@@ -84,8 +89,7 @@ export class AudioPresence {
   reset() {
     this.streams.clear();
     this.unconfirmed = new Set(this.attendees.keys());
-    clearTimeout(this.resyncTimer);
-    this.resyncTimer = setTimeout(() => this.settle(), this.resyncMs);
+    this.stop();
   }
 
   stop() {

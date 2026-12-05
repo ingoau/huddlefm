@@ -94,6 +94,9 @@ test("a rebuilt connection logs only who changed", async () => {
   );
   changes.length = 0;
   tracker.reset();
+  // However long the connection takes to come back, nobody has left yet.
+  await Bun.sleep(20);
+  expect(changes).toEqual([]);
   // Chime lists everyone again, under new stream ids.
   tracker.handle(
     streams(
