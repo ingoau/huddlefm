@@ -128,3 +128,40 @@ test("a rebuilt connection logs only who changed", async () => {
   expect(changes.at(-1)).toMatchObject({ change: "left", attendeeId: "a1" });
   tracker.stop();
 });
+
+test("devices gone over a reconnect all count as gone", async () => {
+  const { tracker, changes } = presence(5);
+  tracker.handle(
+    streams(
+      {
+        audio_stream_id: 1,
+        attendee_id: "a1",
+        external_user_id: external("USAM"),
+      },
+      {
+        audio_stream_id: 2,
+        attendee_id: "a2",
+        external_user_id: external("USAM"),
+      },
+    ),
+  );
+  changes.length = 0;
+  tracker.reset();
+  tracker.handle(
+    streams({
+      audio_stream_id: 9,
+      attendee_id: "b1",
+      external_user_id: external("UB"),
+    }),
+  );
+  await Bun.sleep(20);
+  expect(
+    changes
+      .filter((c) => c.userId === "USAM")
+      .map((c) => [c.change, c.attendeeId, c.userAttendees]),
+  ).toEqual([
+    ["left", "a1", 0],
+    ["left", "a2", 0],
+  ]);
+  tracker.stop();
+});

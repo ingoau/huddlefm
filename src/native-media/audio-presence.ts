@@ -101,11 +101,14 @@ export class AudioPresence {
     this.resyncTimer = undefined;
     const missing = this.unconfirmed ?? new Set<string>();
     this.unconfirmed = undefined;
-    for (const attendeeId of missing) {
-      const userId = this.attendees.get(attendeeId);
-      this.attendees.delete(attendeeId);
+    // Gone all at once, so each line counts the devices left after all of
+    // them.
+    const gone = [...missing].map(
+      (attendeeId) => [attendeeId, this.attendees.get(attendeeId)] as const,
+    );
+    for (const [attendeeId] of gone) this.attendees.delete(attendeeId);
+    for (const [attendeeId, userId] of gone)
       this.report("left", attendeeId, userId, { afterReconnect: true });
-    }
   }
 
   private tracked(attendeeId: string) {
