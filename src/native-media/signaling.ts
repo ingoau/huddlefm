@@ -22,6 +22,7 @@ export type AudioStreamIdInfo = {
   audio_stream_id: number;
   attendee_id?: string;
   muted?: boolean;
+  external_user_id?: string;
   dropped?: boolean;
 };
 

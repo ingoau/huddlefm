@@ -13,6 +13,7 @@ import {
   type ChimeAttendee,
   type ChimeMeeting,
 } from "./chime-link.ts";
+import { AudioPresence } from "./audio-presence.ts";
 import { ContentShares, contentSuffix } from "./content-shares.ts";
 import { DataChannel, dataTopic } from "./data-channel.ts";
 import { FfmpegDecoder, probeDuration, sampleRate } from "./decoder.ts";
@@ -63,6 +64,7 @@ let share: ChimeLink | undefined;
 let videoMode = false;
 let shareFailures = 0;
 let contentShares: ContentShares | undefined;
+let audioPresence: AudioPresence | undefined;
 /** HuddleFM's messages with clients over the Chime data channel. */
 let dataChannel: DataChannel | undefined;
 /** Numbers for entries, so the video worker can tell whose clock it has. */
@@ -135,10 +137,12 @@ async function start(bootstrap: ChimeBootstrap) {
       onSignaling: () => {
         speech?.reset();
         contentShares?.reset();
+        audioPresence?.reset();
       },
       onFrame: (frame) => {
         speech?.handle(frame);
         contentShares?.handle(frame);
+        audioPresence?.handle(frame);
         dataChannel?.handle(frame);
       },
       onConnected: () => {
@@ -158,6 +162,18 @@ async function start(bootstrap: ChimeBootstrap) {
   );
   link = chime;
   speech = new SpeechSignals(chime.attendeeId, audio.ducking, audio.applyDuck);
+  // Who the bot hears, next to Slack's own view of the huddle, so a report
+  // that HuddleFM missed someone can be checked against their audio.
+  audioPresence = new AudioPresence(chime.attendeeId, (change) =>
+    log(
+      "info",
+      `huddle_audio_${change.change}`,
+      change.change === "joined"
+        ? "Huddle audio attendee joined"
+        : "Huddle audio attendee left",
+      change,
+    ),
+  );
   contentShares = new ContentShares(chime.attendeeId, (count) =>
     emit("content_shares", { count }),
   );
@@ -485,6 +501,7 @@ function finish(code: number, reason?: string) {
   finishing ??= (async () => {
     clearInterval(pacer);
     clearInterval(statsTimer);
+    audioPresence?.stop();
     engine?.dispose();
     await card?.stop();
     const content = share;
