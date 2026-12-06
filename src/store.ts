@@ -62,6 +62,10 @@ export type ScrobblingMode = (typeof scrobblingModes)[number];
 // What a listener lets the huddle mix draw on: the songs they have added or
 // liked in HuddleFM, and their listening on each scrobbling service.
 export const huddleMixSources = ["added", "lastfm", "listenbrainz"] as const;
+
+// Told once to a host who turned controls channels off, so they know where
+// the player went and how to reach it.
+export const companionOptOutNotice = "companion_channels_off";
 export type HuddleMixSource = (typeof huddleMixSources)[number];
 
 // The sources a listener could give the huddle mix right now: their HuddleFM
@@ -2718,6 +2722,8 @@ export class Store {
       "companion_channels = ?",
       enabled ? 1 : 0,
     );
+    // Turning it off again later tells them again where the player is.
+    if (enabled) this.unmarkNoticeShown(userId, companionOptOutNotice);
   }
 
   setScrobblingMode(userId: string, mode: ScrobblingMode) {

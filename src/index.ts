@@ -2738,16 +2738,16 @@ await slackHuddle.start((event) => {
           event.threadTs === coordinator.room.huddleThreadTs;
         // Someone in the huddle who turned controls channels off is added
         // when they ask for the player.
+        const optedOut = !store.companionChannelsEnabled(event.userId);
         const asked =
           mentionedInHuddleThread &&
-          coordinator.hasParticipant(event.userId) &&
-          !store.companionChannelsEnabled(event.userId);
+          optedOut &&
+          coordinator.hasParticipant(event.userId);
         if (mentionedInHuddleThread && companionId) {
           void (
             asked
               ? companions.add(companionId, event.userId, "asked").then(
-                  () =>
-                    `I’ve added you to <#${companionId}>, where the player is.`,
+                  () => `You’re in <#${companionId}>, where the player is.`,
                   (error) => {
                     log.warn(
                       {
@@ -2762,7 +2762,9 @@ await slackHuddle.start((event) => {
                   },
                 )
               : Promise.resolve(
-                  `Player controls are in <#${companionId}>. Mention me here with a request to control the session.`,
+                  // Someone who turned controls channels off may only hear
+                  // this in a DM, where "here" isn't the thread.
+                  `Player controls are in <#${companionId}>. Mention me ${optedOut ? "in the huddle’s thread" : "here"} with a request to control the session.`,
                 )
           )
             .then((text) =>
@@ -2876,6 +2878,9 @@ await slackHuddle.start((event) => {
           );
       return;
     }
+    // Leaving takes back asking to be added, for someone who turned
+    // controls channels off.
+    companions.left(event.channelId, event.userId);
     if (coordinator.hasParticipant(event.userId))
       void companions
         .add(event.channelId, event.userId)

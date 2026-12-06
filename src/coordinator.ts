@@ -8465,6 +8465,16 @@ export class Coordinator {
           this.id,
         );
         let newlyEnabled = false;
+        // Saved before anything that calls out and can fail.
+        const companionChannels = checked(state.companion_channels?.enabled);
+        if (
+          companionChannels !== undefined &&
+          companionChannels !== userSettings.companionChannels
+        )
+          this.scrobbling.setCompanionChannels(
+            interaction.userId,
+            companionChannels,
+          );
         // The mode is in every submission, but only a change to it applies:
         // setting it drops pending scrobbles the new mode would not send.
         const mode = selected(state.scrobbling_mode?.mode, scrobblingModes);
@@ -8513,15 +8523,6 @@ export class Coordinator {
         const sources = submittedHuddleMixSources(state.huddle_mix);
         if (sources)
           this.scrobbling.setHuddleMixSources(interaction.userId, sources);
-        const companionChannels = checked(state.companion_channels?.enabled);
-        if (
-          companionChannels !== undefined &&
-          companionChannels !== userSettings.companionChannels
-        )
-          this.scrobbling.setCompanionChannels(
-            interaction.userId,
-            companionChannels,
-          );
         const sessionEnabled = this.scrobbling.sessionEnabled(
           this.id,
           interaction.userId,

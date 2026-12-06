@@ -1,7 +1,7 @@
 import { logger } from "./logger.ts";
 import type { SlackAppAdapter } from "./slack-app.ts";
 import type { SlackHuddleAdapter } from "./slack-huddle.ts";
-import type { Store } from "./store.ts";
+import { companionOptOutNotice, type Store } from "./store.ts";
 
 const cleanupDelayMs = 10 * 60_000;
 const log = logger.child({ component: "companion-channels" });
@@ -14,6 +14,9 @@ export class CompanionChannels {
   private timer?: ReturnType<typeof setInterval>;
   private cleaning = false;
   private membership = new Map<string, Promise<void>>();
+  // People who turned controls channels off but asked to be in a huddle's,
+  // by its source channel, so a channel that replaces it adds them too.
+  private requested = new Set<string>();
 
   constructor(
     private store: Store,
@@ -117,6 +120,14 @@ export class CompanionChannels {
     );
   }
 
+  /**
+   * The user left the channel themselves, so the one they asked for no longer
+   * holds.
+   */
+  left(channelId: string, userId: string) {
+    this.requested.delete(this.requestKey(channelId, userId));
+  }
+
   removeLater(channelId: string, userId: string, now = Date.now()) {
     if (userId !== this.userId)
       this.store.scheduleCompanionRemoval(
@@ -198,12 +209,14 @@ export class CompanionChannels {
       );
       if (current === undefined)
         await this.invite(job.channelId, job.userId, "joined");
-      else if (current === job.dueAt)
+      else if (current === job.dueAt) {
         this.store.completeCompanionRemoval(
           job.channelId,
           job.userId,
           job.dueAt,
         );
+        this.left(job.channelId, job.userId);
+      }
     });
   }
 
@@ -228,12 +241,23 @@ export class CompanionChannels {
     userId: string,
     reason: InviteReason,
   ) {
-    if (
-      reason !== "asked" &&
+    const key = this.requestKey(channelId, userId);
+    if (reason === "asked") this.requested.add(key);
+    else if (
       userId !== this.userId &&
+      !this.requested.has(key) &&
       !this.store.companionChannelsEnabled(userId)
-    )
+    ) {
+      if (
+        reason === "host" &&
+        this.store.markNoticeShown(userId, companionOptOutNotice)
+      )
+        await this.notify(
+          userId,
+          `You’ve turned off being added to controls channels, so I haven’t added you to <#${channelId}>, where the player for your huddle is. Mention me in the huddle’s thread to control the music, or with nothing else to be added for that huddle.`,
+        );
       return;
+    }
     const invited = await this.slack.inviteToChannel(channelId, userId);
     // Someone who asked hears back where they asked.
     if (!invited || userId === this.userId || reason === "asked") return;
@@ -246,6 +270,12 @@ export class CompanionChannels {
           "Could not tell user they were added to the companion channel",
         );
       });
+  }
+
+  private requestKey(channelId: string, userId: string) {
+    const sourceChannelId =
+      this.store.sourceChannelForCompanion(channelId) ?? channelId;
+    return `${sourceChannelId}:${userId}`;
   }
 
   private async create(sourceChannelId: string) {
