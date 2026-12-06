@@ -792,6 +792,7 @@ test("persists global user scrobbling settings and deduplicates queued submissio
     huddleMixSources: ["added"],
     mode: "always",
     scrobbleOwnTracks: false,
+    companionChannels: true,
   });
   store.setLastFmPending("user", "pending", 10);
   store.connectLastFm("user", "last-user", "session-key");
@@ -808,6 +809,7 @@ test("persists global user scrobbling settings and deduplicates queued submissio
     huddleMixSources: ["added", "lastfm", "listenbrainz"],
     mode: "always",
     scrobbleOwnTracks: false,
+    companionChannels: true,
   });
   store.disconnectListenBrainz("user");
   expect(store.getUserScrobbling("user")).toEqual({
@@ -819,6 +821,7 @@ test("persists global user scrobbling settings and deduplicates queued submissio
     huddleMixSources: ["added", "lastfm"],
     mode: "always",
     scrobbleOwnTracks: false,
+    companionChannels: true,
   });
   const track = {
     id: "track",
@@ -1775,6 +1778,43 @@ test("forgetting a user keeps them out of the huddle mix if they opted out", () 
   expect(store.getUserScrobbling("U2").huddleMixOptIn).toBe(true);
   expect(store.userData("U2").likes.count).toBe(0);
   store.close();
+});
+
+test("keeps whether a user is added to controls channels", () => {
+  const store = new Store(":memory:");
+  // Everyone is added until they say otherwise.
+  expect(store.companionChannelsEnabled("U1")).toBe(true);
+  store.setCompanionChannels("U1", false);
+  expect(store.companionChannelsEnabled("U1")).toBe(false);
+  expect(store.getUserScrobbling("U1").companionChannels).toBe(false);
+  // Forgetting them must not add them back.
+  store.forgetUser("U1");
+  expect(store.companionChannelsEnabled("U1")).toBe(false);
+  store.setCompanionChannels("U1", true);
+  expect(store.companionChannelsEnabled("U1")).toBe(true);
+  store.setScrobbleOwnTracks("U2", true);
+  store.forgetUser("U2");
+  expect(store.companionChannelsEnabled("U2")).toBe(true);
+  store.close();
+});
+
+test("adds users to controls channels in databases from before the setting", () => {
+  const directory = mkdtempSync(join(tmpdir(), "huddlefm-store-"));
+  const path = join(directory, "store.sqlite");
+  let store = new Store(path);
+  store.setScrobbleOwnTracks("U1", true);
+  store.close();
+
+  const legacy = new Database(path);
+  legacy.run("ALTER TABLE user_scrobbling DROP COLUMN companion_channels");
+  legacy.close();
+
+  store = new Store(path);
+  expect(store.companionChannelsEnabled("U1")).toBe(true);
+  store.setCompanionChannels("U1", false);
+  expect(store.companionChannelsEnabled("U1")).toBe(false);
+  store.close();
+  rmSync(directory, { recursive: true });
 });
 
 test("keeps a session's mode, captions and watching time, and a track's kind and form", () => {

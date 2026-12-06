@@ -2085,7 +2085,13 @@ async function mentionEphemeral(
       },
       "Mention ephemeral failed in source channel; retrying in companion channel",
     );
-    await slackApp.ephemeral(fallbackChannelId, userId, text);
+    await slackApp
+      .ephemeral(fallbackChannelId, userId, text)
+      .catch(async (fallbackError) => {
+        // Someone who turned controls channels off isn't in this one.
+        if (store.companionChannelsEnabled(userId)) throw fallbackError;
+        await slackApp.dm(userId, text);
+      });
   }
 }
 
@@ -2730,19 +2736,50 @@ await slackHuddle.start((event) => {
           Boolean(companionId) &&
           event.channelId === coordinator.room.sourceChannelId &&
           event.threadTs === coordinator.room.huddleThreadTs;
+        // Someone in the huddle is added when they ask for the player, which
+        // reaches anyone who turned controls channels off, or turned them
+        // back on after joining.
+        const optedOut = !store.companionChannelsEnabled(event.userId);
+        const asked =
+          mentionedInHuddleThread && coordinator.hasParticipant(event.userId);
+        // Someone who turned controls channels off may only hear this in a
+        // DM, where "here" isn't the thread.
+        const hint = `Player controls are in <#${companionId}>. Mention me ${optedOut ? "in the huddle’s thread" : "here"} with a request to control the session.`;
         if (mentionedInHuddleThread && companionId) {
-          void mentionEphemeral(
-            event.channelId,
-            event.userId,
-            `Player controls are in <#${companionId}>. Mention me here with a request to control the session.`,
-            event.threadTs,
-            companionId,
-          ).catch(
-            hintFailed(
-              "companion_mention_hint_failed",
-              "Could not send companion channel mention hint",
-            ),
-          );
+          void (
+            asked
+              ? companions.add(companionId, event.userId, "asked").then(
+                  () => hint,
+                  (error) => {
+                    log.warn(
+                      {
+                        event: "requested_companion_invite_failed",
+                        channelId: companionId,
+                        userId: event.userId,
+                        err: error,
+                      },
+                      "Could not add user who asked for the companion channel",
+                    );
+                    return `I couldn’t add you to the HuddleFM controls channel: ${safeError(error)}`;
+                  },
+                )
+              : Promise.resolve(hint)
+          )
+            .then((text) =>
+              mentionEphemeral(
+                event.channelId,
+                event.userId,
+                text,
+                event.threadTs,
+                companionId,
+              ),
+            )
+            .catch(
+              hintFailed(
+                "companion_mention_hint_failed",
+                "Could not send companion channel mention hint",
+              ),
+            );
         }
         void coordinator
           .repost()
@@ -2839,6 +2876,9 @@ await slackHuddle.start((event) => {
           );
       return;
     }
+    // Leaving takes back asking to be added, for someone who turned
+    // controls channels off.
+    companions.left(event.channelId, event.userId);
     if (coordinator.hasParticipant(event.userId))
       void companions
         .add(event.channelId, event.userId)

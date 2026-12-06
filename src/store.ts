@@ -62,6 +62,10 @@ export type ScrobblingMode = (typeof scrobblingModes)[number];
 // What a listener lets the huddle mix draw on: the songs they have added or
 // liked in HuddleFM, and their listening on each scrobbling service.
 export const huddleMixSources = ["added", "lastfm", "listenbrainz"] as const;
+
+// Told once to a host who turned controls channels off, so they know where
+// the player went and how to reach it.
+export const companionOptOutNotice = "companion_channels_off";
 export type HuddleMixSource = (typeof huddleMixSources)[number];
 
 // The sources a listener could give the huddle mix right now: their HuddleFM
@@ -362,6 +366,9 @@ export type UserScrobbling = {
   // Songs the listener adds themselves scrobble without asking, when their
   // mode asks first.
   scrobbleOwnTracks: boolean;
+  // HuddleFM adds the user to a huddle's controls channel when they join it.
+  // Off, they stay out unless they ask to be added.
+  companionChannels: boolean;
 };
 
 export type CanvasStats = ReturnType<Store["canvasStats"]>;
@@ -468,6 +475,7 @@ const addedColumns = [
   ["user_scrobbling", "huddle_mix_lastfm", "INTEGER NOT NULL DEFAULT 1"],
   ["user_scrobbling", "huddle_mix_listenbrainz", "INTEGER NOT NULL DEFAULT 1"],
   ["user_scrobbling", "scrobble_own_tracks", "INTEGER NOT NULL DEFAULT 0"],
+  ["user_scrobbling", "companion_channels", "INTEGER NOT NULL DEFAULT 1"],
   ["scrobbles", "confirmed", "INTEGER NOT NULL DEFAULT 0"],
   ["sessions", "media_mode", "TEXT NOT NULL DEFAULT 'music'"],
   ["sessions", "captions", "INTEGER NOT NULL DEFAULT 0"],
@@ -794,6 +802,7 @@ export class Store {
         huddle_mix_listenbrainz INTEGER NOT NULL DEFAULT 1,
         mode TEXT NOT NULL DEFAULT 'always',
         scrobble_own_tracks INTEGER NOT NULL DEFAULT 0,
+        companion_channels INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS session_scrobbling (
@@ -2312,11 +2321,12 @@ export class Store {
    * Everything kept about the user that is theirs alone: what they added,
    * heard, liked and skipped, their scrobbles, the sessions saved to their
    * account, and their accounts and choices. Sessions they saved to a
-   * channel belong to the channel, and stay, as does an opt-out of the
-   * huddle mix.
+   * channel belong to the channel, and stay, as do an opt-out of the
+   * huddle mix and of controls channels.
    */
   forgetUser(userId: string) {
-    // Forgetting a user must not opt them back into the huddle mix.
+    // Forgetting a user must not opt them back into the huddle mix, or into
+    // being added to controls channels.
     const before = this.getUserScrobbling(userId);
     const mixesAdded =
       before.huddleMixOptIn && before.huddleMixSources.includes("added");
@@ -2343,6 +2353,7 @@ export class Store {
       this.db.query("DELETE FROM user_notices WHERE user_id = ?").run(userId);
       this.queueWrappedDeletionsForUser(userId);
       if (!mixesAdded) this.setHuddleMixSources(userId, { added: false });
+      if (!before.companionChannels) this.setCompanionChannels(userId, false);
     })();
   }
 
@@ -2671,6 +2682,7 @@ export class Store {
         huddleMixSources: ["added"],
         mode: "always",
         scrobbleOwnTracks: false,
+        companionChannels: true,
       };
     const saved = savedHuddleMixSources(row);
     const sources = usableHuddleMixSources({
@@ -2692,7 +2704,26 @@ export class Store {
       huddleMixSources: sources,
       mode: modeOf(scrobblingModes, row.mode) ?? "always",
       scrobbleOwnTracks: Boolean(row.scrobble_own_tracks),
+      companionChannels: row.companion_channels !== 0,
     });
+  }
+
+  /** Whether HuddleFM adds the user to controls channels by itself. */
+  companionChannelsEnabled(userId: string) {
+    const row = this.db
+      .query("SELECT companion_channels FROM user_scrobbling WHERE user_id = ?")
+      .get(userId) as { companion_channels: number } | null;
+    return row?.companion_channels !== 0;
+  }
+
+  setCompanionChannels(userId: string, enabled: boolean) {
+    this.updateUserScrobbling(
+      userId,
+      "companion_channels = ?",
+      enabled ? 1 : 0,
+    );
+    // Turning it off again later tells them again where the player is.
+    if (enabled) this.unmarkNoticeShown(userId, companionOptOutNotice);
   }
 
   setScrobblingMode(userId: string, mode: ScrobblingMode) {

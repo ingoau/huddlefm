@@ -101,6 +101,7 @@ export class ScrobbleDispatcher {
       huddleMixUsable: usableHuddleMixSources(value),
       mode: value.mode,
       scrobbleOwnTracks: value.scrobbleOwnTracks,
+      companionChannels: value.companionChannels,
       configured: lastFmConnected || listenBrainzConnected,
       enabledIntegration:
         (lastFmConnected && value.lastFmEnabled) ||
@@ -125,6 +126,15 @@ export class ScrobbleDispatcher {
       "own_tracks_changed",
       "Scrobbling of own tracks changed",
       { enabled },
+    );
+  }
+
+  // Not a scrobbling setting, but kept with the user's others.
+  setCompanionChannels(userId: string, enabled: boolean) {
+    this.store.setCompanionChannels(userId, enabled);
+    log.info(
+      { event: "companion_channels_changed", userId, enabled },
+      "Controls channel opt-in changed",
     );
   }
 

@@ -4446,6 +4446,7 @@ test("user settings remove saved scrobbling credentials", async () => {
     huddleMixSources: ["added"],
     mode: "always",
     scrobbleOwnTracks: false,
+    companionChannels: true,
   });
   await test.coordinator.endFromSlack();
   userStore.close();
@@ -4506,6 +4507,37 @@ test("the You tab saves where and whether a user scrobbles", async () => {
   expect(userStore.getSessionScrobbling(test.coordinator.id, "host")).toBe(
     false,
   );
+  await test.coordinator.endFromSlack();
+  userStore.close();
+});
+
+test("the You tab saves whether a user is added to controls channels", async () => {
+  const userStore = new Store(":memory:");
+  const scrobbling = new ScrobbleDispatcher(userStore, {});
+  const test = setup(undefined, undefined, undefined, scrobbling, userStore);
+  await test.coordinator.start();
+  await test.coordinator.action(interaction(test.coordinator, "open_settings"));
+  const you = JSON.stringify(await settingsTab(test, "host", "you"));
+  // Shown whether or not the user scrobbles.
+  expect(you).toContain('"block_id":"companion_channels"');
+  expect(you).toContain("Add me to controls channels");
+
+  const save = interaction(
+    test.coordinator,
+    "save_settings",
+    "",
+    "view_submission",
+  );
+  save.state = { companion_channels: { enabled: { selected_options: [] } } };
+  await test.coordinator.action(save);
+  expect(userStore.companionChannelsEnabled("host")).toBe(false);
+  save.state = {
+    companion_channels: {
+      enabled: { selected_options: [{ value: "enabled" }] },
+    },
+  };
+  await test.coordinator.action(save);
+  expect(userStore.companionChannelsEnabled("host")).toBe(true);
   await test.coordinator.endFromSlack();
   userStore.close();
 });

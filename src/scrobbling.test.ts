@@ -62,6 +62,7 @@ test("disconnects saved scrobbling credentials", () => {
     huddleMixUsable: ["added"],
     mode: "always",
     scrobbleOwnTracks: false,
+    companionChannels: true,
     configured: false,
     enabledIntegration: false,
   });

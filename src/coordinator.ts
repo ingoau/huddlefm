@@ -8349,6 +8349,7 @@ export class Coordinator {
         scrobblingMode: settings.mode,
         scrobbleOwnTracks: settings.scrobbleOwnTracks,
         huddleMixSources: settings.huddleMixSources,
+        companionChannels: settings.companionChannels,
         lastFmScrobbling: settings.lastFmEnabled,
         listenBrainzScrobbling: settings.listenBrainzEnabled,
         listenBrainzConnected: settings.listenBrainzConnected,
@@ -8464,6 +8465,16 @@ export class Coordinator {
           this.id,
         );
         let newlyEnabled = false;
+        // Saved before anything that calls out and can fail.
+        const companionChannels = checked(state.companion_channels?.enabled);
+        if (
+          companionChannels !== undefined &&
+          companionChannels !== userSettings.companionChannels
+        )
+          this.scrobbling.setCompanionChannels(
+            interaction.userId,
+            companionChannels,
+          );
         // The mode is in every submission, but only a change to it applies:
         // setting it drops pending scrobbles the new mode would not send.
         const mode = selected(state.scrobbling_mode?.mode, scrobblingModes);
@@ -8531,6 +8542,8 @@ export class Coordinator {
         );
         await this.notice(interaction.userId, message(error));
       }
+      // Their client mod shows their own settings as saved here.
+      this.plugins.refreshYouFor(interaction.userId);
     }
     const current = this.settingsSnapshot();
     const changes = [

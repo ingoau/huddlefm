@@ -447,6 +447,7 @@ export class UserSettings {
       scrobblingMode: settings.mode,
       scrobbleOwnTracks: settings.scrobbleOwnTracks,
       huddleMixSources: settings.huddleMixSources,
+      companionChannels: settings.companionChannels,
       lastFmScrobbling: settings.lastFmEnabled,
       listenBrainzScrobbling: settings.listenBrainzEnabled,
       listenBrainzConnected: settings.listenBrainzConnected,
@@ -472,6 +473,13 @@ export class UserSettings {
     let newlyEnabled = false;
     try {
       const settings = scrobbling.settings(userId);
+      // Saved before anything that calls out and can fail.
+      const companionChannels = checked(state.companion_channels?.enabled);
+      if (
+        companionChannels !== undefined &&
+        companionChannels !== settings.companionChannels
+      )
+        scrobbling.setCompanionChannels(userId, companionChannels);
       const mode = selected(state.scrobbling_mode?.mode, scrobblingModes);
       if (mode && mode !== settings.mode) {
         // It's the default for new huddles, so one going on stays as it is.
