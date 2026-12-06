@@ -8542,6 +8542,8 @@ export class Coordinator {
         );
         await this.notice(interaction.userId, message(error));
       }
+      // Their client mod shows their own settings as saved here.
+      this.plugins.refreshYouFor(interaction.userId);
     }
     const current = this.settingsSnapshot();
     const changes = [

@@ -2736,18 +2736,20 @@ await slackHuddle.start((event) => {
           Boolean(companionId) &&
           event.channelId === coordinator.room.sourceChannelId &&
           event.threadTs === coordinator.room.huddleThreadTs;
-        // Someone in the huddle who turned controls channels off is added
-        // when they ask for the player.
+        // Someone in the huddle is added when they ask for the player, which
+        // reaches anyone who turned controls channels off, or turned them
+        // back on after joining.
         const optedOut = !store.companionChannelsEnabled(event.userId);
         const asked =
-          mentionedInHuddleThread &&
-          optedOut &&
-          coordinator.hasParticipant(event.userId);
+          mentionedInHuddleThread && coordinator.hasParticipant(event.userId);
+        // Someone who turned controls channels off may only hear this in a
+        // DM, where "here" isn't the thread.
+        const hint = `Player controls are in <#${companionId}>. Mention me ${optedOut ? "in the huddle’s thread" : "here"} with a request to control the session.`;
         if (mentionedInHuddleThread && companionId) {
           void (
             asked
               ? companions.add(companionId, event.userId, "asked").then(
-                  () => `You’re in <#${companionId}>, where the player is.`,
+                  () => hint,
                   (error) => {
                     log.warn(
                       {
@@ -2761,11 +2763,7 @@ await slackHuddle.start((event) => {
                     return `I couldn’t add you to the HuddleFM controls channel: ${safeError(error)}`;
                   },
                 )
-              : Promise.resolve(
-                  // Someone who turned controls channels off may only hear
-                  // this in a DM, where "here" isn't the thread.
-                  `Player controls are in <#${companionId}>. Mention me ${optedOut ? "in the huddle’s thread" : "here"} with a request to control the session.`,
-                )
+              : Promise.resolve(hint)
           )
             .then((text) =>
               mentionEphemeral(

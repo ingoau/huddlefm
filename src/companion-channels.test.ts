@@ -131,6 +131,26 @@ test("adds a user who turned controls channels off when they ask", async () => {
   manager.left("companion", "guest");
   await manager.activate("companion", ["guest"]);
   expect(invited).toEqual([]);
+  // So does leaving the huddle, before the channel is cleaned up.
+  await manager.add("companion", "guest", "asked");
+  manager.removeLater("companion", "guest");
+  invited.length = 0;
+  await manager.activate("companion", ["guest"]);
+  expect(invited).toEqual([]);
+  // And ending the session.
+  await manager.add("companion", "guest", "asked");
+  manager.endSession("session", "companion", ["guest"]);
+  invited.length = 0;
+  await manager.activate("companion", ["guest"]);
+  expect(invited).toEqual([]);
+  // A channel no longer the source's still finds the request to take back.
+  await manager.add("companion", "guest", "asked");
+  store.clearCompanionChannel("source");
+  manager.left("companion", "guest");
+  store.setCompanionChannel("source", "companion");
+  invited.length = 0;
+  await manager.activate("companion", ["guest"]);
+  expect(invited).toEqual([]);
   store.close();
 });
 

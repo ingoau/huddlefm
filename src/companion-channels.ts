@@ -17,6 +17,8 @@ export class CompanionChannels {
   // People who turned controls channels off but asked to be in a huddle's,
   // by its source channel, so a channel that replaces it adds them too.
   private requested = new Set<string>();
+  // Each channel's source as first seen, for a channel since replaced.
+  private sources = new Map<string, string>();
 
   constructor(
     private store: Store,
@@ -129,6 +131,8 @@ export class CompanionChannels {
   }
 
   removeLater(channelId: string, userId: string, now = Date.now()) {
+    // Leaving the huddle ends what they asked for in it.
+    this.left(channelId, userId);
     if (userId !== this.userId)
       this.store.scheduleCompanionRemoval(
         channelId,
@@ -165,9 +169,11 @@ export class CompanionChannels {
 
   private scheduleRemovals(channelId: string, userIds: Iterable<string>) {
     const deadline = Date.now() + cleanupDelayMs;
-    for (const userId of userIds)
+    for (const userId of userIds) {
+      this.left(channelId, userId);
       if (userId !== this.userId)
         this.store.scheduleCompanionRemoval(channelId, userId, deadline);
+    }
     return deadline;
   }
 
@@ -273,8 +279,9 @@ export class CompanionChannels {
   }
 
   private requestKey(channelId: string, userId: string) {
-    const sourceChannelId =
-      this.store.sourceChannelForCompanion(channelId) ?? channelId;
+    const known = this.store.sourceChannelForCompanion(channelId);
+    if (known) this.sources.set(channelId, known);
+    const sourceChannelId = known ?? this.sources.get(channelId) ?? channelId;
     return `${sourceChannelId}:${userId}`;
   }
 
