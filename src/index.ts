@@ -2085,7 +2085,13 @@ async function mentionEphemeral(
       },
       "Mention ephemeral failed in source channel; retrying in companion channel",
     );
-    await slackApp.ephemeral(fallbackChannelId, userId, text);
+    await slackApp
+      .ephemeral(fallbackChannelId, userId, text)
+      .catch(async (fallbackError) => {
+        // Someone who turned controls channels off isn't in this one.
+        if (store.companionChannelsEnabled(userId)) throw fallbackError;
+        await slackApp.dm(userId, text);
+      });
   }
 }
 
@@ -2730,19 +2736,50 @@ await slackHuddle.start((event) => {
           Boolean(companionId) &&
           event.channelId === coordinator.room.sourceChannelId &&
           event.threadTs === coordinator.room.huddleThreadTs;
+        // Someone in the huddle who turned controls channels off is added
+        // when they ask for the player.
+        const asked =
+          mentionedInHuddleThread &&
+          coordinator.hasParticipant(event.userId) &&
+          !store.companionChannelsEnabled(event.userId);
         if (mentionedInHuddleThread && companionId) {
-          void mentionEphemeral(
-            event.channelId,
-            event.userId,
-            `Player controls are in <#${companionId}>. Mention me here with a request to control the session.`,
-            event.threadTs,
-            companionId,
-          ).catch(
-            hintFailed(
-              "companion_mention_hint_failed",
-              "Could not send companion channel mention hint",
-            ),
-          );
+          void (
+            asked
+              ? companions.add(companionId, event.userId, "asked").then(
+                  () =>
+                    `I’ve added you to <#${companionId}>, where the player is.`,
+                  (error) => {
+                    log.warn(
+                      {
+                        event: "requested_companion_invite_failed",
+                        channelId: companionId,
+                        userId: event.userId,
+                        err: error,
+                      },
+                      "Could not add user who asked for the companion channel",
+                    );
+                    return `I couldn’t add you to the HuddleFM controls channel: ${safeError(error)}`;
+                  },
+                )
+              : Promise.resolve(
+                  `Player controls are in <#${companionId}>. Mention me here with a request to control the session.`,
+                )
+          )
+            .then((text) =>
+              mentionEphemeral(
+                event.channelId,
+                event.userId,
+                text,
+                event.threadTs,
+                companionId,
+              ),
+            )
+            .catch(
+              hintFailed(
+                "companion_mention_hint_failed",
+                "Could not send companion channel mention hint",
+              ),
+            );
         }
         void coordinator
           .repost()

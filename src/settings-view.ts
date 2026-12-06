@@ -244,6 +244,7 @@ export function parseSettingsMetadata(metadata: unknown): SettingsMetadata {
 
 // The You tab's inputs, which no longer hold once the user's data is deleted.
 const userFormBlocks = [
+  "companion_channels",
   "huddle_mix",
   "session_scrobbling",
   "scrobbling_mode",
@@ -288,6 +289,7 @@ export const defaultUserSettings: UserSettingsView = {
   huddleMixUsable: ["added"],
   mode: "always",
   scrobbleOwnTracks: false,
+  companionChannels: true,
   configured: false,
   sessionEnabled: false,
 };

@@ -33,6 +33,7 @@ const user: UserSettingsView = {
   huddleMixUsable: ["added", "lastfm"],
   mode: "always",
   scrobbleOwnTracks: false,
+  companionChannels: true,
   configured: true,
   sessionEnabled: true,
 };
@@ -89,6 +90,7 @@ test("the You tab needs the viewer's own settings", () => {
   const fields = settingFields({ access: everything, session, user });
   const you = fields.filter((field) => field.tab === "you");
   expect(you.map((field) => field.id)).toEqual([
+    "companion_channels",
     "huddle_mix",
     "session_scrobbling",
     "scrobbling_mode",

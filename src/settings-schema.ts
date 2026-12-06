@@ -60,6 +60,8 @@ export type UserSettingsView = {
   huddleMixUsable: readonly HuddleMixSource[];
   mode: ScrobblingMode;
   scrobbleOwnTracks: boolean;
+  // Whether HuddleFM adds the user to huddles' controls channels.
+  companionChannels: boolean;
   configured: boolean;
   sessionEnabled?: boolean;
 };
@@ -395,6 +397,18 @@ const entries: Entry[] = [
         ...permissionPresets[value as keyof typeof permissionPresets],
       ],
     })),
+  },
+  {
+    id: "companion_channels",
+    tab: "you",
+    label: "Controls channels",
+    hint: "When HuddleFM can't post in a huddle's channel, it adds the people in the huddle to a private channel with the player. Turned off, you can still mention HuddleFM in the huddle's thread to control the music, or with nothing else to be added for that huddle.",
+    optional: true,
+    requires: "self",
+    kind: "toggle",
+    text: "Add me to controls channels",
+    visible: ({ user }) => Boolean(user),
+    value: ({ user }) => user!.companionChannels,
   },
   {
     id: "huddle_mix",

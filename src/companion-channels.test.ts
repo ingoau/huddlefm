@@ -83,6 +83,34 @@ test("creates and reconciles a companion channel", async () => {
   store.close();
 });
 
+test("leaves out users who turned controls channels off", async () => {
+  const { store, manager, invited, removed, dms } = setup();
+  store.setCompanionChannels("host", false);
+  store.setCompanionChannels("guest", false);
+  expect(await manager.prepare("source", "host")).toBe("companion");
+  await manager.activate("companion", ["host", "guest", "friend"]);
+  // Leaving the channel and being re-added on the way back doesn't add them
+  // either.
+  await manager.add("companion", "guest");
+  expect(invited).toEqual(["friend"]);
+  // They are still in the huddle, so they may stay if they are in it.
+  expect(removed).toEqual(["stale"]);
+  expect(dms).toEqual([
+    "friend:You joined a huddle in <#source>, so I've added you to <#companion> to control the music.",
+  ]);
+  store.close();
+});
+
+test("adds a user who turned controls channels off when they ask", async () => {
+  const { store, manager, invited, dms } = setup();
+  store.setCompanionChannels("guest", false);
+  await manager.add("companion", "guest", "asked");
+  expect(invited).toEqual(["guest"]);
+  // They hear back in the thread they asked in, not in a DM.
+  expect(dms).toEqual([]);
+  store.close();
+});
+
 test("continues when companion posting restrictions fail", async () => {
   const { store, manager, invited, dms } = setup(false, true);
   expect(await manager.prepare("source", "host")).toBe("companion");

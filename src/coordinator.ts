@@ -8349,6 +8349,7 @@ export class Coordinator {
         scrobblingMode: settings.mode,
         scrobbleOwnTracks: settings.scrobbleOwnTracks,
         huddleMixSources: settings.huddleMixSources,
+        companionChannels: settings.companionChannels,
         lastFmScrobbling: settings.lastFmEnabled,
         listenBrainzScrobbling: settings.listenBrainzEnabled,
         listenBrainzConnected: settings.listenBrainzConnected,
@@ -8512,6 +8513,15 @@ export class Coordinator {
         const sources = submittedHuddleMixSources(state.huddle_mix);
         if (sources)
           this.scrobbling.setHuddleMixSources(interaction.userId, sources);
+        const companionChannels = checked(state.companion_channels?.enabled);
+        if (
+          companionChannels !== undefined &&
+          companionChannels !== userSettings.companionChannels
+        )
+          this.scrobbling.setCompanionChannels(
+            interaction.userId,
+            companionChannels,
+          );
         const sessionEnabled = this.scrobbling.sessionEnabled(
           this.id,
           interaction.userId,

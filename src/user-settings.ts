@@ -447,6 +447,7 @@ export class UserSettings {
       scrobblingMode: settings.mode,
       scrobbleOwnTracks: settings.scrobbleOwnTracks,
       huddleMixSources: settings.huddleMixSources,
+      companionChannels: settings.companionChannels,
       lastFmScrobbling: settings.lastFmEnabled,
       listenBrainzScrobbling: settings.listenBrainzEnabled,
       listenBrainzConnected: settings.listenBrainzConnected,
@@ -503,6 +504,12 @@ export class UserSettings {
       }
       const sources = submittedHuddleMixSources(state.huddle_mix);
       if (sources) scrobbling.setHuddleMixSources(userId, sources);
+      const companionChannels = checked(state.companion_channels?.enabled);
+      if (
+        companionChannels !== undefined &&
+        companionChannels !== settings.companionChannels
+      )
+        scrobbling.setCompanionChannels(userId, companionChannels);
     } catch (error) {
       log.error(
         { event: "scrobbling_settings_failed", userId, err: error },

@@ -157,6 +157,22 @@ test("saves the user's own scrobbling settings", async () => {
   expect(audited).toContain("settings.changed");
 });
 
+test("saves whether the user is added to controls channels", async () => {
+  const { store, settings, calls } = setup();
+  await settings.action(interaction(openPersonalSettingsAction));
+  const opened = calls.find((call) => call.method === "modal")?.view;
+  // Offered to someone who doesn't scrobble too.
+  expect(blockIds(opened)).toContain("companion_channels");
+  await settings.action(
+    interaction("save_settings", {
+      type: "view_submission",
+      metadata: JSON.stringify({ sessionId: personalSettingsId }),
+      state: { companion_channels: { enabled: { selected_options: [] } } },
+    }),
+  );
+  expect(store.companionChannelsEnabled("user")).toBe(false);
+});
+
 test("disconnecting redraws Settings", async () => {
   const { store, scrobbling, settings, calls } = setup();
   store.connectLastFm("user", "last-user", "session-key");

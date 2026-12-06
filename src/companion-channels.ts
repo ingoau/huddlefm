@@ -6,7 +6,9 @@ import type { Store } from "./store.ts";
 const cleanupDelayMs = 10 * 60_000;
 const log = logger.child({ component: "companion-channels" });
 
-type InviteReason = "host" | "joined";
+// Why a user is added: they started the session, they joined its huddle, or
+// they asked to be, which adds even someone who turned controls channels off.
+type InviteReason = "host" | "joined" | "asked";
 
 export class CompanionChannels {
   private timer?: ReturnType<typeof setInterval>;
@@ -226,8 +228,15 @@ export class CompanionChannels {
     userId: string,
     reason: InviteReason,
   ) {
+    if (
+      reason !== "asked" &&
+      userId !== this.userId &&
+      !this.store.companionChannelsEnabled(userId)
+    )
+      return;
     const invited = await this.slack.inviteToChannel(channelId, userId);
-    if (!invited || userId === this.userId) return;
+    // Someone who asked hears back where they asked.
+    if (!invited || userId === this.userId || reason === "asked") return;
     const sourceChannelId = this.store.sourceChannelForCompanion(channelId);
     await this.app
       .dm(userId, inviteNotice(channelId, sourceChannelId, reason))
