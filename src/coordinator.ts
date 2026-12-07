@@ -2028,6 +2028,7 @@ export class Coordinator {
     options: { awaitPreparation?: boolean; withVideoMode?: boolean } = {},
   ) {
     throwIfAborted(signal);
+    const awaitPreparation = options.awaitPreparation !== false;
     // A result added twice would be the same song twice, so once is enough.
     const list = [
       ...new Set(typeof references === "string" ? [references] : references),
@@ -2133,7 +2134,9 @@ export class Coordinator {
         pending = this.stageEntries(userId, fit.items);
         await this.render();
         this.queueChanged();
-        throwIfAborted(signal);
+        // A caller that doesn't wait for downloads is answered once the songs
+        // are queued, so an abort after this point leaves them there.
+        if (awaitPreparation) throwIfAborted(signal);
         if (pending.length) void this.recommendations?.refreshUser(userId);
         return { pending, heldAutoplay, omitted: fit.omitted };
       } catch (error) {
@@ -2162,31 +2165,45 @@ export class Coordinator {
     const abortPreparations = () => {
       for (const { controller } of committed.pending) controller.abort();
     };
-    const rollback = async () => {
-      abortPreparations();
-      await this.rollbackAgentAdd(committed.pending, committed.heldAutoplay);
-    };
-    if (signal?.aborted) {
-      await rollback();
-      throwIfAborted(signal);
-    }
-    signal?.addEventListener("abort", abortPreparations, { once: true });
-    const settled = this.settleAgentAdd(
-      committed,
-      signal,
-      abortPreparations,
-      rollback,
-    );
-    if (options.awaitPreparation !== false)
-      return settled.then((result) => {
+    if (awaitPreparation) {
+      const rollback = async () => {
+        abortPreparations();
+        await this.rollbackAgentAdd(committed.pending, committed.heldAutoplay);
+      };
+      if (signal?.aborted) {
+        await rollback();
+        throwIfAborted(signal);
+      }
+      signal?.addEventListener("abort", abortPreparations, { once: true });
+      return this.settleAgentAdd(
+        committed,
+        signal,
+        abortPreparations,
+        rollback,
+      ).then((result) => {
         // Those that couldn't be found first, then those that couldn't be
         // downloaded.
         const all = [...failed, ...(result.failed ?? [])];
         return { ...result, ...(all.length ? { failed: all } : {}) };
       });
+    }
     // Downloads can take minutes, so a caller that opts out gets its answer
     // once the songs are queued; a song that later fails to prepare leaves the
-    // queue with a `queue.removed` event instead.
+    // queue with a `queue.removed` event and a notice to whoever added it.
+    // The songs are queued by now, so neither the caller's signal nor a
+    // failure while settling takes them back out; the autoplay they replaced
+    // goes, as it would have once they were ready, unless settling already
+    // dealt with it.
+    const settled = this.settleAgentAdd(
+      committed,
+      undefined,
+      () => {},
+      () =>
+        this.enqueue(async () => {
+          await this.destroyQueuedAutoplay(committed.heldAutoplay);
+          await this.render();
+        }),
+    );
     void settled.catch((error) =>
       this.log.warn(
         { event: "agent_add_settle_failed", userId, err: error },
@@ -2255,8 +2272,12 @@ export class Coordinator {
                 },
               ],
         );
+        // The held autoplay is dealt with here, so a rollback after this
+        // leaves it alone, even once it has moved on from the queue.
+        const held = committed.heldAutoplay;
+        committed.heldAutoplay = [];
         if (!remaining.length) {
-          this.restoreQueuedAutoplay(committed.heldAutoplay);
+          this.restoreQueuedAutoplay(held);
           await this.render();
           return {
             ok: false as const,
@@ -2264,7 +2285,7 @@ export class Coordinator {
             failed,
           };
         }
-        await this.destroyQueuedAutoplay(committed.heldAutoplay);
+        await this.destroyQueuedAutoplay(held);
         return {
           ok: true as const,
           added: remaining.map((track) => ({

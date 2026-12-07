@@ -253,7 +253,7 @@ export function agentTools(coordinator: Coordinator, userId: string) {
         coordinator.agentSearchTracks(userId, query, abortSignal),
     }),
     add_tracks: tool({
-      description: `Add one or more search results or media URLs to the queue, in the order given. Prefer references from search_tracks. If some can't be added, the rest still are, and failed says why for each.${
+      description: `Add one or more search results or media URLs to the queue, in the order given. Prefer references from search_tracks. If some can't be added, the rest still are, and failed says why for each. It returns once they're queued; they download in the background, and one that fails to download later leaves the queue and the person who added it is told.${
         video ? "" : " A video link plays as audio unless withVideoMode is set."
       }`,
       inputSchema: video
@@ -262,7 +262,10 @@ export function agentTools(coordinator: Coordinator, userId: string) {
           }) as unknown as typeof addSchema)
         : addSchema,
       execute: async ({ references, withVideoMode }, { abortSignal }) =>
+        // Downloads can take minutes for a long list, longer than the agent
+        // may run, so it answers once the songs are queued.
         coordinator.agentAdd(userId, references, abortSignal, {
+          awaitPreparation: false,
           withVideoMode,
         }),
     }),
