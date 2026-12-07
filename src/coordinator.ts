@@ -2193,18 +2193,14 @@ export class Coordinator {
     // The songs are queued by now, so neither the caller's signal nor a
     // failure while settling takes them back out; the autoplay they replaced
     // goes, as it would have once they were ready, unless settling already
-    // put it back.
+    // dealt with it.
     const settled = this.settleAgentAdd(
       committed,
       undefined,
       () => {},
       () =>
         this.enqueue(async () => {
-          await this.destroyQueuedAutoplay(
-            committed.heldAutoplay.filter(
-              (entry) => !this.queue.includes(entry),
-            ),
-          );
+          await this.destroyQueuedAutoplay(committed.heldAutoplay);
           await this.render();
         }),
     );
@@ -2276,8 +2272,12 @@ export class Coordinator {
                 },
               ],
         );
+        // The held autoplay is dealt with here, so a rollback after this
+        // leaves it alone, even once it has moved on from the queue.
+        const held = committed.heldAutoplay;
+        committed.heldAutoplay = [];
         if (!remaining.length) {
-          this.restoreQueuedAutoplay(committed.heldAutoplay);
+          this.restoreQueuedAutoplay(held);
           await this.render();
           return {
             ok: false as const,
@@ -2285,7 +2285,7 @@ export class Coordinator {
             failed,
           };
         }
-        await this.destroyQueuedAutoplay(committed.heldAutoplay);
+        await this.destroyQueuedAutoplay(held);
         return {
           ok: true as const,
           added: remaining.map((track) => ({
