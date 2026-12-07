@@ -5922,7 +5922,7 @@ test("agentAdd that doesn't wait for downloads keeps the songs when aborted late
       artist: "Artist",
       duration: 120,
     }),
-    // Never finishes, like a slow download.
+    // Doesn't finish unless cancelled, like a slow download.
     prepare: (
       _track: unknown,
       _directory: string,
@@ -5930,7 +5930,11 @@ test("agentAdd that doesn't wait for downloads keeps the songs when aborted late
       signal?: AbortSignal,
     ) => {
       prepareSignal = signal;
-      return new Promise<string>(() => {});
+      return new Promise<string>((_resolve, reject) =>
+        signal?.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        }),
+      );
     },
   } as never;
   const test = setup(tracks);

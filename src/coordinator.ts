@@ -2192,14 +2192,19 @@ export class Coordinator {
     // queue with a `queue.removed` event and a notice to whoever added it.
     // The songs are queued by now, so neither the caller's signal nor a
     // failure while settling takes them back out; the autoplay they replaced
-    // goes, as it would have once they were ready.
+    // goes, as it would have once they were ready, unless settling already
+    // put it back.
     const settled = this.settleAgentAdd(
       committed,
       undefined,
       () => {},
       () =>
         this.enqueue(async () => {
-          await this.destroyQueuedAutoplay(committed.heldAutoplay);
+          await this.destroyQueuedAutoplay(
+            committed.heldAutoplay.filter(
+              (entry) => !this.queue.includes(entry),
+            ),
+          );
           await this.render();
         }),
     );
