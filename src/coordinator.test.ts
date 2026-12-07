@@ -5910,6 +5910,55 @@ test("agentAdd restores autoplay when aborted during preparation", async () => {
   await test.coordinator.endFromSlack();
 });
 
+test("agentAdd that doesn't wait for downloads keeps the songs when aborted later", async () => {
+  let prepareSignal: AbortSignal | undefined;
+  const tracks = {
+    resolve: async () => {
+      throw new Error("expired");
+    },
+    resolveUrl: async (url: string) => ({
+      sourceId: url,
+      title: url.endsWith("a") ? "Song A" : "Song B",
+      artist: "Artist",
+      duration: 120,
+    }),
+    // Never finishes, like a slow download.
+    prepare: (
+      _track: unknown,
+      _directory: string,
+      _entryId: string,
+      signal?: AbortSignal,
+    ) => {
+      prepareSignal = signal;
+      return new Promise<string>(() => {});
+    },
+  } as never;
+  const test = setup(tracks);
+  await test.coordinator.start();
+  const controller = new AbortController();
+  const result = await test.coordinator.agentAdd(
+    "host",
+    ["https://example.com/a", "https://example.com/b"],
+    controller.signal,
+    { awaitPreparation: false },
+  );
+  expect(result).toMatchObject({
+    ok: true,
+    added: [{ title: "Song A" }, { title: "Song B" }],
+  });
+  controller.abort();
+  await Bun.sleep(10);
+  expect(prepareSignal?.aborted).toBe(false);
+  const status = test.coordinator.agentStatus("host") as {
+    queue: { title: string }[];
+  };
+  expect(status.queue.map((track) => track.title)).toEqual([
+    "Song A",
+    "Song B",
+  ]);
+  await test.coordinator.endFromSlack();
+});
+
 test("agentAdd says why a search result can't be added, not that it isn't a link", async () => {
   let urlTried = false;
   const tracks = {
