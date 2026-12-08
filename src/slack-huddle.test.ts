@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   SlackHuddleAdapter,
   activeHuddleRoom,
+  activeRoomFromInfo,
   channelAccess,
   channelManagerIds,
   huddleHasParticipant,
@@ -10,6 +11,7 @@ import {
   normalizeJoinResponse,
   normalizeRealtimeEvent,
   roomOwnsThread,
+  userHuddleCallId,
 } from "./slack-huddle.ts";
 
 test("reads participants from the room info response envelope", async () => {
@@ -354,8 +356,73 @@ test("normalizes a huddle starting in a channel", () => {
       room: { ...started.room, has_ended: true },
     }),
   ).toBeUndefined();
+  // A huddle started inside an existing thread arrives with the parent
+  // thread's ts (either as huddle_thread or as thread_broadcast with a room).
+  expect(normalizeRealtimeEvent({ ...started, thread_ts: "0.5" })).toEqual({
+    type: "HuddleStarted",
+    channelId: "C123",
+    threadTs: "0.5",
+    callId: "R123",
+    creatorUserId: "U1",
+    participantIds: ["U1"],
+  });
   expect(
-    normalizeRealtimeEvent({ ...started, thread_ts: "0.5" }),
+    normalizeRealtimeEvent({
+      type: "message",
+      subtype: "thread_broadcast",
+      channel: "C123",
+      ts: "2.0",
+      thread_ts: "0.5",
+      user: "U1",
+      metadata: { event_type: "slack_system.huddle.started" },
+      room: {
+        id: "R456",
+        call_family: "huddle",
+        created_by: "U1",
+        has_ended: false,
+        date_end: 0,
+        thread_root_ts: "0.5",
+        participants: ["U1"],
+      },
+      root: {
+        ts: "0.5",
+        subtype: "huddle_thread",
+        room: { id: "R000", has_ended: true },
+      },
+    }),
+  ).toEqual({
+    type: "HuddleStarted",
+    channelId: "C123",
+    threadTs: "0.5",
+    callId: "R456",
+    creatorUserId: "U1",
+    participantIds: ["U1"],
+  });
+  // A regular broadcast reply inside a huddle thread has no top-level room.
+  expect(
+    normalizeRealtimeEvent({
+      type: "message",
+      subtype: "thread_broadcast",
+      channel: "C123",
+      ts: "2.5",
+      thread_ts: "0.5",
+      user: "U1",
+      root: { ts: "0.5", subtype: "huddle_thread", room: { id: "R456" } },
+    }),
+  ).toBeUndefined();
+  expect(
+    normalizeRealtimeEvent({
+      ...started,
+      subtype: "thread_broadcast",
+      metadata: { event_type: "slack_system.huddle.ended" },
+    }),
+  ).toBeUndefined();
+  expect(
+    normalizeRealtimeEvent({
+      ...started,
+      subtype: "thread_broadcast",
+      room: { ...started.room, call_family: "call" },
+    }),
   ).toBeUndefined();
   expect(
     normalizeRealtimeEvent({ ...started, room: undefined }),
@@ -430,6 +497,272 @@ test("only counts listed huddle participants as members", () => {
   expect(
     huddleHasParticipant({ callId: "R123", participantIds: [] }, "U3"),
   ).toBe(true);
+});
+
+test("extracts an active huddle room from screenhero.rooms.info", () => {
+  const active = {
+    ok: true,
+    room: {
+      id: "R123",
+      has_ended: false,
+      date_end: 0,
+      channels: ["C123"],
+      thread_root_ts: "1.0",
+      participants: ["U1", { user_id: "U2" }],
+    },
+  };
+  expect(activeRoomFromInfo(active, "C123", "1.0")).toEqual({
+    callId: "R123",
+    participantIds: ["U1", "U2"],
+  });
+  // Falls back to canvas_thread_ts when thread_root_ts is absent.
+  expect(
+    activeRoomFromInfo(
+      {
+        ok: true,
+        room: {
+          id: "R123",
+          channels: ["C123"],
+          canvas_thread_ts: "1.0",
+          participants: ["U1"],
+        },
+      },
+      "C123",
+      "1.0",
+    ),
+  ).toEqual({ callId: "R123", participantIds: ["U1"] });
+  expect(activeRoomFromInfo(active, "C999", "1.0")).toBeUndefined();
+  expect(activeRoomFromInfo(active, "C123", "2.0")).toBeUndefined();
+  expect(
+    activeRoomFromInfo(
+      { ok: true, room: { ...active.room, has_ended: true } },
+      "C123",
+      "1.0",
+    ),
+  ).toBeUndefined();
+  expect(
+    activeRoomFromInfo(
+      { ok: true, room: { ...active.room, date_end: 5 } },
+      "C123",
+      "1.0",
+    ),
+  ).toBeUndefined();
+  expect(
+    activeRoomFromInfo(
+      { ok: false, error: "rooms_unauthorized_room" },
+      "C123",
+      "1.0",
+    ),
+  ).toBeUndefined();
+});
+
+test("extracts an active huddle call ID from users.info", () => {
+  expect(
+    userHuddleCallId({
+      ok: true,
+      user: {
+        profile: {
+          huddle_state: "in_a_huddle",
+          huddle_state_call_id: "R123",
+        },
+      },
+    }),
+  ).toBe("R123");
+  expect(
+    userHuddleCallId({
+      ok: true,
+      user: {
+        profile: {
+          huddle_state: "default_unset",
+          huddle_state_call_id: "R123",
+        },
+      },
+    }),
+  ).toBeUndefined();
+  expect(
+    userHuddleCallId({ ok: false, error: "user_not_found" }),
+  ).toBeUndefined();
+});
+
+test("resolves active huddle threads via callId, user profile, or realtime cache without paging replies", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  const adapter = new SlackHuddleAdapter({
+    workspaceUrl: "https://slack.test",
+    xoxc: "token",
+    xoxd: "cookie",
+    mediaRegion: "us-east-1",
+  });
+
+  globalThis.fetch = (async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const body = init?.body;
+    const get = (key: string) =>
+      body instanceof FormData || body instanceof URLSearchParams
+        ? String(body.get(key) ?? "")
+        : "";
+    calls.push(path);
+    if (path === "/api/users.info") {
+      const user = get("user");
+      if (user === "U1")
+        return Response.json({
+          ok: true,
+          user: {
+            profile: {
+              huddle_state: "in_a_huddle",
+              huddle_state_call_id: "R_THREAD",
+            },
+          },
+        });
+      if (user === "U_PRIVATE")
+        return Response.json({
+          ok: true,
+          user: {
+            profile: {
+              huddle_state: "in_a_huddle",
+              huddle_state_call_id: "R_PRIVATE",
+            },
+          },
+        });
+      return Response.json({
+        ok: true,
+        user: { profile: { huddle_state: "default_unset" } },
+      });
+    }
+    if (path === "/api/screenhero.rooms.info") {
+      const room = get("room");
+      if (room === "R_THREAD")
+        return Response.json({
+          ok: true,
+          room: {
+            id: "R_THREAD",
+            has_ended: false,
+            date_end: 0,
+            channels: ["C1"],
+            thread_root_ts: "100.0",
+            participants: ["U1"],
+          },
+        });
+      if (room === "R_PRIVATE")
+        return Response.json({ ok: false, error: "rooms_unauthorized_room" });
+      if (room === "R_500") return new Response("boom", { status: 500 });
+      return Response.json({
+        ok: true,
+        room: {
+          id: room,
+          has_ended: true,
+          date_end: 200,
+          channels: ["C1"],
+          thread_root_ts: "100.0",
+          participants: [],
+        },
+      });
+    }
+    if (path === "/api/conversations.replies") {
+      return Response.json({
+        ok: true,
+        messages: [{ ts: get("ts"), text: "normal root message" }],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  }) as typeof fetch;
+
+  try {
+    // 1. Cold start: mentioning user is in a huddle started in an existing
+    // thread whose root is a normal message. Resolved in 2 calls without
+    // touching conversations.replies.
+    await expect(
+      adapter.activeHuddleRoom("C1", "100.0", { userId: "U1" }),
+    ).resolves.toEqual({ callId: "R_THREAD", participantIds: ["U1"] });
+    expect(calls).toEqual(["/api/users.info", "/api/screenhero.rooms.info"]);
+
+    // 2. Subsequent lookup hits the cache in 1 screenhero.rooms.info call,
+    // even for a user not in the huddle.
+    calls.length = 0;
+    await expect(
+      adapter.activeHuddleRoom("C1", "100.0", { userId: "U_OUTSIDE" }),
+    ).resolves.toEqual({ callId: "R_THREAD", participantIds: ["U1"] });
+    expect(calls).toEqual(["/api/screenhero.rooms.info"]);
+
+    // 3. Explicit callId resolves directly in 1 call.
+    calls.length = 0;
+    await expect(
+      adapter.activeHuddleRoom("C1", "100.0", { callId: "R_THREAD" }),
+    ).resolves.toEqual({ callId: "R_THREAD", participantIds: ["U1"] });
+    expect(calls).toEqual(["/api/screenhero.rooms.info"]);
+
+    // 4. Mention in a different thread of the same channel does not match.
+    calls.length = 0;
+    await expect(
+      adapter.activeHuddleRoom("C1", "999.0", { userId: "U1" }),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      "/api/users.info",
+      "/api/screenhero.rooms.info",
+      "/api/conversations.replies",
+    ]);
+
+    // 5. User in an inaccessible private huddle mentioning the bot in a normal
+    // thread gets undefined instead of throwing rooms_unauthorized_room.
+    calls.length = 0;
+    await expect(
+      adapter.activeHuddleRoom("C1", "999.0", { userId: "U_PRIVATE" }),
+    ).resolves.toBeUndefined();
+
+    // 6. Transient roomInfo errors still throw so auto-rejoin retries instead
+    // of treating the huddle as ended.
+    await expect(
+      adapter.activeHuddleRoom("C1", "100.0", { callId: "R_500" }),
+    ).rejects.toThrow("screenhero.rooms.info HTTP 500");
+
+    // 7. Realtime thread_broadcast populates the cache and sh_room_update
+    // ending the huddle evicts it.
+    const track = Reflect.get(adapter, "trackRealtimeRoom") as (
+      raw: unknown,
+      normalized?: unknown,
+    ) => void;
+    const startedRaw = {
+      type: "message",
+      subtype: "thread_broadcast",
+      channel: "C1",
+      ts: "150.0",
+      thread_ts: "100.0",
+      user: "U1",
+      metadata: { event_type: "slack_system.huddle.started" },
+      room: {
+        id: "R_THREAD",
+        call_family: "huddle",
+        created_by: "U1",
+        has_ended: false,
+        date_end: 0,
+        thread_root_ts: "100.0",
+        participants: ["U1"],
+      },
+    };
+    const startedEvent = normalizeRealtimeEvent(startedRaw);
+    expect(startedEvent?.type).toBe("HuddleStarted");
+    track.call(adapter, startedRaw, startedEvent);
+
+    calls.length = 0;
+    await expect(adapter.activeHuddleRoom("C1", "100.0")).resolves.toEqual({
+      callId: "R_THREAD",
+      participantIds: ["U1"],
+    });
+    expect(calls).toEqual(["/api/screenhero.rooms.info"]);
+
+    const endedRaw = {
+      type: "sh_room_update",
+      huddle: { id: "R_THREAD", has_ended: true },
+    };
+    track.call(adapter, endedRaw, normalizeRealtimeEvent(endedRaw));
+    calls.length = 0;
+    await expect(
+      adapter.activeHuddleRoom("C1", "100.0"),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual(["/api/conversations.replies"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("ignores partial lifecycle events", () => {
