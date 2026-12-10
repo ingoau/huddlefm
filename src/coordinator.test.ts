@@ -214,6 +214,8 @@ function setup(
     Object.assign(tracks, { checkPlayable: async () => {} });
   // Nor do they keep a media cache for held picks to warm.
   if (!("warm" in tracks)) Object.assign(tracks, { warm: async () => false });
+  if (!("prioritiesChanged" in tracks))
+    Object.assign(tracks, { prioritiesChanged: () => {} });
   const coordinator = new Coordinator(
     {
       huddleCallId: "call",
@@ -8862,6 +8864,55 @@ test("a held pick that fails its check as it is queued is passed over", async ()
   expect(Reflect.get(test.coordinator, "autoplayUnplayable")).toEqual(
     new Set(["heldpick001"]),
   );
+  await test.coordinator.endFromSlack();
+});
+
+test("a pick held after an autoplay pick someone kept is ranked again", async () => {
+  const test = heldPickSetup([
+    { sourceId: "pickone0001", artist: "One" },
+    { sourceId: "picktwo0001", artist: "Two" },
+    { sourceId: "pickthree01", artist: "Three" },
+  ]);
+  await test.coordinator.start();
+  await enableHuddleMix(test.coordinator);
+  await until(() => playingSource(test.coordinator) === "pickone0001");
+  await until(() => nextSource(test.coordinator) === "picktwo0001");
+  await until(() => test.warmed.includes("pickthree01"));
+  const [kept] = Reflect.get(test.coordinator, "queue") as { id: string }[];
+  await test.coordinator.action({
+    ...interaction(test.coordinator, "queue_keep_autoplay", kept!.id),
+    viewId: "view-1",
+    viewHash: "hash-1",
+    metadata: JSON.stringify({ sessionId: test.coordinator.id }),
+  });
+  const before = test.calls.length;
+  await test.coordinator.action(interaction(test.coordinator, "next_track"));
+  await until(() => playingSource(test.coordinator) === "picktwo0001");
+  // It was ranked as though the kept song counted as autoplay's, so the
+  // song after it is ranked again.
+  await until(() =>
+    test.calls
+      .slice(before)
+      .some(
+        (call) =>
+          (call.nowPlaying as { sourceId?: string })?.sourceId ===
+          "picktwo0001",
+      ),
+  );
+  await test.coordinator.endFromSlack();
+});
+
+test("a held mix pick is made again when a listener changes what the mix may use", async () => {
+  const test = heldPickSetup([{ sourceId: "heldpick001", artist: "One" }]);
+  await test.coordinator.start();
+  await until(() => test.warmed.length === 1);
+  // Someone not listening changes nothing here.
+  test.coordinator.userSettingsChanged("elsewhere", {
+    scrobblingEnabled: false,
+  });
+  expect(test.calls).toHaveLength(1);
+  test.coordinator.userSettingsChanged("guest", { scrobblingEnabled: false });
+  await until(() => test.calls.length === 2);
   await test.coordinator.endFromSlack();
 });
 

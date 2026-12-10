@@ -1058,6 +1058,46 @@ test("warming never takes the last free preparation slot", async () => {
   warming.resolve();
 });
 
+test("a warm someone waits for starts in the slot warming was kept out of", async () => {
+  const catalog = testCatalog();
+  const started: string[] = [];
+  let wanted = false;
+  const run = (name: string) => async () => {
+    started.push(name);
+    await new Promise(() => {});
+  };
+  const queue = Reflect.get(catalog, "queuePreparation").bind(catalog);
+  void queue(0, "queued", { sourceId: "queued" }, run("queued"));
+  void queue(
+    () => (wanted ? 0 : warmingPriority),
+    "warming",
+    { sourceId: "warming" },
+    run("warming"),
+  );
+  expect(started).toEqual(["queued"]);
+  wanted = true;
+  catalog.prioritiesChanged();
+  expect(started).toEqual(["queued", "warming"]);
+});
+
+test("with one preparation slot, warming waits until someone waits for it", async () => {
+  const catalog = new TrackCatalog({
+    durationSeconds: 1_200,
+    downloadBytes: 100_000_000,
+    preparationConcurrency: 1,
+  });
+  const started: string[] = [];
+  const queue = Reflect.get(catalog, "queuePreparation").bind(catalog);
+  void queue(warmingPriority, "warming", { sourceId: "warming" }, async () => {
+    started.push("warming");
+  });
+  expect(started).toEqual([]);
+  void queue(0, "queued", { sourceId: "queued" }, async () => {
+    started.push("queued");
+  });
+  expect(started).toEqual(["queued"]);
+});
+
 test("warming does nothing without a media cache", async () => {
   const catalog = testCatalog();
   let prepared = false;

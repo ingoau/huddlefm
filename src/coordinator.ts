@@ -749,6 +749,8 @@ type Standby = {
   key: string;
   follows: string;
   mode: AutoplayMode;
+  // The queued autoplay pick it was ranked to play after.
+  after?: Entry;
   candidate: AutoplayCandidate;
   rejectedArtists: Set<string>;
   discoveryInterval: number;
@@ -843,6 +845,7 @@ export function pickOpening(
     pick,
     hurry: () => {
       wanted = true;
+      services.tracks.prioritiesChanged();
     },
     abort: () => controller.abort(),
   };
@@ -4051,6 +4054,7 @@ export class Coordinator {
    * what changed.
    */
   userSettingsChanged(userId: string, change: { scrobblingEnabled: boolean }) {
+    this.mixPreferencesChanged(userId);
     // Only someone in the huddle is hearing what plays here.
     if (
       change.scrobblingEnabled &&
@@ -6324,6 +6328,9 @@ export class Coordinator {
       work.controller.abort();
       this.standbyWork = undefined;
       this.standbyAgain = false;
+      // Should that song come back, as when an add is undone, it is picked
+      // for again.
+      if (this.standbyTried === work.key) this.standbyTried = undefined;
     }
     const target = this.standbyTarget();
     if (!target) return;
@@ -6385,7 +6392,8 @@ export class Coordinator {
       done: Promise.resolve(),
       hurry: () => {
         wanted = true;
-        hurry?.();
+        if (hurry) hurry();
+        else this.tracks.prioritiesChanged();
       },
     };
     this.standbyWork = work;
@@ -6400,6 +6408,7 @@ export class Coordinator {
             key,
             follows: target.follows,
             mode: target.mode,
+            after: target.after,
             candidate,
             rejectedArtists,
             discoveryInterval,
@@ -6460,9 +6469,11 @@ export class Coordinator {
     const { candidate } = held;
     const listeners = new Set(this.listenerIds());
     const artist = firstArtist(candidate.metadata?.artist ?? "");
-    // Someone it was for left, its artist was skipped since, or a skipped
-    // discovery put the next one off.
+    // Someone it was for left, its artist was skipped since, a skipped
+    // discovery put the next one off, or someone kept the pick it was ranked
+    // after, which then doesn't count as autoplay's.
     const outdated =
+      held.after?.automatic === false ||
       (candidate.listenerIds ?? []).some((id) => !listeners.has(id)) ||
       (this.autoplayRejectedArtists.includes(artist) &&
         !held.rejectedArtists.has(artist)) ||
@@ -6474,6 +6485,16 @@ export class Coordinator {
       "Dropped an outdated held autoplay pick",
     );
     this.standby = undefined;
+  }
+
+  // What a listener lets the mix use changed, so a mix pick held for them
+  // is made again.
+  private mixPreferencesChanged(userId: string) {
+    if (!this.listenerIds().includes(userId)) return;
+    const mode = this.standbyWork?.mode ?? this.standby?.mode;
+    if (mode !== "huddle") return;
+    this.dropStandby();
+    this.refreshStandby();
   }
 
   private dropStandby() {
@@ -9126,8 +9147,10 @@ export class Coordinator {
             session,
           );
         const sources = submittedHuddleMixSources(state.huddle_mix);
-        if (sources)
+        if (sources) {
           this.scrobbling.setHuddleMixSources(interaction.userId, sources);
+          this.mixPreferencesChanged(interaction.userId);
+        }
         const sessionEnabled = this.scrobbling.sessionEnabled(
           this.id,
           interaction.userId,

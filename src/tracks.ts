@@ -2258,12 +2258,19 @@ export class TrackCatalog {
     });
   }
 
+  /**
+   * A queued preparation's priority rose, such as a warm someone now waits
+   * for, which may let it start in a slot warming was kept out of.
+   */
+  prioritiesChanged() {
+    this.startPreparations();
+  }
+
   /** The queued preparation the next free slot goes to, taken off the queue. */
   private nextPreparation() {
-    // Warming the cache never takes the last free slot while anything else
-    // runs, so a song someone queued can always start.
+    // Warming the cache never takes the last free slot, so a song someone
+    // queued can always start. One someone is waiting for is not warming.
     const warming =
-      this.activePreparations === 0 ||
       this.activePreparations + 1 < (this.limits.preparationConcurrency ?? 2);
     let next:
       { preparation: Preparation; urgency: number; served: number } | undefined;
