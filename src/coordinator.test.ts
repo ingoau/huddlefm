@@ -2881,6 +2881,67 @@ test("channel managers turn the channel's auto join on and off", async () => {
   await result.coordinator.endFromSlack();
 });
 
+test("turning HuddleFM off in the channel ends the session for good", async () => {
+  const store = new Store(":memory:");
+  const result = channelManagerSetup(
+    ["guest"],
+    new Set(),
+    "end",
+    workspaceAdmins("end", []),
+    store,
+  );
+  await result.coordinator.start();
+  await result.act("guest", "open_settings");
+  expect(
+    JSON.stringify(await settingsTab(result, "guest", "channel")),
+  ).toContain('"block_channel"');
+
+  // The host is no channel manager or workspace admin.
+  await pressInSettings(result, "host", "block_channel", {}, "host", {
+    tab: "channel",
+  });
+  expect(result.ephemeral).toContain(
+    "Only channel managers and workspace admins can turn HuddleFM off in this channel.",
+  );
+  expect(store.channelBlock("channel")).toBeUndefined();
+
+  await pressInSettings(result, "guest", "block_channel", {}, "host", {
+    tab: "channel",
+  });
+  expect(store.channelBlock("channel")?.blockedBy).toBe("guest");
+  const [, , text, blocks] = result.posted.at(-1) as [
+    string,
+    string,
+    string,
+    unknown[],
+  ];
+  expect(text).toBe("Session ended: HuddleFM was turned off in this channel");
+  expect(JSON.stringify(blocks)).not.toContain("restore_session");
+});
+
+test("workspace admins granted ending may turn HuddleFM off in the channel", async () => {
+  const store = new Store(":memory:");
+  const lookups: string[] = [];
+  const result = channelManagerSetup(
+    [],
+    new Set(),
+    "end",
+    workspaceAdmins("end", ["admin"], lookups),
+    store,
+  );
+  await result.coordinator.start();
+  result.coordinator.memberJoined("admin");
+  await result.act("admin", "open_settings");
+  expect(lookups).toContain("admin");
+  const channel = await settingsTab(result, "admin", "channel");
+  expect(JSON.stringify(channel)).toContain('"block_channel"');
+  expect(JSON.stringify(channel)).not.toContain("channel_auto_join");
+  await pressInSettings(result, "admin", "block_channel", {}, "host", {
+    tab: "channel",
+  });
+  expect(store.channelBlock("channel")?.blockedBy).toBe("admin");
+});
+
 test("a channel manager saves only the settings they can see", async () => {
   const store = new Store(":memory:");
   store.setChannelDefaults(

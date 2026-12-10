@@ -330,6 +330,7 @@ const channelRoleActions = new Set([
   "clear_channel_defaults",
   "enable_channel_auto_join",
   "disable_channel_auto_join",
+  "block_channel",
   "delete_channel_save",
   "load_session_save",
   ...settingsTabs.map((tab) => `${settingsTabActionPrefix}${tab}`),
@@ -1465,6 +1466,7 @@ export class Coordinator {
           this.setChannelAutoJoin(interaction, true),
         disable_channel_auto_join: () =>
           this.setChannelAutoJoin(interaction, false),
+        block_channel: () => this.blockChannel(interaction),
         claim_host: () => this.claimHost(interaction),
         start_communism: () => this.startCommunismFromSettings(interaction),
         continue_lastfm: () => this.continueLastFm(interaction),
@@ -1724,8 +1726,15 @@ export class Coordinator {
     this.state = this.rejoinFrom ?? "playing";
     await this.end(
       undefined,
-      gaveUp === "huddle_ended" ? "huddle ended" : "media connection ended",
-      { media: { ...close, autoRejoin: gaveUp ?? "failed" } },
+      gaveUp === "huddle_ended"
+        ? "huddle ended"
+        : gaveUp === "channel_blocked"
+          ? "HuddleFM was turned off in this channel"
+          : "media connection ended",
+      {
+        media: { ...close, autoRejoin: gaveUp ?? "failed" },
+        restorable: gaveUp !== "channel_blocked",
+      },
     );
   }
 
@@ -4006,12 +4015,22 @@ export class Coordinator {
     const admins = this.workspaceAdmins;
     if (admins && matters(admins.permissions) && !admins.known(userId))
       lookups.push(() => admins.resolve(userId));
-    const managers = this.channelManagers;
-    const savesDefaults =
+    // Workspace admins granted anything may also turn HuddleFM off in the
+    // channel from its Channel tab.
+    const blocks =
       channelDefaults &&
-      managers?.permissions !== "none" &&
       !this.roomId.startsWith("D") &&
       userId !== this.config.managerUserId;
+    if (
+      admins &&
+      blocks &&
+      !matters(admins.permissions) &&
+      admins.permissions !== "none" &&
+      !admins.known(userId)
+    )
+      lookups.push(() => admins.resolve(userId));
+    const managers = this.channelManagers;
+    const savesDefaults = blocks && managers?.permissions !== "none";
     if (
       managers &&
       (matters(managers.permissions) || savesDefaults) &&
@@ -4070,7 +4089,8 @@ export class Coordinator {
       interaction.actionId === "save_channel_defaults" ||
       interaction.actionId === "clear_channel_defaults" ||
       interaction.actionId === "enable_channel_auto_join" ||
-      interaction.actionId === "disable_channel_auto_join"
+      interaction.actionId === "disable_channel_auto_join" ||
+      interaction.actionId === "block_channel"
     );
   }
 
@@ -4101,6 +4121,16 @@ export class Coordinator {
     return (
       userId === this.config.managerUserId ||
       this.channelManagers?.isManager(this.roomId, userId) === true
+    );
+  }
+
+  // Channel managers and workspace admins granted anything, and the
+  // configured manager, may turn HuddleFM off in the channel.
+  private canBlockChannel(userId: string) {
+    if (this.isExcluded(userId) || this.roomId.startsWith("D")) return false;
+    return (
+      this.managesChannel(userId) ||
+      this.workspaceAdmins?.isAdmin(userId) === true
     );
   }
 
@@ -7979,6 +8009,7 @@ export class Coordinator {
         endSession: this.can(userId, "end-session"),
         saveDefaults,
         autoJoin: this.managesChannel(userId),
+        block: this.canBlockChannel(userId),
       },
       session: this.sessionSettings(),
       user: this.scrobbling?.settings(userId, this.id) ?? defaultUserSettings,
@@ -8777,6 +8808,58 @@ export class Coordinator {
         ? "Auto join is on. I’ll join every new huddle in this channel."
         : "Auto join is off. I’ll join huddles in this channel when invited.",
     );
+  }
+
+  // Turns HuddleFM off in the channel, which ends this session: no session
+  // starts there again until it is turned back on.
+  private async blockChannel(interaction: Interaction) {
+    if (!this.canBlockChannel(interaction.userId))
+      return this.notice(
+        interaction.userId,
+        "Only channel managers and workspace admins can turn HuddleFM off in this channel.",
+      );
+    if (parseMetadata(interaction.metadata).sessionId !== this.id)
+      return this.notice(
+        interaction.userId,
+        "Settings are stale; reopen them.",
+      );
+    this.store.setChannelBlock(this.roomId, interaction.userId);
+    this.audit.record("channel_block.enabled", interaction.userId, {
+      sessionId: this.id,
+      channelId: this.roomId,
+      source: "session_settings",
+    });
+    if (interaction.viewId)
+      await this.slack
+        .updateModal(
+          interaction.viewId,
+          interaction.viewHash,
+          settingsMessageView(
+            "HuddleFM is off in this channel, and the session has ended.",
+          ),
+        )
+        .catch((error) =>
+          this.log.warn(
+            { event: "blocked_settings_update_failed", err: error },
+            "Could not update Settings after turning HuddleFM off",
+          ),
+        );
+    await this.endForChannelBlock(interaction.userId);
+  }
+
+  /**
+   * Ends the session as HuddleFM was turned off in its channel, by someone
+   * allowed to, from here or elsewhere. Nothing is left to restore.
+   */
+  channelBlocked(userId: string) {
+    return this.enqueue(() => this.endForChannelBlock(userId));
+  }
+
+  private async endForChannelBlock(userId: string) {
+    await this.end(userId, "HuddleFM was turned off in this channel", {
+      authorized: true,
+      restorable: false,
+    });
   }
 
   // Saving or clearing the channel's defaults checks again what Settings
@@ -10465,10 +10548,14 @@ export class Coordinator {
       // Why the media connection ended, when that ended the session, and why
       // it did not rejoin the huddle.
       media?: MediaClose & { autoRejoin: string };
+      // Ended by someone whose right to was checked elsewhere.
+      authorized?: boolean;
+      // Whether the recap offers to restore the session.
+      restorable?: boolean;
     } = {},
   ): Promise<boolean> {
     if (this.state === "ended") return false;
-    if (userId && !this.can(userId, "end-session")) {
+    if (userId && !options.authorized && !this.can(userId, "end-session")) {
       this.audit.record("action.denied", userId, {
         sessionId: this.id,
         capability: "end-session",
@@ -10549,7 +10636,7 @@ export class Coordinator {
         const text = this.communism
           ? `Our session ended: ${reason === "ended by host" ? "ended by the people" : reason}`
           : `Session ended: ${reason}`;
-        const blocks = this.recapBlocks(text);
+        const blocks = this.recapBlocks(text, options.restorable ?? true);
         const timestamp = await this.post(
           this.room.uiChannelId,
           this.room.uiThreadTs,
@@ -10587,10 +10674,11 @@ export class Coordinator {
     return messageTs;
   }
 
-  private recapBlocks(text: string) {
+  private recapBlocks(text: string, restorable: boolean) {
     const songs = [...this.history, ...(this.current ? [this.current] : [])];
     const blocks: unknown[] = [section(text)];
-    if (!songs.length) return [...blocks, this.restoreBlock()];
+    const restore = restorable ? [this.restoreBlock()] : [];
+    if (!songs.length) return [...blocks, ...restore];
     const autoplay = songs.filter((song) => song.automatic).length;
     const artists = Map.groupBy(songs, (song) => firstArtist(song.artist));
     const [topArtist, topSongs] = [...artists].sort(
@@ -10643,7 +10731,7 @@ export class Coordinator {
         ),
       ],
     });
-    blocks.push(this.restoreBlock());
+    blocks.push(...restore);
     return blocks;
   }
 
