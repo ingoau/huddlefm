@@ -31,7 +31,7 @@ import {
 } from "./agent.ts";
 import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
 import { loadConfig } from "./config.ts";
-import { Coordinator } from "./coordinator.ts";
+import { Coordinator, type OpeningPick, pickOpening } from "./coordinator.ts";
 import { parseLikeValue, settingsMessageView } from "./coordinator-ui.ts";
 import { safeError } from "./error-message.ts";
 import { fileResponse } from "./file-response.ts";
@@ -1274,6 +1274,9 @@ async function joinHuddle(
   let runtime: Runtime | undefined;
   let companionChannelId: string | undefined;
   let preparedParticipantIds = [inviterUserId];
+  // What Play something will start with is picked and downloaded while the
+  // huddle is joined, for whoever invited HuddleFM.
+  let opening: OpeningPick | undefined;
   try {
     if (autoJoined) {
       log.info(
@@ -1302,6 +1305,12 @@ async function joinHuddle(
       },
       restored ? "Restoring huddle session" : "Joining huddle",
     );
+    if (!restored && !config.excludedUserIds.has(inviterUserId))
+      opening = pickOpening(
+        { tracks: catalog, recommendations, store, botUserId },
+        channelId,
+        [inviterUserId],
+      );
     captureAnalytics("huddle.join_started", {
       distinctId: inviterUserId,
       sessionId: restored?.id,
@@ -1343,6 +1352,7 @@ async function joinHuddle(
         sessionId: restored?.id,
         properties: { channelId, callId },
       });
+      opening?.abort();
       return { declined: true };
     }
     const reattached = restored ? reattach?.runtime : undefined;
@@ -1498,6 +1508,7 @@ async function joinHuddle(
       wrappedCleanup,
     ));
     inFlightJoins.delete(inFlight);
+    if (opening) coordinator.holdOpening(opening);
     coordinator.autoJoined = autoJoined;
     coordinator.rejoinHuddle = huddleRejoiner(coordinator.id);
     runtime.media.tag({ owner: coordinator.id });
@@ -1586,6 +1597,7 @@ async function joinHuddle(
     if (blocked) await coordinator.channelBlocked(blocked.blockedBy);
     return { sessionId: coordinator.id, huddleId: joined.huddleId };
   } catch (err) {
+    opening?.abort();
     if (companionChannelId)
       companions.abortSetup(companionChannelId, preparedParticipantIds);
     // A restore keeps its saved session, and its controls, for the next
