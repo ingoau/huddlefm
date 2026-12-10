@@ -657,3 +657,125 @@ test("does not remember listens for someone who opted out of the mix", () => {
   );
   expect(store.recentPlays(["private"], 0)).toEqual([]);
 });
+
+test("a queued scrobble keeps only what sending it needs of the track", async () => {
+  const store = new Store(":memory:");
+  store.setListenBrainzToken("user", "token", "user");
+  store.setListenBrainzEnabled("user", true);
+  const dispatcher = new ScrobbleDispatcher(store, {}, (async () =>
+    Response.json({ status: "ok" })) as unknown as typeof fetch);
+  const playback = dispatcher.playback("session", "bot");
+  // The coordinator hands over its whole queue entry, not just these fields.
+  playback.start(
+    {
+      id: "track",
+      requesterId: "requester",
+      title: "Title",
+      artist: "Artist",
+      album: "Album",
+      duration: 60,
+      filePath: "/data/sessions/session/track.opus",
+      stream: {
+        url: "https://jellyfin.test/Audio/1/universal?api_key=requester-token",
+        headers: { authorization: "requester-token" },
+      },
+    } as Parameters<typeof playback.start>[0],
+    ["user"],
+  );
+  for (let seconds = 5; seconds <= 30; seconds += 5) playback.position(seconds);
+  await Bun.sleep(0);
+  const rows = store.db.query("SELECT track FROM scrobbles").all() as {
+    track: string;
+  }[];
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.track).not.toContain("requester-token");
+  expect(JSON.parse(rows[0]!.track)).toEqual({
+    id: "track",
+    requesterId: "requester",
+    title: "Title",
+    artist: "Artist",
+    album: "Album",
+    duration: 60,
+  });
+  store.close();
+});
+
+test("resuming tells only the listeners still in the huddle what is playing", async () => {
+  const playingNow: string[] = [];
+  const store = new Store(":memory:");
+  for (const userId of ["stays", "leaves"]) {
+    store.setListenBrainzToken(userId, userId, userId);
+    store.setListenBrainzEnabled(userId, true);
+  }
+  const dispatcher = new ScrobbleDispatcher(store, {}, (async (
+    _input,
+    init,
+  ) => {
+    if (JSON.parse(String(init?.body)).listen_type === "playing_now")
+      playingNow.push(
+        new Headers(init?.headers).get("authorization")!.slice(6),
+      );
+    return Response.json({ status: "ok" });
+  }) as typeof fetch);
+  const playback = dispatcher.playback("session", "bot");
+  playback.start(
+    {
+      id: "track",
+      requesterId: "stays",
+      title: "Title",
+      artist: "Artist",
+      duration: 120,
+    },
+    ["stays", "leaves"],
+  );
+  await until(() => playingNow.length === 2);
+  playback.memberLeft("leaves");
+  playback.pause();
+  playback.resume();
+  await until(() => playingNow.length === 3);
+  await Bun.sleep(10);
+  expect(playingNow.slice(2)).toEqual(["stays"]);
+  // Coming back makes them a listener again.
+  playback.memberJoined("leaves");
+  await until(() => playingNow.length === 4);
+  expect(playingNow[3]).toBe("leaves");
+  store.close();
+});
+
+test("a provider that never answers fails the request instead of hanging it", async () => {
+  const silent = ((_input, init) =>
+    new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    })) as typeof fetch;
+  const store = new Store(":memory:");
+  const dispatcher = new ScrobbleDispatcher(
+    store,
+    { lastFmApiKey: "api-key", lastFmSharedSecret: "secret" },
+    silent,
+    20,
+  );
+  // Linking an account says so to whoever is waiting.
+  await expect(dispatcher.beginLastFm("user")).rejects.toThrow(
+    "Last.fm did not answer in time",
+  );
+  await expect(
+    dispatcher.setListenBrainz("user", "token", true),
+  ).rejects.toThrow("ListenBrainz did not answer in time");
+  expect(dispatcher.settings("user").listenBrainzConnected).toBeFalse();
+
+  // A scrobble is kept to send later.
+  store.setListenBrainzToken("user", "token", "user");
+  store.setListenBrainzEnabled("user", true);
+  dispatcher.queueListen(
+    "session",
+    "user",
+    { id: "track", requesterId: "user", title: "Title", artist: "Artist" },
+    1_000,
+  );
+  await dispatcher.flush();
+  expect(
+    store.db.query("SELECT status, attempts FROM scrobbles").all(),
+  ).toEqual([{ status: "pending", attempts: 1 }]);
+  store.close();
+});

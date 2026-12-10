@@ -1171,3 +1171,138 @@ test("spends a cached reconnect URL on one retry, then falls back to the gateway
     globalThis.fetch = originalFetch;
   }
 }, 20_000);
+
+// An adapter whose gateway is a local server handling each connection in turn.
+function localGateway(
+  open: (
+    socket: Bun.ServerWebSocket<undefined>,
+    connection: number,
+  ) => ((message: string) => void) | void,
+) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/auth.test")
+      return Response.json({ ok: true, team_id: "T123", user_id: "U1" });
+    throw new Error(`unexpected request ${path}`);
+  }) as typeof fetch;
+  const handlers = new Map<unknown, ((message: string) => void) | void>();
+  const gateway = { connections: 0 };
+  const server = Bun.serve({
+    port: 0,
+    fetch(request, server) {
+      return server.upgrade(request) ? undefined : new Response("no");
+    },
+    websocket: {
+      open(socket) {
+        handlers.set(socket, open(socket, ++gateway.connections));
+      },
+      message(socket, message) {
+        handlers.get(socket)?.(String(message));
+      },
+    },
+  });
+  const adapter = new SlackHuddleAdapter({
+    workspaceUrl: "https://slack.test",
+    xoxc: "token",
+    xoxd: "cookie",
+    mediaRegion: "us-east-1",
+  });
+  Reflect.set(
+    adapter,
+    "gatewayUrl",
+    () => new URL(`ws://localhost:${server.port}/gateway`),
+  );
+  return {
+    adapter,
+    gateway,
+    close() {
+      adapter.stop();
+      server.stop(true);
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+function connectedTimes(adapter: SlackHuddleAdapter, times: number) {
+  return new Promise<void>((resolve) => {
+    let connections = 0;
+    adapter.onConnected = () => {
+      if (++connections === times) resolve();
+    };
+  });
+}
+
+test("drops a realtime socket that goes silent and reconnects", async () => {
+  const { adapter, gateway, close } = localGateway((socket, connection) => {
+    socket.send(JSON.stringify({ type: "hello" }));
+    let pings = 0;
+    return (message) => {
+      // The first link goes half-open after one answer: it stays up but
+      // nothing more comes back.
+      if (connection === 1 && ++pings > 1) return;
+      socket.send(
+        JSON.stringify({ type: "pong", reply_to: JSON.parse(message).id }),
+      );
+    };
+  });
+  Reflect.set(adapter, "pingIntervalMs", 20);
+  try {
+    const reconnected = connectedTimes(adapter, 2);
+    await adapter.start(() => {});
+    await reconnected;
+    // A link that answers its pings is left alone.
+    await Bun.sleep(300);
+    expect(gateway.connections).toBe(2);
+  } finally {
+    close();
+  }
+}, 20_000);
+
+test("ignores realtime frames that are not JSON objects", async () => {
+  const events: unknown[] = [];
+  const { adapter, close } = localGateway((socket) => {
+    socket.send("not json");
+    socket.send("null");
+    socket.send("[1]");
+    socket.send(JSON.stringify({ type: "hello" }));
+    socket.send("7");
+    socket.send(
+      JSON.stringify({
+        type: "member_left_channel",
+        channel: "C1",
+        user: "U2",
+      }),
+    );
+  });
+  try {
+    await adapter.start((event) => events.push(event));
+    await Bun.sleep(50);
+    expect(events).toEqual([
+      normalizeRealtimeEvent({
+        type: "member_left_channel",
+        channel: "C1",
+        user: "U2",
+      }),
+    ]);
+    expect(events[0]).toBeDefined();
+  } finally {
+    close();
+  }
+});
+
+test("fails a connect whose socket closes before hello, and reconnects once", async () => {
+  const { adapter, gateway, close } = localGateway((socket, connection) => {
+    if (connection === 1) socket.close(1000, "bye");
+    else socket.send(JSON.stringify({ type: "hello" }));
+  });
+  try {
+    const reconnected = connectedTimes(adapter, 1);
+    await expect(adapter.start(() => {})).rejects.toThrow("closed early");
+    await reconnected;
+    await Bun.sleep(200);
+    expect(gateway.connections).toBe(2);
+  } finally {
+    close();
+  }
+}, 20_000);

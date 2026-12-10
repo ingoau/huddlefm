@@ -12,6 +12,7 @@ import {
   type UserScrobbling,
 } from "./store.ts";
 import { logger } from "./logger.ts";
+import { timeoutSignal } from "./timeouts.ts";
 
 const lastFmEndpoint = "https://ws.audioscrobbler.com/2.0/";
 const listenBrainzEndpoint = "https://api.listenbrainz.org/1";
@@ -60,6 +61,7 @@ export class ScrobbleDispatcher {
     private store: Store,
     private config: { lastFmApiKey?: string; lastFmSharedSecret?: string },
     private request = fetch,
+    private requestTimeoutMs = 10_000,
   ) {}
 
   start() {
@@ -263,16 +265,20 @@ export class ScrobbleDispatcher {
     const current = this.store.getUserScrobbling(userId);
     let username = current.listenBrainzUsername;
     if (token) {
-      const response = await this.request(
-        `${listenBrainzEndpoint}/validate-token`,
-        {
-          headers: { authorization: `Token ${token}` },
+      const { response, result } = await this.answered(
+        "ListenBrainz",
+        async (signal) => {
+          const response = await this.request(
+            `${listenBrainzEndpoint}/validate-token`,
+            { headers: { authorization: `Token ${token}` }, signal },
+          );
+          const result = (await response.json()) as {
+            valid?: boolean;
+            user_name?: string;
+          };
+          return { response, result };
         },
       );
-      const result = (await response.json()) as {
-        valid?: boolean;
-        user_name?: string;
-      };
       if (!response.ok || !result.valid || !result.user_name)
         throw new Error("That ListenBrainz user token is invalid");
       username = result.user_name;
@@ -416,7 +422,7 @@ export class ScrobbleDispatcher {
         userId,
         service,
         listenedAt,
-        track,
+        storedTrack(track),
         confirmed,
         play,
       );
@@ -561,6 +567,23 @@ export class ScrobbleDispatcher {
       throw new ScrobbleError("lastfm", 0, "Last.fm ignored the scrobble");
   }
 
+  // A provider that stops answering would otherwise hold up whoever waits on
+  // it: for linking an account, that is everything else in the session.
+  private async answered<T>(
+    provider: string,
+    exchange: (signal: AbortSignal) => Promise<T>,
+  ) {
+    try {
+      return await exchange(
+        timeoutSignal(`${provider} request`, this.requestTimeoutMs),
+      );
+    } catch (error) {
+      if ((error as { name?: unknown } | undefined)?.name === "TimeoutError")
+        throw new Error(`${provider} did not answer in time`, { cause: error });
+      throw error;
+    }
+  }
+
   private async lastFm(method: string, params: Record<string, string> = {}) {
     if (!this.config.lastFmApiKey || !this.config.lastFmSharedSecret)
       throw new Error("Last.fm is not configured");
@@ -570,21 +593,28 @@ export class ScrobbleDispatcher {
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([key, value]) => key + value)
         .join("") + this.config.lastFmSharedSecret;
-    const response = await this.request(lastFmEndpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+    const { response, result } = await this.answered(
+      "Last.fm",
+      async (signal) => {
+        const response = await this.request(lastFmEndpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+          },
+          body: new URLSearchParams({
+            ...signed,
+            api_sig: createHash("md5").update(signature, "utf8").digest("hex"),
+            format: "json",
+          }),
+          signal,
+        });
+        const result = (await response.json()) as Record<string, unknown> & {
+          error?: number;
+          message?: string;
+        };
+        return { response, result };
       },
-      body: new URLSearchParams({
-        ...signed,
-        api_sig: createHash("md5").update(signature, "utf8").digest("hex"),
-        format: "json",
-      }),
-    });
-    const result = (await response.json()) as Record<string, unknown> & {
-      error?: number;
-      message?: string;
-    };
+    );
     if (!response.ok || result.error)
       throw new ScrobbleError(
         "lastfm",
@@ -600,10 +630,10 @@ export class ScrobbleDispatcher {
     track: ScrobbleTrack,
     listenedAt?: number,
   ) {
-    const response = await this.request(
-      `${listenBrainzEndpoint}/submit-listens`,
-      {
+    const response = await this.answered("ListenBrainz", (signal) =>
+      this.request(`${listenBrainzEndpoint}/submit-listens`, {
         method: "POST",
+        signal,
         headers: {
           authorization: `Token ${token}`,
           "content-type": "application/json",
@@ -627,7 +657,7 @@ export class ScrobbleDispatcher {
             },
           ],
         }),
-      },
+      }),
     );
     if (!response.ok)
       throw new ScrobbleError(
@@ -808,12 +838,16 @@ export class PlaybackScrobbler {
   private announce(userIds: Iterable<string>) {
     if (!this.current?.playing) return;
     const { listeners, track } = this.current;
-    const enabled = [...userIds].filter(
-      (userId) =>
-        listeners.get(userId)?.confirmed ||
-        this.dispatcher.sessionEnabled(this.sessionId, userId) ||
-        this.dispatcher.scrobblesOwnTrack(this.sessionId, userId, track),
-    );
+    const enabled = [...userIds].filter((userId) => {
+      const listener = listeners.get(userId);
+      // Someone who left the huddle is no longer listening to it.
+      return (
+        listener?.active &&
+        (listener.confirmed ||
+          this.dispatcher.sessionEnabled(this.sessionId, userId) ||
+          this.dispatcher.scrobblesOwnTrack(this.sessionId, userId, track))
+      );
+    });
     this.dispatcher.nowPlaying(enabled, track);
   }
 
@@ -838,6 +872,21 @@ function enabled(settings: UserScrobbling, service: Service) {
   return service === "lastfm"
     ? Boolean(settings.lastFmEnabled && settings.lastFmSessionKey)
     : Boolean(settings.listenBrainzEnabled && settings.listenBrainzToken);
+}
+
+// What a queued scrobble keeps of its track: only what sending it reads back.
+// The caller's track carries more, such as a stream URL holding the access
+// token of whoever added it, which must never be written down.
+function storedTrack(track: ScrobbleTrack): ScrobbleTrack {
+  return {
+    id: track.id,
+    requesterId: track.requesterId,
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    duration: track.duration,
+    automatic: track.automatic,
+  };
 }
 
 function trackParams(track: ScrobbleTrack, sessionKey: string) {
