@@ -657,6 +657,8 @@ const loudnessRangeTarget = 11;
 const levelingWaitMs = 3_000;
 /** The longest a streamed video's download into the cache may take. */
 const cachingDeadlineMs = 15 * 60_000;
+// Below any song a session has queued, which all come first.
+export const warmingPriority = -1_000_000;
 const stillMeasuring = Symbol("still measuring");
 
 /**
@@ -814,6 +816,8 @@ export class TrackCatalog {
   private videoCache: MediaCache;
   /** Where streamed videos' sound and cache downloads are fetched to. */
   private videoStaging: string;
+  // Where songs are downloaded to warm the media cache, and then dropped.
+  private warmingDirectory = "data/media/warming";
   /** Loudness being measured, by source, so each is measured once. */
   private measuring = new Map<string, Promise<number | undefined>>();
   /** Streamed videos downloading into the video cache, by cache key. */
@@ -905,6 +909,7 @@ export class TrackCatalog {
         ),
       // What a restart interrupted is never finished.
       rm(this.videoStaging, { recursive: true, force: true }),
+      rm(this.warmingDirectory, { recursive: true, force: true }),
       PublicNetworkProxy.start().then((proxy) => {
         this.proxy = proxy;
         // Extractions run without tokens until the server is up.
@@ -1679,6 +1684,26 @@ export class TrackCatalog {
       "wv*+ba",
       "w",
     ].join("/");
+  }
+
+  /**
+   * Downloads a song into the media cache before anyone asks for it, so it is
+   * only linked into place when they do. No copy is kept anywhere else, and
+   * without a cache it does nothing.
+   */
+  async warm(
+    track: TrackMetadata,
+    signal?: AbortSignal,
+    priority: PreparationPriority = warmingPriority,
+  ) {
+    if (!this.cache.enabled || this.cache.has(this.cacheKey(track))) return;
+    const directory = `${this.warmingDirectory}/${crypto.randomUUID()}`;
+    try {
+      await this.prepare(track, directory, "warm", signal, priority);
+    } finally {
+      forgetPreparedMedia(directory);
+      await rm(directory, { recursive: true, force: true });
+    }
   }
 
   /**

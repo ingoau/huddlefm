@@ -983,6 +983,64 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 );
 
 test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
+  "warms a song into the cache without keeping a copy, so preparing it later only links it",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-prepare-"));
+    try {
+      const catalog = new TrackCatalog({
+        durationSeconds: 1_200,
+        downloadBytes: 100_000_000,
+        mediaCacheBytes: 100_000_000,
+        mediaCacheDirectory: join(directory, "cache"),
+      });
+      await Reflect.get(catalog, "cache").initialize();
+      Reflect.set(catalog, "warmingDirectory", join(directory, "warming"));
+      const extractor = await fakeExtractor(
+        directory,
+        await audioFixture(directory),
+      );
+      Reflect.set(catalog, "extractor", extractor.command);
+      const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+      Reflect.get(catalog, "rememberExtraction").call(catalog, url, {
+        id: "dQw4w9WgXcQ",
+        formats: [{ format_id: "251" }],
+      });
+
+      await catalog.warm(youtubeTrack(url));
+      expect(await extractor.calls()).toHaveLength(1);
+      expect(await readdir(join(directory, "warming"))).toEqual([]);
+      // Already cached, so warming it again does nothing.
+      await catalog.warm(youtubeTrack(url));
+      expect(await extractor.calls()).toHaveLength(1);
+
+      const filePath = await catalog.prepare(
+        youtubeTrack(url),
+        join(directory, "session"),
+        "a",
+      );
+      expect(await extractor.calls()).toHaveLength(1);
+      expect(await readdir(join(directory, "session"))).toEqual(["a.mka"]);
+      expect(catalog.transition(filePath)).toBeDefined();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test("warming does nothing without a media cache", async () => {
+  const catalog = testCatalog();
+  let prepared = false;
+  Reflect.set(catalog, "prepare", async () => {
+    prepared = true;
+    return "";
+  });
+  await catalog.warm(
+    youtubeTrack("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+  );
+  expect(prepared).toBeFalse();
+});
+
+test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
   "extracts again when a reused extraction has gone stale",
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "huddlefm-prepare-"));

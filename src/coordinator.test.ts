@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Analytics } from "./analytics.ts";
 import { AuditLog } from "./audit-log.ts";
 import { RejoinCancelled, RejoinGiveUp } from "./auto-rejoin.ts";
-import { Coordinator } from "./coordinator.ts";
+import { Coordinator, pickOpening } from "./coordinator.ts";
 import type { LyricsCatalog } from "./lyrics.ts";
 import type { SlackAppAdapter } from "./slack-app.ts";
 import {
@@ -212,6 +212,8 @@ function setup(
   // Autoplay checks the picks a search found; most fakes have none to refuse.
   if (!("checkPlayable" in tracks))
     Object.assign(tracks, { checkPlayable: async () => {} });
+  // Nor do they keep a media cache for held picks to warm.
+  if (!("warm" in tracks)) Object.assign(tracks, { warm: async () => {} });
   const coordinator = new Coordinator(
     {
       huddleCallId: "call",
@@ -7718,8 +7720,9 @@ test("huddle mix asks for a discovery on every fourth autoplay pick", async () =
     undefined,
     catalog,
   );
-  await test.coordinator.start();
+  // Set first, as the pick held for Play something is made at the start.
   Reflect.set(test.coordinator, "autoplaySinceDiscovery", 3);
+  await test.coordinator.start();
   await enableHuddleMix(test.coordinator);
   await until(() =>
     test.audit.some(
@@ -8179,11 +8182,13 @@ test("huddle mix reports how long the current artist has been playing", async ()
       (Reflect.get(test.coordinator, "current") as { sourceId?: string })
         ?.sourceId === "bandsong001",
   );
+  // The first call held a pick for Play something while nothing played.
+  const before = calls.length;
   await enableHuddleMix(test.coordinator);
-  await until(() => calls.length >= 1);
-  expect(calls[0]).toMatchObject({ artistRun: 2 });
+  await until(() => calls.length > before);
+  expect(calls[before]).toMatchObject({ artistRun: 2 });
   // A song someone queued was for them.
-  expect(calls[0]).toMatchObject({ nowPlayingListenerIds: ["host"] });
+  expect(calls[before]).toMatchObject({ nowPlayingListenerIds: ["host"] });
   await test.coordinator.endFromSlack();
 });
 
@@ -8462,7 +8467,9 @@ test("autoplay passes over a pick that can't play before queuing it", async () =
     sourceId: "playable001",
     automatic: true,
   });
-  expect(checked).toEqual(["restricted1", "playable001"]);
+  // The pick held for Play something checked both; the one it held is
+  // checked once more as it is queued, which its cached copy makes instant.
+  expect(checked).toEqual(["restricted1", "playable001", "playable001"]);
   const events = test.audit.map((value) => (value as unknown[])[0]);
   // Nobody saw the refused pick, so it was never queued or failed.
   expect(
@@ -8546,7 +8553,12 @@ test("autoplay checks a pick again for the next song when its check failed for a
         ?.sourceId === "flaky000001",
     ),
   );
-  expect(checked).toEqual(["flaky000001", "playable001", "flaky000001"]);
+  expect(checked).toEqual([
+    "flaky000001",
+    "playable001",
+    "playable001",
+    "flaky000001",
+  ]);
   await test.coordinator.endFromSlack();
 });
 
@@ -8575,6 +8587,198 @@ test("Play something falls back to a popular song when the mix is empty", async 
   expect(test.calls[1]).toMatchObject({
     nowPlaying: { sourceId: current.sourceId },
   });
+  await test.coordinator.endFromSlack();
+});
+
+// A huddle mix whose songs each have their own artist, which leaves out
+// whatever autoplay excludes and, more strictly than the real catalog,
+// skipped artists.
+function heldPickSetup(candidates: { sourceId: string; artist: string }[]) {
+  const calls: Record<string, unknown>[] = [];
+  const warmed: string[] = [];
+  const recommendations = {
+    ...(huddleMixCatalog([], calls) as unknown as Record<string, unknown>),
+    autoplayCandidates: async (options: Record<string, unknown>) => {
+      calls.push(options);
+      const exclude = options.exclude as Set<string | undefined>;
+      const { artists } = options.skipped as { artists: string[] };
+      return candidates
+        .filter(
+          (candidate) =>
+            !exclude.has(candidate.sourceId) &&
+            !artists.includes(candidate.artist),
+        )
+        .map((candidate) => ({
+          sourceId: candidate.sourceId,
+          score: 1,
+          seedCount: 1,
+          discovery: false,
+          listenerIds: [],
+          metadata: {
+            sourceInput: `https://music.youtube.com/watch?v=${candidate.sourceId}`,
+            canonicalUrl: `https://music.youtube.com/watch?v=${candidate.sourceId}`,
+            sourceId: candidate.sourceId,
+            title: candidate.sourceId,
+            artist: candidate.artist,
+          },
+        }));
+    },
+  } as unknown as RecommendationCatalog;
+  const tracks = {
+    prepare: async (track: { sourceId: string }) => `${track.sourceId}.opus`,
+    upNextIds: async () => [],
+    resolveVideoId: async () => {
+      throw new Error("the mix brings its metadata");
+    },
+    popularTracks: async () => [],
+    warm: async (track: { sourceId: string }) => {
+      warmed.push(track.sourceId);
+    },
+  } as unknown as TrackCatalog;
+  const test = setup(
+    tracks,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    new Set(),
+    undefined,
+    recommendations,
+  );
+  return { ...test, calls, warmed, tracks, recommendations };
+}
+
+const playingSource = (coordinator: Coordinator) =>
+  (Reflect.get(coordinator, "current") as { sourceId?: string } | undefined)
+    ?.sourceId;
+const nextSource = (coordinator: Coordinator) =>
+  (Reflect.get(coordinator, "queue") as { sourceId: string }[])[0]?.sourceId;
+
+test("Play something starts the pick held ready while nothing played", async () => {
+  const test = heldPickSetup([
+    { sourceId: "heldpick001", artist: "One" },
+    { sourceId: "nextpick001", artist: "Two" },
+  ]);
+  await test.coordinator.start();
+  await until(() => test.warmed.length === 1);
+  expect(test.warmed).toEqual(["heldpick001"]);
+  expect(test.calls).toHaveLength(1);
+  expect(test.calls[0]).toMatchObject({ nowPlaying: undefined });
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => playingSource(test.coordinator) === "heldpick001");
+  // Nothing was ranked again for it: what follows is for the song after.
+  await until(() => test.calls.length >= 2);
+  expect(test.calls.slice(1)).not.toContainEqual(
+    expect.objectContaining({ nowPlaying: undefined }),
+  );
+  await test.coordinator.endFromSlack();
+});
+
+test("Play something waits for a held pick still being made", async () => {
+  const test = heldPickSetup([{ sourceId: "heldpick001", artist: "One" }]);
+  const warming = Promise.withResolvers<void>();
+  Reflect.set(test.tracks, "warm", async () => warming.promise);
+  await test.coordinator.start();
+  await until(() => test.calls.length === 1);
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  warming.resolve();
+  await until(() => playingSource(test.coordinator) === "heldpick001");
+  expect(
+    test.calls.filter((call) => call.nowPlaying === undefined),
+  ).toHaveLength(1);
+  await test.coordinator.endFromSlack();
+});
+
+test("a pick held while joining opens the session's Play something", async () => {
+  const test = heldPickSetup([{ sourceId: "opening0001", artist: "One" }]);
+  const opening = pickOpening(
+    {
+      tracks: test.tracks,
+      recommendations: test.recommendations,
+      store: Reflect.get(test.coordinator, "store"),
+      botUserId: "bot",
+    },
+    "channel",
+    ["host", "guest"],
+  );
+  test.coordinator.holdOpening(opening);
+  await test.coordinator.start();
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => playingSource(test.coordinator) === "opening0001");
+  // The session didn't pick again for the same people.
+  expect(
+    test.calls.filter((call) => call.nowPlaying === undefined),
+  ).toHaveLength(1);
+  expect(test.calls[0]).toMatchObject({ userIds: ["host", "guest"] });
+  await test.coordinator.endFromSlack();
+});
+
+test("a held Play something pick is made again for who is listening", async () => {
+  const test = heldPickSetup([{ sourceId: "heldpick001", artist: "One" }]);
+  await test.coordinator.start();
+  await until(() => test.warmed.length === 1);
+  test.coordinator.memberJoined("newcomer");
+  await until(() => test.calls.length === 2);
+  expect(test.calls[1]).toMatchObject({
+    userIds: expect.arrayContaining(["newcomer"]),
+  });
+  await test.coordinator.endFromSlack();
+});
+
+test("autoplay holds the song after its queued pick, and a skip plays it without picking again", async () => {
+  const test = heldPickSetup([
+    { sourceId: "pickone0001", artist: "One" },
+    { sourceId: "picktwo0001", artist: "Two" },
+    { sourceId: "pickthree01", artist: "Three" },
+  ]);
+  await test.coordinator.start();
+  await until(() => test.warmed.includes("pickone0001"));
+  await enableHuddleMix(test.coordinator);
+  await until(() => playingSource(test.coordinator) === "pickone0001");
+  await until(() => nextSource(test.coordinator) === "picktwo0001");
+  await until(() => test.warmed.includes("pickthree01"));
+  // Ranked as though the queued pick were already playing.
+  expect(test.calls.at(-1)).toMatchObject({
+    nowPlaying: { sourceId: "picktwo0001" },
+    recent: [
+      expect.objectContaining({ sourceId: "pickone0001" }),
+      expect.objectContaining({ sourceId: "picktwo0001" }),
+    ],
+    credited: {},
+    lastCredited: [],
+  });
+  const before = test.calls.length;
+  await test.coordinator.action(interaction(test.coordinator, "next_track"));
+  await until(() => playingSource(test.coordinator) === "picktwo0001");
+  await until(() => nextSource(test.coordinator) === "pickthree01");
+  // Only the song after the held one is looked for now.
+  expect(test.calls.slice(before)).not.toContainEqual(
+    expect.objectContaining({ nowPlaying: { sourceId: "picktwo0001" } }),
+  );
+  await test.coordinator.endFromSlack();
+});
+
+test("a held autoplay pick whose artist was skipped since is passed over", async () => {
+  const test = heldPickSetup([
+    { sourceId: "pickone0001", artist: "Same" },
+    { sourceId: "picktwo0001", artist: "Other" },
+    { sourceId: "pickthree01", artist: "Same" },
+    { sourceId: "pickfour001", artist: "Four" },
+  ]);
+  await test.coordinator.start();
+  await enableHuddleMix(test.coordinator);
+  await until(() => playingSource(test.coordinator) === "pickone0001");
+  await until(() => nextSource(test.coordinator) === "picktwo0001");
+  await until(() => test.warmed.includes("pickthree01"));
+  await test.coordinator.action(interaction(test.coordinator, "next_track"));
+  await until(() => playingSource(test.coordinator) === "picktwo0001");
+  await until(() => nextSource(test.coordinator) === "pickfour001");
   await test.coordinator.endFromSlack();
 });
 
@@ -8612,7 +8816,11 @@ test("Play something needs the configure-settings permission", async () => {
     "Only the host (Display host) can change settings in this session.",
   ]);
   expect(Reflect.get(test.coordinator, "autoplayMode")).toBe("off");
-  expect(test.calls).toEqual([]);
+  // A pick is held ready for the host, but nothing is queued.
+  expect(Reflect.get(test.coordinator, "queue")).toEqual([]);
+  expect(test.audit.map((value) => (value as unknown[])[0])).not.toContain(
+    "autoplay.play_something",
+  );
   expect(test.sessions).not.toContainEqual({ autoplay: "huddle" });
   await test.coordinator.endFromSlack();
 });
