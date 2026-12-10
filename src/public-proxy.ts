@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { createServer, request as httpRequest } from "node:http";
-import { connect, isIP } from "node:net";
+import { connect, isIP, type Socket } from "node:net";
 import { logger } from "./logger.ts";
 
 const log = logger.child({ component: "public-proxy" });
@@ -40,24 +40,26 @@ export class PublicNetworkProxy {
     server.on("connect", async (request, client, head) => {
       try {
         const url = new URL(`http://${request.url}`);
-        const target = await publicAddress(url.hostname);
-        const upstream = connect(
-          {
-            host: target.address,
-            family: target.family,
-            port: Number(url.port || 443),
-          },
-          () => {
-            client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-            if (head.length) upstream.write(head);
-            upstream.pipe(client);
-            client.pipe(upstream);
-          },
-        );
+        // A client that goes away while its tunnel is being opened.
+        let gone = false;
+        client.on("error", () => (gone = true));
+        client.on("close", () => (gone = true));
+        const addresses = await publicAddresses(url.hostname);
+        const upstream = await connectFirst(
+          addresses,
+          Number(url.port || 443),
+        ).catch(() => undefined);
+        if (!upstream)
+          return void client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
         upstream.on("error", () => client.destroy());
         upstream.on("close", () => client.destroy());
         client.on("error", () => upstream.destroy());
         client.on("close", () => upstream.destroy());
+        if (gone) return void upstream.destroy();
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) upstream.write(head);
+        upstream.pipe(client);
+        client.pipe(upstream);
       } catch {
         client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       }
@@ -103,7 +105,13 @@ export async function assertPublicUrl(url: URL) {
   await publicAddress(url.hostname);
 }
 
+type Address = { address: string; family: number };
+
 async function publicAddress(hostname: string) {
+  return (await publicAddresses(hostname))[0]!;
+}
+
+async function publicAddresses(hostname: string): Promise<Address[]> {
   hostname = hostname.replace(/^\[|\]$/g, "");
   if (hostname === "localhost" || hostname.endsWith(".localhost"))
     throw new Error("Local URLs are not allowed");
@@ -112,7 +120,45 @@ async function publicAddress(hostname: string) {
     : await lookup(hostname, { all: true, verbatim: true });
   if (!addresses.length || addresses.some(({ address }) => !publicIp(address)))
     throw new Error("Private or reserved network destinations are not allowed");
-  return addresses[0]!;
+  return addresses;
+}
+
+const connectAttemptMs = 5_000;
+
+/**
+ * A connection to the first of a host's addresses that takes one. They have
+ * all passed the check, and the first need not be reachable: a host with no
+ * IPv6 route is still given IPv6 addresses, sometimes ahead of the others.
+ */
+export async function connectFirst(addresses: Address[], port: number) {
+  let failure: unknown;
+  // One address of each family is enough to find a route that works.
+  const tried = new Set<number>();
+  for (const { address, family } of addresses) {
+    if (tried.has(family)) continue;
+    tried.add(family);
+    try {
+      return await new Promise<Socket>((resolve, reject) => {
+        const socket = connect({ host: address, family, port });
+        const timer = setTimeout(
+          () => socket.destroy(new Error("Connection timed out")),
+          connectAttemptMs,
+        );
+        socket.once("connect", () => {
+          clearTimeout(timer);
+          socket.off("error", reject);
+          resolve(socket);
+        });
+        socket.once("error", (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+      });
+    } catch (error) {
+      failure = error;
+    }
+  }
+  throw failure;
 }
 
 export function publicIp(address: string) {

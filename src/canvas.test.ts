@@ -5,6 +5,7 @@ import {
   canvasSections,
   canvasStamped,
   parseCanvasSections,
+  publicTopChannels,
 } from "./canvas.ts";
 
 test("formats canvas stats as Slack canvas markdown", () => {
@@ -192,4 +193,35 @@ test("keeps track names on one line and free of strikethrough", () => {
     { sections: ["top-tracks"], updatedAt: 0 },
   );
   expect(markdown).toContain("1. **Line one - \\~\\~two\\~\\~** — Artist");
+});
+
+test("most active channels never names a private channel or DM", async () => {
+  const channels = [
+    { channelId: "D1", count: 9 },
+    { channelId: "C1", count: 8 },
+    { channelId: "G1", count: 7 },
+    { channelId: "C2", count: 6 },
+    { channelId: "C3", count: 5 },
+  ];
+  const asked: string[] = [];
+  const listed = await publicTopChannels(
+    channels,
+    async (channelId) => {
+      asked.push(channelId);
+      return channelId.startsWith("C");
+    },
+    2,
+  );
+  // The list fills from further down the ranking, and stops once full.
+  expect(listed).toEqual([
+    { channelId: "C1", count: 8 },
+    { channelId: "C2", count: 6 },
+  ]);
+  expect(asked).toEqual(["D1", "C1", "G1", "C2"]);
+  const markdown = canvasBody({ ...stats, topChannels: listed }, [], {
+    sections: ["top-channels"],
+  });
+  expect(markdown).toContain("1. ![](#C1) — 8 songs\n2. ![](#C2) — 6 songs");
+  expect(markdown).not.toContain("D1");
+  expect(markdown).not.toContain("G1");
 });

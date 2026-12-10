@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Interaction } from "../slack-app.ts";
 import { Store } from "../store.ts";
-import { Images } from "./assets.ts";
+import { cachedFetcher, Images } from "./assets.ts";
 import {
   clock,
   dayMonth,
@@ -1464,4 +1465,55 @@ test("presence intervals handle suspends, orphan leaves, capped tracks, deletion
   expect(alice.totals.plays).toBe(2);
 
   db.close();
+});
+
+test("fetches pictures only through the public network proxy", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wrapped-proxy-"));
+  // Stands in for the public network proxy, which gets the whole URL.
+  const proxied: string[] = [];
+  const server = createServer((request, response) => {
+    proxied.push(request.url!);
+    if (request.url!.endsWith("/moved.png")) {
+      response.writeHead(302, { location: "http://127.0.0.1/secret.png" });
+      response.end();
+      return;
+    }
+    response.writeHead(200, { "content-type": "image/png" });
+    response.end(Buffer.from([1, 2, 3]));
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const address = server.address();
+  const proxyUrl =
+    address && typeof address !== "string"
+      ? `http://127.0.0.1:${address.port}`
+      : "";
+  try {
+    let proxy: string | undefined;
+    const fetcher = cachedFetcher(dir, () => proxy);
+    // An address, so nothing here waits on DNS.
+    const art = "http://93.184.216.34/art.png";
+    // Without a proxy nothing is fetched, and that is not kept as a failure.
+    expect(await fetcher(art)).toBeUndefined();
+    expect(proxied).toEqual([]);
+
+    proxy = proxyUrl;
+    const download = await fetcher(art);
+    expect(download?.type).toBe("image/png");
+    expect([...(download?.body ?? [])]).toEqual([1, 2, 3]);
+    expect(proxied).toEqual([art]);
+
+    // A redirect into the host's network is refused before it is followed.
+    expect(await fetcher("http://93.184.216.34/moved.png")).toBeUndefined();
+    expect(proxied).toEqual([art, "http://93.184.216.34/moved.png"]);
+
+    // What was downloaded is served from disk, proxy or not.
+    proxy = undefined;
+    expect((await fetcher(art))?.type).toBe("image/png");
+    expect(proxied).toHaveLength(2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
