@@ -31,6 +31,7 @@ import {
   isTooLong,
   TrackError,
   TrackTooLongError,
+  warmingPriority,
   levelingGain,
   looksLikeFilenameTitle,
   metadataKind,
@@ -1026,6 +1027,36 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
     }
   },
 );
+
+test("warming never takes the last free preparation slot", async () => {
+  const catalog = testCatalog();
+  const queue = (priority: number, started: string[], name: string) => {
+    const done = Promise.withResolvers<void>();
+    void Reflect.get(catalog, "queuePreparation").call(
+      catalog,
+      priority,
+      name,
+      { sourceId: name },
+      async () => {
+        started.push(name);
+        await done.promise;
+      },
+    );
+    return done;
+  };
+  const started: string[] = [];
+  const first = queue(0, started, "queued");
+  const warming = queue(warmingPriority, started, "warming");
+  expect(started).toEqual(["queued"]);
+  const second = queue(0, started, "another");
+  expect(started).toEqual(["queued", "another"]);
+  first.resolve();
+  second.resolve();
+  for (let index = 0; index < 100 && started.length < 3; index++)
+    await Bun.sleep(1);
+  expect(started).toEqual(["queued", "another", "warming"]);
+  warming.resolve();
+});
 
 test("warming does nothing without a media cache", async () => {
   const catalog = testCatalog();

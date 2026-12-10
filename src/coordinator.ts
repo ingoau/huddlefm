@@ -506,6 +506,8 @@ type AutoplayCandidate = {
   listenerIds?: string[];
   sources?: string[];
   metadata?: TrackMetadata;
+  // A held pick's download is in the media cache.
+  cached?: boolean;
 };
 
 // What autoplay ranks its candidates from: a session as it is, as it will be
@@ -694,12 +696,13 @@ async function holdFirstPlayable(
       attempts++;
       const candidate = ranked.get(id)!;
       let metadata = candidate.metadata;
+      let cached = false;
       try {
         if (!metadata) metadata = await tracks.resolveVideoId(id);
         else await tracks.checkPlayable(metadata);
         if (excluded.has(metadata.sourceId) || !options.allowed(metadata))
           continue;
-        await tracks.warm(metadata, signal, options.priority);
+        cached = await tracks.warm(metadata, signal, options.priority);
       } catch (error) {
         if (signal.aborted) return;
         const sourceId = metadata?.sourceId ?? id;
@@ -707,7 +710,7 @@ async function holdFirstPlayable(
         options.refused(sourceId, error, candidate);
         continue;
       }
-      return { ...candidate, id: metadata.sourceId, metadata };
+      return { ...candidate, id: metadata.sourceId, metadata, cached };
     }
   };
   const held = await first(ids, ranked);
@@ -6308,6 +6311,20 @@ export class Coordinator {
   // one for that is already held or under way. One under way for something
   // else finishes first, then this looks again.
   private refreshStandby() {
+    // A pick for a song that will no longer play, such as an autoplay pick
+    // someone's song displaced, stops downloading. While autoplay picks, it
+    // may be waiting for this one.
+    const work = this.standbyWork;
+    if (
+      work &&
+      !this.autoplayPending &&
+      work.follows !== this.autoplayContext() &&
+      !this.queue.some((entry) => entry.sourceId === work.follows)
+    ) {
+      work.controller.abort();
+      this.standbyWork = undefined;
+      this.standbyAgain = false;
+    }
     const target = this.standbyTarget();
     if (!target) return;
     const key = standbyKey(target);
@@ -6393,6 +6410,7 @@ export class Coordinator {
               sourceId: candidate.id,
               mode: target.mode,
               ahead: Boolean(target.after),
+              cached: candidate.cached,
               durationMs: Date.now() - startedAt,
             },
             "Autoplay pick held ready",
@@ -6415,16 +6433,29 @@ export class Coordinator {
   }
 
   // The held pick, if it was made for this moment and still fits it. One
-  // still being made for it is waited for, since starting over would take
-  // longer.
+  // still being made for it is waited for, unless one already made still
+  // fits, since starting over would take longer.
   private async takeStandby(context: string, mode: AutoplayMode) {
+    let held = this.fittingStandby(context, mode);
     const work = this.standbyWork;
-    if (work && work.follows === context && work.mode === mode) {
+    const forThis = work && work.follows === context && work.mode === mode;
+    if (!held && forThis) {
       work.hurry();
       await work.done;
+      held = this.fittingStandby(context, mode);
     }
-    const held = this.standby;
     this.standby = undefined;
+    // A pick being made again for the same moment, such as for someone who
+    // joined, is no longer needed.
+    if (held && forThis && this.standbyWork === work) {
+      work.controller.abort();
+      this.standbyWork = undefined;
+    }
+    return held;
+  }
+
+  private fittingStandby(context: string, mode: AutoplayMode) {
+    const held = this.standby;
     if (!held || held.follows !== context || held.mode !== mode) return;
     const { candidate } = held;
     const listeners = new Set(this.listenerIds());
@@ -6442,6 +6473,7 @@ export class Coordinator {
       { event: "autoplay_standby_outdated", sourceId: candidate.id },
       "Dropped an outdated held autoplay pick",
     );
+    this.standby = undefined;
   }
 
   private dropStandby() {

@@ -213,7 +213,7 @@ function setup(
   if (!("checkPlayable" in tracks))
     Object.assign(tracks, { checkPlayable: async () => {} });
   // Nor do they keep a media cache for held picks to warm.
-  if (!("warm" in tracks)) Object.assign(tracks, { warm: async () => {} });
+  if (!("warm" in tracks)) Object.assign(tracks, { warm: async () => false });
   const coordinator = new Coordinator(
     {
       huddleCallId: "call",
@@ -8625,6 +8625,13 @@ function heldPickSetup(candidates: { sourceId: string; artist: string }[]) {
     },
   } as unknown as RecommendationCatalog;
   const tracks = {
+    resolve: async () => ({
+      sourceInput: "https://music.youtube.com/watch?v=manualsong1",
+      canonicalUrl: "https://music.youtube.com/watch?v=manualsong1",
+      sourceId: "manualsong1",
+      title: "Manual",
+      artist: "Someone",
+    }),
     prepare: async (track: { sourceId: string }) => `${track.sourceId}.opus`,
     upNextIds: async () => [],
     resolveVideoId: async () => {
@@ -8633,6 +8640,7 @@ function heldPickSetup(candidates: { sourceId: string; artist: string }[]) {
     popularTracks: async () => [],
     warm: async (track: { sourceId: string }) => {
       warmed.push(track.sourceId);
+      return true;
     },
   } as unknown as TrackCatalog;
   const test = setup(
@@ -8760,6 +8768,99 @@ test("autoplay holds the song after its queued pick, and a skip plays it without
   // Only the song after the held one is looked for now.
   expect(test.calls.slice(before)).not.toContainEqual(
     expect.objectContaining({ nowPlaying: { sourceId: "picktwo0001" } }),
+  );
+  await test.coordinator.endFromSlack();
+});
+
+test("Play something starts a held pick that still fits while another is made for a newcomer", async () => {
+  const test = heldPickSetup([
+    { sourceId: "heldpick001", artist: "One" },
+    { sourceId: "nextpick001", artist: "Two" },
+  ]);
+  await test.coordinator.start();
+  await until(() => test.warmed.length === 1);
+  let again: AbortSignal | undefined;
+  Reflect.set(
+    test.tracks,
+    "warm",
+    (_track: unknown, signal: AbortSignal) =>
+      new Promise((resolve) => {
+        again = signal;
+        signal.addEventListener("abort", () => resolve(false));
+      }),
+  );
+  test.coordinator.memberJoined("newcomer");
+  await until(() => Boolean(again));
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => playingSource(test.coordinator) === "heldpick001");
+  // The pick being made again for the same moment is no longer needed.
+  expect(again?.aborted).toBeTrue();
+  await test.coordinator.endFromSlack();
+});
+
+test("a pick held for after a queued autoplay pick stops when a song displaces it", async () => {
+  const test = heldPickSetup([
+    { sourceId: "pickone0001", artist: "One" },
+    { sourceId: "picktwo0001", artist: "Two" },
+    { sourceId: "pickthree01", artist: "Three" },
+  ]);
+  await test.coordinator.start();
+  await until(() => test.warmed.includes("pickone0001"));
+  let ahead: AbortSignal | undefined;
+  Reflect.set(
+    test.tracks,
+    "warm",
+    (track: { sourceId: string }, signal: AbortSignal) =>
+      new Promise((resolve) => {
+        if (track.sourceId === "pickthree01") ahead = signal;
+        signal.addEventListener("abort", () => resolve(false));
+      }),
+  );
+  await enableHuddleMix(test.coordinator);
+  await until(() => playingSource(test.coordinator) === "pickone0001");
+  await until(() => Boolean(ahead));
+  await test.coordinator.action(
+    interaction(test.coordinator, "add_track_to_queue", "manual"),
+  );
+  await until(() => nextSource(test.coordinator) === "manualsong1");
+  await until(() => ahead?.aborted === true);
+  await test.coordinator.endFromSlack();
+});
+
+test("a held pick that fails its check as it is queued is passed over", async () => {
+  const test = heldPickSetup([
+    { sourceId: "heldpick001", artist: "One" },
+    { sourceId: "nextpick001", artist: "Two" },
+  ]);
+  const checks = new Map<string, number>();
+  Reflect.set(
+    test.tracks,
+    "checkPlayable",
+    async (track: { sourceId: string }) => {
+      const count = (checks.get(track.sourceId) ?? 0) + 1;
+      checks.set(track.sourceId, count);
+      if (track.sourceId === "heldpick001" && count > 1)
+        throw new TrackError("That video is age-restricted");
+    },
+  );
+  await test.coordinator.start();
+  await until(() => test.warmed.includes("heldpick001"));
+  await test.coordinator.action(
+    interaction(test.coordinator, "play_something"),
+  );
+  await until(() => playingSource(test.coordinator) === "nextpick001");
+  expect(test.audit).toContainEqual([
+    "autoplay.candidate_rejected",
+    undefined,
+    expect.objectContaining({
+      sourceId: "heldpick001",
+      reason: "That video is age-restricted",
+    }),
+  ]);
+  expect(Reflect.get(test.coordinator, "autoplayUnplayable")).toEqual(
+    new Set(["heldpick001"]),
   );
   await test.coordinator.endFromSlack();
 });

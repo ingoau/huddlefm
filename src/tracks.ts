@@ -1689,14 +1689,17 @@ export class TrackCatalog {
   /**
    * Downloads a song into the media cache before anyone asks for it, so it is
    * only linked into place when they do. No copy is kept anywhere else, and
-   * without a cache it does nothing.
+   * without a cache it does nothing. Says whether the song is cached now: a
+   * download the cache turned down still checked that it plays.
    */
   async warm(
     track: TrackMetadata,
     signal?: AbortSignal,
     priority: PreparationPriority = warmingPriority,
   ) {
-    if (!this.cache.enabled || this.cache.has(this.cacheKey(track))) return;
+    const key = this.cacheKey(track);
+    if (!this.cache.enabled) return false;
+    if (this.cache.has(key)) return true;
     const directory = `${this.warmingDirectory}/${crypto.randomUUID()}`;
     try {
       await this.prepare(track, directory, "warm", signal, priority);
@@ -1704,6 +1707,7 @@ export class TrackCatalog {
       forgetPreparedMedia(directory);
       await rm(directory, { recursive: true, force: true });
     }
+    return this.cache.has(key);
   }
 
   /**
@@ -2256,6 +2260,11 @@ export class TrackCatalog {
 
   /** The queued preparation the next free slot goes to, taken off the queue. */
   private nextPreparation() {
+    // Warming the cache never takes the last free slot while anything else
+    // runs, so a song someone queued can always start.
+    const warming =
+      this.activePreparations === 0 ||
+      this.activePreparations + 1 < (this.limits.preparationConcurrency ?? 2);
     let next:
       { preparation: Preparation; urgency: number; served: number } | undefined;
     for (const preparation of this.preparationQueue) {
@@ -2264,6 +2273,7 @@ export class TrackCatalog {
         urgency: urgency(preparation.priority),
         served: this.served.get(preparation.group) ?? -1,
       };
+      if (!warming && candidate.urgency <= warmingPriority) continue;
       if (
         !next ||
         candidate.urgency > next.urgency ||
