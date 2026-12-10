@@ -1430,8 +1430,9 @@ export class TrackCatalog {
       throw error;
     }
     // A search result does not say it is live, and the download that follows
-    // would fetch a stream with no end as if it were a file.
-    if (resolved.live) throw new TrackError("Live streams are not supported");
+    // would fetch a stream with no end as if it were a file. Not a lasting
+    // failure: once the stream ends, its recording plays.
+    if (resolved.live) throw new TrackError("That video is live right now");
     // yt-dlp gives the video its own URL, and the download looks the
     // extraction up by the song's. It stays under both, for anyone adding
     // the video by yt-dlp's URL meanwhile.
@@ -2363,6 +2364,10 @@ export class TrackCatalog {
       if (media.duration > this.durationLimit(video))
         throw new TrackError("Track exceeds the duration limit");
       if (media.embedded) applyEmbeddedMetadata(track, media.embedded);
+      // A share's cover the cache lacks: it failed, or predates the track
+      // losing its address.
+      if (!track.artwork && !media.cover)
+        await this.saveShareCover(track, coverPath, signal);
       if (!track.duration) track.duration = media.duration;
       if (track.artwork) await rm(coverPath, { force: true });
       preparedFiles.set(filePath, {
@@ -2442,69 +2447,62 @@ export class TrackCatalog {
       message: "Track exceeds the download limit",
     };
     const extraction = this.reusableExtraction(track.canonicalUrl);
-    let result: { stdout: string } | undefined;
-    let extractionReused = false;
-    let sourcePath: string | undefined;
-    try {
-      result = extraction
-        ? await timed("download", () =>
-            this.downloadExtracted(
-              extraction,
-              download,
-              track,
-              directory,
-              entryId,
-              signal,
-              limit,
-            ),
-          )
-        : undefined;
-      extractionReused = Boolean(result);
-      if (!result) {
-        try {
-          result = await timed("download", () =>
-            this.extract(
-              [...download, "--", track.canonicalUrl],
-              180_000,
-              signal,
-              limit,
-            ),
-          );
-        } catch (error) {
-          // The thrown message is classified, so match the raw extractor line.
-          const detail = trackFailureDetail(error) ?? String(error);
-          if (signal?.aborted || !detail.includes("HTTP Error 403"))
-            throw error;
-          log.warn(
-            { event: "download_retry", entryId, sourceId: track.sourceId },
-            "Retrying track download with embedded player",
-          );
-          result = await timed("download_retry", () =>
-            this.extract(
-              [
-                "--extractor-args",
-                "youtube:player_client=web_embedded",
-                ...download,
-                "--",
-                track.canonicalUrl,
-              ],
-              180_000,
-              signal,
-              limit,
-            ),
-          );
-        }
+    let result = extraction
+      ? await timed("download", () =>
+          this.downloadExtracted(
+            extraction,
+            download,
+            track,
+            directory,
+            entryId,
+            signal,
+            limit,
+          ),
+        )
+      : undefined;
+    const extractionReused = Boolean(result);
+    if (!result) {
+      try {
+        result = await timed("download", () =>
+          this.extract(
+            [...download, "--", track.canonicalUrl],
+            180_000,
+            signal,
+            limit,
+          ),
+        );
+      } catch (error) {
+        // The thrown message is classified, so match the raw extractor line.
+        const detail = trackFailureDetail(error) ?? String(error);
+        if (signal?.aborted || !detail.includes("HTTP Error 403")) throw error;
+        log.warn(
+          { event: "download_retry", entryId, sourceId: track.sourceId },
+          "Retrying track download with embedded player",
+        );
+        result = await timed("download_retry", () =>
+          this.extract(
+            [
+              "--extractor-args",
+              "youtube:player_client=web_embedded",
+              ...download,
+              "--",
+              track.canonicalUrl,
+            ],
+            180_000,
+            signal,
+            limit,
+          ),
+        );
       }
-      sourcePath = result.stdout.trim().split("\n").at(-1);
-      if (!sourcePath || !(await Bun.file(sourcePath).exists()))
-        throw new Error("Extractor produced no playable file");
-    } catch (error) {
-      // yt-dlp leaves what it had fetched when it fails or is stopped.
-      await removeDownload(directory, limit.prefix);
-      throw error;
     }
+    const sourcePath = result.stdout.trim().split("\n").at(-1);
+    if (!sourcePath || !(await Bun.file(sourcePath).exists()))
+      throw new Error("Extractor produced no playable file");
     const filePath = `${directory}/${entryId}.mka`;
     try {
+      // A download of unknown length can finish between measurements.
+      if ((await stat(sourcePath)).size > limit.bytes)
+        throw new TrackError(limit.message);
       let embedded: EmbeddedMetadata | undefined;
       if (keepSource)
         await timed("embedded_metadata", async () => {
@@ -2512,19 +2510,8 @@ export class TrackCatalog {
           applyEmbeddedMetadata(track, embedded);
           if (!track.artwork) {
             const coverPath = embeddedArtworkPath(filePath);
-            const cover = await extractEmbeddedArtwork(
-              sourcePath,
-              coverPath,
-              signal,
-            );
-            const shared = cover ? undefined : navidromeCover(track);
-            if (shared)
-              await extractEmbeddedArtwork(
-                shared.href,
-                coverPath,
-                signal,
-                this.proxyUrl,
-              );
+            if (!(await extractEmbeddedArtwork(sourcePath, coverPath, signal)))
+              await this.saveShareCover(track, coverPath, signal);
           }
         });
       const leveling = Boolean(this.limits.loudnessNormalization);
@@ -2624,6 +2611,22 @@ export class TrackCatalog {
       await rm(sourcePath, { force: true });
       throw error;
     }
+  }
+
+  /** Saves a Navidrome share's cover, which its track does not carry. */
+  private async saveShareCover(
+    track: TrackMetadata,
+    coverPath: string,
+    signal?: AbortSignal,
+  ) {
+    const cover = navidromeCover(track);
+    if (cover)
+      await extractEmbeddedArtwork(
+        cover.href,
+        coverPath,
+        signal,
+        this.proxyUrl,
+      );
   }
 
   // Downloads from the extraction that resolving the link already did. Stream
@@ -2844,68 +2847,60 @@ export class TrackCatalog {
       message: "That video is too big to download",
     };
     let result: { stdout: string } | undefined;
-    let filePath: string | undefined;
     try {
+      await writeFile(infoPath, JSON.stringify(metadata));
+      result = await this.extract(
+        ["--load-info-json", infoPath, ...download],
+        600_000,
+        signal,
+        limit,
+      );
+    } catch (error) {
+      if (signal?.aborted || error instanceof DownloadLimitError) throw error;
+      log.warn(
+        {
+          event: "video_extraction_reuse_failed",
+          entryId,
+          reason: trackFailureDetail(error),
+          err: error,
+        },
+        "Extracting the video again",
+      );
+    } finally {
+      await rm(infoPath, { force: true });
+    }
+    if (!result)
       try {
-        await writeFile(infoPath, JSON.stringify(metadata));
         result = await this.extract(
-          ["--load-info-json", infoPath, ...download],
+          [...download, "--", source.url],
           600_000,
           signal,
           limit,
         );
       } catch (error) {
-        if (signal?.aborted || error instanceof DownloadLimitError) throw error;
+        // Like the audio download: the embedded player gets past some 403s.
+        const detail = trackFailureDetail(error) ?? String(error);
+        if (signal?.aborted || !detail.includes("HTTP Error 403")) throw error;
         log.warn(
-          {
-            event: "video_extraction_reuse_failed",
-            entryId,
-            reason: trackFailureDetail(error),
-            err: error,
-          },
-          "Extracting the video again",
+          { event: "video_download_retry", entryId },
+          "Retrying video download with embedded player",
         );
-      } finally {
-        await rm(infoPath, { force: true });
+        result = await this.extract(
+          [
+            "--extractor-args",
+            "youtube:player_client=web_embedded",
+            ...download,
+            "--",
+            source.url,
+          ],
+          600_000,
+          signal,
+          limit,
+        );
       }
-      if (!result)
-        try {
-          result = await this.extract(
-            [...download, "--", source.url],
-            600_000,
-            signal,
-            limit,
-          );
-        } catch (error) {
-          // Like the audio download: the embedded player gets past some 403s.
-          const detail = trackFailureDetail(error) ?? String(error);
-          if (signal?.aborted || !detail.includes("HTTP Error 403"))
-            throw error;
-          log.warn(
-            { event: "video_download_retry", entryId },
-            "Retrying video download with embedded player",
-          );
-          result = await this.extract(
-            [
-              "--extractor-args",
-              "youtube:player_client=web_embedded",
-              ...download,
-              "--",
-              source.url,
-            ],
-            600_000,
-            signal,
-            limit,
-          );
-        }
-      filePath = result.stdout.trim().split("\n").at(-1);
-      if (!filePath || !(await Bun.file(filePath).exists()))
-        throw new Error("Extractor produced no playable file");
-    } catch (error) {
-      // yt-dlp leaves what it had fetched when it fails or is stopped.
-      await removeDownload(directory, limit.prefix);
-      throw error;
-    }
+    const filePath = result.stdout.trim().split("\n").at(-1);
+    if (!filePath || !(await Bun.file(filePath).exists()))
+      throw new Error("Extractor produced no playable file");
     try {
       if ((await stat(filePath)).size > this.video.downloadBytes)
         throw new TrackError("That video is too big to download");
@@ -3490,7 +3485,10 @@ export function looksLikeFilenameTitle(
     );
     if (!base) return false;
     const stem = base.replace(/\.[^.]+$/, "");
-    return trimmed === base || trimmed === stem;
+    // Titles are cut to a length, so a long filename is matched cut too.
+    return [base, stem].some(
+      (name) => trimmed === name || trimmed === clampName(name),
+    );
   } catch {
     return false;
   }
@@ -3887,6 +3885,9 @@ export async function run(
     try {
       return await runOnce(command, timeout, signal, options);
     } catch (error) {
+      // yt-dlp leaves what it had fetched when it fails or is stopped, and
+      // the attempt after this one is measured on its own.
+      if (options.limit) await removeDownload(options.limit);
       if (
         signal?.aborted ||
         command[0] !== "yt-dlp" ||
@@ -3938,7 +3939,7 @@ async function downloadedBytes({ directory, prefix }: DownloadLimit) {
 }
 
 /** Removes what a failed or stopped download left in its directory. */
-async function removeDownload(directory: string, prefix: string) {
+async function removeDownload({ directory, prefix }: DownloadLimit) {
   const names = await readdir(directory).catch(() => []);
   await Promise.all(
     names
@@ -4007,23 +4008,17 @@ async function runOnce(
       tooLarge = true;
       stop();
     }, downloadLimitPollMs);
+  const output = Promise.all([stdout.ended, stderr.ended]);
   let code: number;
-  let complete: boolean;
   try {
-    const output = Promise.all([stdout.ended, stderr.ended]);
     await Promise.race([Promise.all([output, child.exited]), stopped.promise]);
     code = await child.exited;
     // Once stopped, a process that left the group may still hold the pipes,
     // so what is left in them is read, and they are not waited on to close.
-    complete = (
-      await Promise.race([
-        output,
-        ...(stopping
-          ? [Bun.sleep(stoppedOutputWaitMs).then(() => [false])]
-          : []),
-      ])
-    ).every(Boolean);
-    if (!complete) await Promise.all([stdout.stop(), stderr.stop()]);
+    if (stopping) {
+      await Promise.race([output, Bun.sleep(stoppedOutputWaitMs)]);
+      await Promise.all([stdout.stop(), stderr.stop()]);
+    }
   } finally {
     settled = true;
     clearTimeout(timer);
@@ -4032,6 +4027,9 @@ async function runOnce(
   }
   if (signal?.aborted) throw new TrackError("Track preparation cancelled");
   if (tooLarge) throw new DownloadLimitError(limit!.message);
-  if (code || !complete) throw extractorFailure(stderr.text());
+  // Timed out, even when it exited cleanly and what it started held the
+  // pipes until then.
+  if (code || stopping || !(await output).every(Boolean))
+    throw extractorFailure(stderr.text());
   return { stdout: stdout.text(), stderr: stderr.text() };
 }

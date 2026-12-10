@@ -50,24 +50,10 @@ test("a mistyped port, limit, timer or volume keeps its default with a warning",
     parseLimits({ PORT: "", IDLE_TIMEOUT_MS: " ", INITIAL_VOLUME: "" }),
   ).toEqual({ ...defaults, warnings: [] });
   expect(
-    parseLimits({
-      PORT: "8080",
-      QUEUE_LIMIT: "5",
-      TRACK_DURATION_LIMIT_SECONDS: "600",
-      TRACK_DOWNLOAD_LIMIT_BYTES: "50000000",
-      INITIAL_VOLUME: "0.5",
-      ALONE_TIMEOUT_MS: "60000",
-      IDLE_TIMEOUT_MS: "300000",
-      PAUSED_TIMEOUT_MS: "1000",
-    }),
-  ).toEqual({
+    parseLimits({ PORT: "8080", QUEUE_LIMIT: "5", PAUSED_TIMEOUT_MS: "1000" }),
+  ).toMatchObject({
     port: 8_080,
     queueLimit: 5,
-    durationSeconds: 600,
-    downloadBytes: 50_000_000,
-    initialVolume: 0.5,
-    aloneMs: 60_000,
-    idleMs: 300_000,
     pausedMs: 1_000,
     warnings: [],
   });

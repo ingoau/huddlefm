@@ -40,22 +40,23 @@ export class PublicNetworkProxy {
     server.on("connect", async (request, client, head) => {
       try {
         const url = new URL(`http://${request.url}`);
-        // A client that goes away while its tunnel is being opened.
-        let gone = false;
-        client.on("error", () => (gone = true));
-        client.on("close", () => (gone = true));
+        // Stops opening the tunnel if the client goes away meanwhile.
+        const gone = new AbortController();
+        client.on("error", () => gone.abort());
+        client.on("close", () => gone.abort());
         const addresses = await publicAddresses(url.hostname);
         const upstream = await connectFirst(
           addresses,
           Number(url.port || 443),
+          gone.signal,
         ).catch(() => undefined);
         if (!upstream)
           return void client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        if (gone.signal.aborted) return void upstream.destroy();
         upstream.on("error", () => client.destroy());
         upstream.on("close", () => client.destroy());
         client.on("error", () => upstream.destroy());
         client.on("close", () => upstream.destroy());
-        if (gone) return void upstream.destroy();
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head.length) upstream.write(head);
         upstream.pipe(client);
@@ -124,34 +125,43 @@ async function publicAddresses(hostname: string): Promise<Address[]> {
 }
 
 const connectAttemptMs = 5_000;
+const connectTotalMs = 15_000;
 
 /**
  * A connection to the first of a host's addresses that takes one. They have
  * all passed the check, and the first need not be reachable: a host with no
  * IPv6 route is still given IPv6 addresses, sometimes ahead of the others.
  */
-export async function connectFirst(addresses: Address[], port: number) {
-  let failure: unknown;
-  // One address of each family is enough to find a route that works.
-  const tried = new Set<number>();
+export async function connectFirst(
+  addresses: Address[],
+  port: number,
+  signal?: AbortSignal,
+) {
+  const deadline = Date.now() + connectTotalMs;
+  let failure: unknown = new Error("No address to connect to");
   for (const { address, family } of addresses) {
-    if (tried.has(family)) continue;
-    tried.add(family);
+    if (signal?.aborted || Date.now() >= deadline) break;
     try {
       return await new Promise<Socket>((resolve, reject) => {
         const socket = connect({ host: address, family, port });
+        const fail = (error: Error) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", cancel);
+          socket.destroy();
+          reject(error);
+        };
+        const cancel = () => fail(new Error("Connection cancelled"));
         const timer = setTimeout(
-          () => socket.destroy(new Error("Connection timed out")),
-          connectAttemptMs,
+          () => fail(new Error("Connection timed out")),
+          Math.min(connectAttemptMs, deadline - Date.now()),
         );
+        signal?.addEventListener("abort", cancel, { once: true });
+        socket.once("error", fail);
         socket.once("connect", () => {
           clearTimeout(timer);
-          socket.off("error", reject);
+          signal?.removeEventListener("abort", cancel);
+          socket.off("error", fail);
           resolve(socket);
-        });
-        socket.once("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
         });
       });
     } catch (error) {

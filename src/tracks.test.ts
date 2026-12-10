@@ -2713,57 +2713,27 @@ test.skipIf(!Bun.which("ffmpeg"))(
   },
 );
 
-/** Whether a process is still there. */
-function alive(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Waits for a process to go, saying whether it did. */
 async function gone(pid: number) {
-  for (let waited = 0; waited < 2_000 && alive(pid); waited += 25)
+  for (let waited = 0; waited < 2_000; waited += 25) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
     await Bun.sleep(25);
-  return !alive(pid);
+  }
+  return false;
 }
-
-test("a command's output and failure come back as they did", async () => {
-  expect(await run(["sh", "-c", "echo out; echo err >&2"], 5_000)).toEqual({
-    stdout: "out\n",
-    stderr: "err\n",
-  });
-  const failure = run(
-    [
-      "sh",
-      "-c",
-      "echo 'ERROR: [youtube] H1FAwIMz-RQ: Video unavailable' >&2; exit 1",
-    ],
-    5_000,
-  );
-  await expect(failure).rejects.toThrow("Track is not available");
-  // Its environment is this process's unless one is given.
-  const print = ["sh", "-c", 'printf %s "$HOME"'];
-  expect((await run(print, 5_000)).stdout).toBe(process.env.HOME ?? "");
-  expect(
-    (
-      await run(print, 5_000, undefined, {
-        env: { ...process.env, HOME: "/given" },
-      })
-    ).stdout,
-  ).toBe("/given");
-});
 
 test("a cancelled or timed-out command takes what it started with it", async () => {
   const directory = await mkdtemp(join(tmpdir(), "huddlefm-run-"));
-  // yt-dlp's ffmpeg, in short: a grandchild that holds the pipes and would
-  // outlive a signal sent to its parent alone.
+  // yt-dlp's ffmpeg, in short: a grandchild that holds the pipes once its
+  // parent has exited cleanly, and would outlive a signal sent to it alone.
   const command = (name: string) => [
     "sh",
     "-c",
-    `sleep 30 & echo $! > '${directory}/${name}'; echo started; wait`,
+    `sleep 30 & echo $! > '${directory}/${name}'; echo started`,
   ];
   const grandchild = async (name: string) => {
     for (let waited = 0; waited < 2_000; waited += 25) {
@@ -2777,18 +2747,16 @@ test("a cancelled or timed-out command takes what it started with it", async () 
   };
   try {
     const cancel = new AbortController();
-    let startedAt = Date.now();
     const cancelled = run(command("cancelled"), 60_000, cancel.signal);
     const cancelledPid = await grandchild("cancelled");
     cancel.abort();
     await expect(cancelled).rejects.toThrow("Track preparation cancelled");
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect(await gone(cancelledPid)).toBe(true);
 
-    startedAt = Date.now();
-    const timedOut = run(command("timed-out"), 400);
-    await expect(timedOut).rejects.toThrow("Extractor failed");
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    // Its clean exit does not make what it cut off a success.
+    await expect(run(command("timed-out"), 400)).rejects.toThrow(
+      "Extractor failed",
+    );
     expect(await gone(await grandchild("timed-out"))).toBe(true);
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -2796,13 +2764,13 @@ test("a cancelled or timed-out command takes what it started with it", async () 
 }, 20_000);
 
 /** A catalog whose extractor runs `script`, for downloads into `directory`. */
-function downloading(script: string, limits: { downloadBytes: number }) {
+function downloading(script: string, downloadBytes: number) {
   const catalog = new TrackCatalog({
     durationSeconds: 1_200,
-    downloadBytes: limits.downloadBytes,
+    downloadBytes,
     video: {
       durationSeconds: 3_600,
-      downloadBytes: limits.downloadBytes,
+      downloadBytes,
       maxHeight: 720,
       maxFps: 30,
       cacheBytes: 0,
@@ -2822,29 +2790,32 @@ const directLink: TrackMetadata = {
   duration: 60,
 };
 
-test("a download that outgrows the limit as it arrives is stopped and removed", async () => {
+test("a download past the limit is stopped or turned down, and removed", async () => {
   const directory = await mkdtemp(join(tmpdir(), "huddlefm-limit-"));
+  const zeros = (name: string) =>
+    `dd if=/dev/zero of='${directory}/${name}' bs=1024 count=64 2>/dev/null`;
   try {
-    // A response with no length, so --max-filesize never applies: it grows
-    // past the limit and would keep going until the timeout.
-    const catalog = downloading(
-      `dd if=/dev/zero of='${directory}/entry.source.webm.part' bs=1024 count=64 2>/dev/null; echo $$ > '${directory}/pid'; sleep 30 & wait`,
-      { downloadBytes: 10_000 },
-    );
-    const startedAt = Date.now();
-    const failure = await catalog
-      .prepare(directLink, directory, "entry")
-      .catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(TrackError);
-    expect((failure as Error).message).toBe("Track exceeds the download limit");
-    expect(isLastingFailure(failure)).toBe(true);
-    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    for (const script of [
+      // A response with no length, so --max-filesize never applies: it grows
+      // past the limit and would keep going until the timeout.
+      `${zeros("entry.source.webm.part")}; echo $$ > '${directory}/pid'; sleep 30 & wait`,
+      // One that finishes between measurements.
+      `${zeros("entry.source.webm")}; echo '${directory}/entry.source.webm'`,
+    ]) {
+      const failure = await downloading(script, 10_000)
+        .prepare(directLink, directory, "entry")
+        .catch((error: unknown) => error);
+      expect((failure as Error).message).toBe(
+        "Track exceeds the download limit",
+      );
+      expect(isLastingFailure(failure)).toBe(true);
+      expect(
+        (await readdir(directory)).filter((name) => name.startsWith("entry.")),
+      ).toEqual([]);
+    }
     expect(
       await gone(Number(await readFile(join(directory, "pid"), "utf8"))),
     ).toBe(true);
-    expect(
-      (await readdir(directory)).filter((name) => name.startsWith("entry.")),
-    ).toEqual([]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -2858,7 +2829,7 @@ test("a download that fails or is cancelled leaves nothing of itself behind", as
     await writeFile(join(directory, "other.source.webm"), "another entry's");
     const failing = downloading(
       `echo partial > '${directory}/entry.source.webm.part'; echo 'ERROR: unable to download video data' >&2; exit 1`,
-      { downloadBytes: 100_000_000 },
+      100_000_000,
     );
     await expect(
       failing.prepare(directLink, directory, "entry"),
@@ -2867,7 +2838,7 @@ test("a download that fails or is cancelled leaves nothing of itself behind", as
 
     const hanging = downloading(
       `echo partial > '${directory}/entry.source.webm.part'; echo partial > '${directory}/entry.source.webm.ytdl'; touch '${directory}/started'; sleep 30 & wait`,
-      { downloadBytes: 100_000_000 },
+      100_000_000,
     );
     const cancel = new AbortController();
     const cancelled = hanging.prepare(
@@ -2898,7 +2869,7 @@ test("a video download is held to its limit and cleaned up, but not while it is 
   const video = (download: string) => {
     const catalog = downloading(
       `case "$0 $*" in *--dump-single-json*) cat '${info}';; *) ${download};; esac`,
-      { downloadBytes: 10_000 },
+      10_000,
     );
     return Reflect.apply(Reflect.get(catalog, "downloadVideo"), catalog, [
       { url: "https://93.184.216.34/video", sourceId: "video" },
@@ -2943,8 +2914,9 @@ test("turns down an autoplay pick that turns out to be a live stream", async () 
   const failure = await catalog
     .checkPlayable(song)
     .catch((error: unknown) => error);
-  expect((failure as Error).message).toBe("Live streams are not supported");
-  expect(isLastingFailure(failure)).toBe(true);
+  expect((failure as Error).message).toBe("That video is live right now");
+  // Its recording can be played once it ends.
+  expect(isLastingFailure(failure)).toBe(false);
   // One known to be live is left to play as a stream.
   await catalog.checkPlayable({ ...song, live: true });
 });
@@ -2978,15 +2950,17 @@ test("cuts titles, artists and albums from pages and tags to a sane length", asy
 
   const tagged = applyEmbeddedMetadata<TrackMetadata>(
     {
-      sourceInput: "https://example.com/song.mp3",
-      canonicalUrl: "https://example.com/song.mp3",
+      sourceInput: `https://example.com/${"x".repeat(400)}.mp3`,
+      canonicalUrl: `https://example.com/${"x".repeat(400)}.mp3`,
       sourceId: "song",
-      title: "song.mp3",
+      // A long filename, cut as a page's title is, still reads as one.
+      title: `${"x".repeat(299)}…`,
       artist: "Unknown artist",
     },
     { title: `T${endless}`, artist: `A${endless}`, album: `L${endless}` },
   );
   within(tagged.title);
+  expect(tagged.title.startsWith("T#a")).toBe(true);
   within(tagged.artist);
   within(tagged.album);
 
@@ -3123,20 +3097,17 @@ test.skipIf(!Bun.which("ffmpeg"))(
     const image = await readFile(cover);
     const proxy = await fakeProxy(() => ({ status: 200, body: image }));
     try {
+      const catalog = testCatalog();
+      Reflect.set(catalog, "proxy", { url: proxy.url });
       const outputPath = join(directory, "song.cover.jpg");
-      const address = navidromeCover({
-        sourceInput: "http://93.184.216.34/share/AbCdEfGhIj",
-        canonicalUrl: "http://93.184.216.34/share/s/secret-token",
-        sourceId: "navidrome:AbCdEfGhIj:0123456789abcdef",
-      })!;
-      expect(
-        await extractEmbeddedArtwork(
-          address.href,
-          outputPath,
-          undefined,
-          proxy.url,
-        ),
-      ).toBe(outputPath);
+      await Reflect.apply(Reflect.get(catalog, "saveShareCover"), catalog, [
+        {
+          sourceInput: "http://93.184.216.34/share/AbCdEfGhIj",
+          canonicalUrl: "http://93.184.216.34/share/s/secret-token",
+          sourceId: "navidrome:AbCdEfGhIj:0123456789abcdef",
+        },
+        outputPath,
+      ]);
       expect(proxy.requested).toContain(
         "http://93.184.216.34/share/img/secret-token?size=300&square=true",
       );

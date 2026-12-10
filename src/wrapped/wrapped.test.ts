@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Interaction } from "../slack-app.ts";
@@ -1471,24 +1470,18 @@ test("fetches pictures only through the public network proxy", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wrapped-proxy-"));
   // Stands in for the public network proxy, which gets the whole URL.
   const proxied: string[] = [];
-  const server = createServer((request, response) => {
-    proxied.push(request.url!);
-    if (request.url!.endsWith("/moved.png")) {
-      response.writeHead(302, { location: "http://127.0.0.1/secret.png" });
-      response.end();
-      return;
-    }
-    response.writeHead(200, { "content-type": "image/png" });
-    response.end(Buffer.from([1, 2, 3]));
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request) {
+      proxied.push(request.url);
+      return request.url.endsWith("/moved.png")
+        ? Response.redirect("http://127.0.0.1/secret.png", 302)
+        : new Response(new Uint8Array([1, 2, 3]), {
+            headers: { "content-type": "image/png" },
+          });
+    },
   });
-  await new Promise<void>((resolve) =>
-    server.listen(0, "127.0.0.1", () => resolve()),
-  );
-  const address = server.address();
-  const proxyUrl =
-    address && typeof address !== "string"
-      ? `http://127.0.0.1:${address.port}`
-      : "";
   try {
     let proxy: string | undefined;
     const fetcher = cachedFetcher(dir, () => proxy);
@@ -1498,7 +1491,7 @@ test("fetches pictures only through the public network proxy", async () => {
     expect(await fetcher(art)).toBeUndefined();
     expect(proxied).toEqual([]);
 
-    proxy = proxyUrl;
+    proxy = server.url.href;
     const download = await fetcher(art);
     expect(download?.type).toBe("image/png");
     expect([...(download?.body ?? [])]).toEqual([1, 2, 3]);
@@ -1513,7 +1506,7 @@ test("fetches pictures only through the public network proxy", async () => {
     expect((await fetcher(art))?.type).toBe("image/png");
     expect(proxied).toHaveLength(2);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    server.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 });

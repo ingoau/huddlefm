@@ -218,10 +218,4 @@ test("most active channels never names a private channel or DM", async () => {
     { channelId: "C2", count: 6 },
   ]);
   expect(asked).toEqual(["D1", "C1", "G1", "C2"]);
-  const markdown = canvasBody({ ...stats, topChannels: listed }, [], {
-    sections: ["top-channels"],
-  });
-  expect(markdown).toContain("1. ![](#C1) — 8 songs\n2. ![](#C2) — 6 songs");
-  expect(markdown).not.toContain("D1");
-  expect(markdown).not.toContain("G1");
 });

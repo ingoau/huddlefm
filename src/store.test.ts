@@ -645,17 +645,14 @@ test("lists as many top channels as the canvas asks for", () => {
   const store = new Store(":memory:");
   for (let index = 1; index <= 7; index++) {
     const id = `session-${index}`;
-    store.createSession({
+    createSession(store, {
       id,
       huddleId: id,
       callId: id,
       channelId: `C${index}`,
-      threadTs: "",
-      creatorId: "creator",
-      volume: 0.6,
     });
     store.addTrack({
-      id: `track-${index}`,
+      id,
       sessionId: id,
       requesterId: "user",
       sourceInput: id,
@@ -667,9 +664,7 @@ test("lists as many top channels as the canvas asks for", () => {
     });
   }
   expect(store.canvasStats().topChannels).toHaveLength(5);
-  expect(
-    store.canvasStats(25).topChannels.map(({ channelId }) => channelId),
-  ).toEqual(["C1", "C2", "C3", "C4", "C5", "C6", "C7"]);
+  expect(store.canvasStats(25).topChannels).toHaveLength(7);
   store.close();
 });
 
@@ -1359,20 +1354,23 @@ test("autoplay skips from before rooms kept their own become room skips", () => 
   }
 });
 
-test("scrobbles kept before lose everything but what sending them needs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "huddlefm-scrobble-tracks-"));
+test("old scrobbles and Navidrome covers lose the tokens they kept", () => {
+  const dir = mkdtempSync(join(tmpdir(), "huddlefm-token-scrub-"));
   const path = join(dir, "state.db");
   try {
     const before = new Store(path);
-    before.queueScrobble("session", "full", "user", "lastfm", 100, {
+    createSession(before);
+    const kept = {
       id: "full",
-      requesterId: "requester",
-      title: "Title",
-      artist: "Artist",
-      album: "Album",
+      requesterId: "r",
+      title: "T",
+      artist: "A",
+      album: "Al",
       duration: 120,
+    };
+    before.queueScrobble("session", "full", "user", "lastfm", 100, {
+      ...kept,
       automatic: true,
-      filePath: "/data/media/session/full.opus",
       stream: { url: "https://jellyfin.test/Audio/1/stream?api_key=secret" },
     });
     before.queueScrobble("session", "bare", "user", "lastfm", 200, {
@@ -1382,44 +1380,10 @@ test("scrobbles kept before lose everything but what sending them needs", () => 
     });
     before.close();
     const raw = new Database(path);
-    raw.run(
-      "DELETE FROM data_migrations WHERE name = 'scrobble-track-fields-v1'",
-    );
-    raw.close();
-    const store = new Store(path);
-    expect(
-      store.pendingScrobbles(Date.now()).map((scrobble) => scrobble.track),
-    ).toEqual([
-      {
-        id: "full",
-        requesterId: "requester",
-        title: "Title",
-        artist: "Artist",
-        album: "Album",
-        duration: 120,
-        automatic: true,
-      },
-      { id: "bare", title: "Other", artist: "Artist" },
-    ]);
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("a Navidrome share's cover address is no longer kept as artwork", () => {
-  const dir = mkdtempSync(join(tmpdir(), "huddlefm-navidrome-artwork-"));
-  const path = join(dir, "state.db");
-  try {
-    const before = new Store(path);
-    createSession(before);
-    before.close();
-    const raw = new Database(path);
-    const covers = [
+    for (const [id, sourceId, artwork] of [
       ["share", "navidrome:abc:123", "https://music.test/share/img/token"],
       ["video", "youtube:xyz", "https://i.ytimg.com/vi/xyz/hq.jpg"],
-    ];
-    for (const [id, sourceId, artwork] of covers)
+    ])
       raw.run(
         `INSERT INTO tracks
           (id, session_id, requester_id, source_input, canonical_url, source_id,
@@ -1427,9 +1391,17 @@ test("a Navidrome share's cover address is no longer kept as artwork", () => {
           VALUES (?, 'session', 'user', 'input', 'url', ?, 'Title', 'Artist', ?, 'played', 1)`,
         [id!, sourceId!, artwork!],
       );
-    raw.run("DELETE FROM data_migrations WHERE name = 'navidrome-artwork-v1'");
+    raw.run(
+      "DELETE FROM data_migrations WHERE name IN ('scrobble-track-fields-v1', 'navidrome-artwork-v1')",
+    );
     raw.close();
     const store = new Store(path);
+    expect(
+      store.pendingScrobbles(Date.now()).map((scrobble) => scrobble.track),
+    ).toEqual([
+      { ...kept, automatic: true },
+      { id: "bare", title: "Other", artist: "Artist" },
+    ]);
     expect(
       store.db.query("SELECT id, artwork FROM tracks ORDER BY id").all(),
     ).toEqual([

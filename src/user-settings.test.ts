@@ -284,6 +284,8 @@ test("tells running sessions what changed", async () => {
 test("tells running sessions when the user takes their name off songs", async () => {
   const { store } = setup();
   const forgotten: string[] = [];
+  // How many times sessions had been told when Wrapped's cleanup ran.
+  const toldBeforeCleanup: number[] = [];
   const settings = new UserSettings({
     slack: { updateModal: async () => {} } as unknown as SlackAppAdapter,
     store,
@@ -293,6 +295,12 @@ test("tells running sessions when the user takes their name off songs", async ()
       changed: () => {},
       keepScrobbling: () => {},
       addedForgotten: (userId) => forgotten.push(userId),
+    },
+    wrapped: {
+      forget: () =>
+        Promise.resolve().then(
+          () => void toldBeforeCleanup.push(forgotten.length),
+        ),
     },
   });
   const press = (actionId: string) =>
@@ -309,6 +317,7 @@ test("tells running sessions when the user takes their name off songs", async ()
   await press("delete_data_added");
   await press("delete_all_data");
   expect(forgotten).toEqual(["user", "user"]);
+  expect(toldBeforeCleanup).toEqual([0, 1, 2]);
 });
 
 // Settings opened from a DM, on its Channels tab with the channel picked.

@@ -12,7 +12,10 @@ type Subscribe = { duplex: string; videoDirection: string | undefined };
  * A stand-in for Chime: a signaling WebSocket that answers JOIN and SUBSCRIBE,
  * with a real WebRTC peer behind it on loopback that counts the RTP it gets.
  */
-function fakeChime(afterJoin: Uint8Array[] = []) {
+function fakeChime(
+  afterJoin: Uint8Array[] = [],
+  subscribeAck: Promise<void> = Promise.resolve(),
+) {
   const received = { audio: 0, video: 0 };
   const joins: number[] = [];
   const subscribes: Subscribe[] = [];
@@ -93,6 +96,7 @@ function fakeChime(afterJoin: Uint8Array[] = []) {
               /a=(sendrecv|sendonly|recvonly|inactive)/,
             )?.[1],
           });
+          await subscribeAck;
           socket.send(
             encodeFrame("SUBSCRIBE_ACK", {
               suback: {
@@ -288,7 +292,9 @@ test("a screen share joins as the content attendee and offers its own size", asy
 }, 30_000);
 
 test("a share stopped while it connects leaves, rather than staying in the meeting", async () => {
-  const chime = fakeChime();
+  // Holds the share joining until it has been stopped.
+  const subscribeAck = Promise.withResolvers<void>();
+  const chime = fakeChime([], subscribeAck.promise);
   cleanup.push(() => chime.stop());
   let connected = 0;
   const link = new ChimeLink(
@@ -312,11 +318,11 @@ test("a share stopped while it connects leaves, rather than staying in the meeti
   cleanup.push(() => link.close());
   const started = link.start();
   // Video mode goes off again while the share is still joining.
-  await until(() => chime.joins.length === 1);
+  await until(() => chime.subscribes.length === 1);
   await link.leave();
   expect(chime.left.leaves).toBe(0);
+  subscribeAck.resolve();
   await started;
-  expect(chime.subscribes.length).toBe(1);
   expect(chime.left.leaves).toBe(1);
   await until(() => chime.left.closed === 1);
   expect(link.connected).toBe(false);

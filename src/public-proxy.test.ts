@@ -19,15 +19,17 @@ test("rejects private and reserved addresses", () => {
   expect(publicIp("2606:4700:4700::1111")).toBeTrue();
 });
 
-test("connects to the next address when the first can't be reached", async () => {
+test("connects to the next address that can be reached", async () => {
   const server = createServer((socket) => socket.end("hello"));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
   try {
-    // Nothing listens on the IPv6 side, as on a host with no IPv6 route.
+    // Nothing listens on IPv6, as on a host with no IPv6 route, nor on the
+    // first IPv4 address.
     const socket = await connectFirst(
       [
         { address: "::1", family: 6 },
+        { address: "127.0.0.2", family: 4 },
         { address: "127.0.0.1", family: 4 },
       ],
       port,
@@ -35,8 +37,17 @@ test("connects to the next address when the first can't be reached", async () =>
     expect(socket.remoteAddress).toBe("127.0.0.1");
     socket.destroy();
     await expect(
-      connectFirst([{ address: "::1", family: 6 }], port),
+      connectFirst([{ address: "127.0.0.2", family: 4 }], port),
     ).rejects.toThrow();
+    // Gives up on a client that went away while connecting.
+    const gone = new AbortController();
+    const cancelled = connectFirst(
+      [{ address: "127.0.0.1", family: 4 }],
+      port,
+      gone.signal,
+    );
+    gone.abort();
+    await expect(cancelled).rejects.toThrow("cancelled");
   } finally {
     server.close();
   }

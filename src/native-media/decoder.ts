@@ -101,9 +101,7 @@ export function ffmpegEnv(input?: StreamInput) {
   return {
     ...process.env,
     http_proxy: input.proxy,
-    HTTP_PROXY: input.proxy,
     no_proxy: "",
-    NO_PROXY: "",
   };
 }
 

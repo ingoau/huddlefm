@@ -344,17 +344,13 @@ test("reads YouTube's next videos, its autoplay pick first", () => {
 });
 
 test("cuts a name to length on a whole character", () => {
-  expect(clampName("Short title")).toBe("Short title");
   expect(clampName("a".repeat(300))).toBe("a".repeat(300));
   expect(clampName("a".repeat(301))).toBe(`${"a".repeat(299)}…`);
   expect(clampName("one two three", 8)).toBe("one two…");
   // Emoji are two UTF-16 units each: none is left cut in half.
   const faces = "😀".repeat(300);
   expect(clampName(faces)).toBe(faces);
-  const cut = clampName(`a${"😀".repeat(400)}`);
-  expect([...cut]).toHaveLength(300);
-  expect(cut.isWellFormed()).toBe(true);
-  expect(cut.endsWith("😀…")).toBe(true);
+  expect(clampName(`a${faces}`)).toBe(`a${"😀".repeat(298)}…`);
 });
 
 test("the title patterns never see more than a title's worth", () => {

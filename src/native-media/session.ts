@@ -56,9 +56,8 @@ export function spawnMediaProcess() {
 export type MediaProcess = ReturnType<typeof spawnMediaProcess>;
 
 /**
- * Calls onLine with each line of a stream, until it ends. A line whose
- * handler throws is logged and passed over: the lines after it still count,
- * as a media process plays on whether or not it is heard.
+ * Calls onLine with each line of a stream, until it ends. A line it throws
+ * on is logged and passed over, as the media process plays on regardless.
  */
 export async function readLines(
   stream: ReadableStream<Uint8Array>,

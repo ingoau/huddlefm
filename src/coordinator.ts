@@ -508,6 +508,21 @@ const modalBlockMax = 100;
 // the rest of its text, it stays under the 3000 characters Slack takes.
 const sectionNameMax = 200;
 
+// A long queue is more blocks than a dialog takes, and Slack would open
+// none of it: the songs that don't fit are counted in a last line instead.
+function fitQueueDialog(blocks: unknown[]) {
+  if (blocks.length <= modalBlockMax) return blocks;
+  const song = (block: unknown) =>
+    (block as { block_id?: string }).block_id?.startsWith("queue_item_");
+  let end = modalBlockMax - 1;
+  while (end && !song(blocks[end])) end--;
+  const more = blocks.slice(end).filter(song).length;
+  return [
+    ...blocks.slice(0, end),
+    context("queue_more", `…and ${songCount(more)} more`),
+  ];
+}
+
 // A song autoplay could pick, as ranked.
 type AutoplayCandidate = {
   id: string;
@@ -974,6 +989,8 @@ export class Coordinator {
   private standbyWork?: StandbyWork;
   private standbyAgain = false;
   private standbyTried?: string;
+  // How many picks autoplay or Play something is waiting on being made.
+  private standbyWaits = 0;
   private anchorEnabled = false;
   // Whether this new session took its settings from its channel's defaults.
   private channelDefaultsApplied = false;
@@ -2509,7 +2526,11 @@ export class Coordinator {
       Array.from(
         { length: Math.min(addResolveConcurrency, list.length) },
         async () => {
-          while (next < list.length && found + looking < free) {
+          while (
+            !signal?.aborted &&
+            next < list.length &&
+            found + looking < free
+          ) {
             const index = next++;
             looking++;
             const item = await resolve(list[index]!);
@@ -2551,7 +2572,7 @@ export class Coordinator {
         throwIfAborted(signal);
         const fit = this.fitBatchToQueue(tracks);
         if ("error" in fit) {
-          this.restoreQueuedAutoplay(heldAutoplay);
+          await this.restoreQueuedAutoplay(heldAutoplay);
           return { error: fit.error };
         }
         pending = this.stageEntries(userId, fit.items);
@@ -2569,10 +2590,9 @@ export class Coordinator {
           this.queue = this.queue.filter((item) => item !== entry);
           this.store.removeTrack(entry.id);
         }
-        this.restoreQueuedAutoplay(heldAutoplay);
+        await this.restoreQueuedAutoplay(heldAutoplay);
         if (pending.length) {
           this.queueChanged();
-          this.refreshIdle();
           await this.render();
         }
         throw error;
@@ -2701,7 +2721,7 @@ export class Coordinator {
         const held = committed.heldAutoplay;
         committed.heldAutoplay = [];
         if (!remaining.length) {
-          this.restoreQueuedAutoplay(held);
+          await this.restoreQueuedAutoplay(held);
           await this.render();
           return {
             ok: false as const,
@@ -6525,7 +6545,15 @@ export class Coordinator {
     const forThis = work && work.follows === context && work.mode === mode;
     if (!held && forThis) {
       work.hurry();
-      await work.done;
+      // A song is wanted now, so the session isn't idle while it is made.
+      this.standbyWaits++;
+      this.refreshIdle();
+      try {
+        await work.done;
+      } finally {
+        this.standbyWaits--;
+        this.refreshIdle();
+      }
       held = this.fittingStandby(context, mode);
     }
     this.standby = undefined;
@@ -6693,8 +6721,7 @@ export class Coordinator {
     return automatic;
   }
 
-  private restoreQueuedAutoplay(automatic: Entry[]) {
-    if (!automatic.length) return;
+  private async restoreQueuedAutoplay(automatic: Entry[]) {
     let dropped = false;
     for (const entry of automatic) {
       if (this.queue.some((track) => track.id === entry.id)) continue;
@@ -6707,9 +6734,16 @@ export class Coordinator {
       }
       this.queue.push(entry);
     }
-    this.queueChanged();
+    if (automatic.length) this.queueChanged();
     this.refreshIdle();
     if (dropped) this.scheduleAutoplay();
+    // What would have played it may have found nothing while it was held.
+    if (
+      !this.current &&
+      !this.inactive() &&
+      this.queue.some((entry) => entry.status === "ready")
+    )
+      await this.startNext();
   }
 
   /**
@@ -6773,8 +6807,7 @@ export class Coordinator {
         // removed the queue entry before abort cleanup ran.
         this.store.removeTrack(entry.id);
       }
-      this.restoreQueuedAutoplay(heldAutoplay);
-      this.refreshIdle();
+      await this.restoreQueuedAutoplay(heldAutoplay);
       await this.render();
     });
   }
@@ -8383,88 +8416,6 @@ export class Coordinator {
   private queueView(userId: string) {
     const manages = this.can(userId, "manage-queue");
     const last = this.queue.length - 1;
-    const tools = when(
-      (manages && this.shufflableCount() > 1) || this.can(userId, "clear"),
-      actions("queue_tools", [
-        ...when(
-          manages && this.shufflableCount() > 1,
-          button("shuffle_queue", plain("Shuffle"), {
-            value: this.id,
-          }),
-        ),
-        ...when(
-          this.can(userId, "clear"),
-          button("clear_queue", plain("Clear"), {
-            value: this.id,
-            confirm: confirm(
-              "Clear queue?",
-              "This removes every upcoming track.",
-              "Clear",
-            ),
-          }),
-        ),
-      ]),
-    );
-    const rows = this.queue.map((track, index) => {
-      const value = track.id;
-      const controls = [
-        ...when(
-          manages && index,
-          button("queue_play_next", plain("Play next"), { value }),
-        ),
-        ...when(
-          manages && index,
-          button("queue_move_up", plain("Up"), { value }),
-        ),
-        ...when(
-          manages && index < last,
-          button("queue_move_down", plain("Down"), { value }),
-        ),
-        ...when(
-          track.automatic && this.can(userId, "add"),
-          button("queue_keep_autoplay", plain("Add to queue"), {
-            value,
-          }),
-        ),
-        ...when(
-          manages && !track.automatic,
-          button("queue_move_to_position", plain("Move to…"), {
-            value,
-          }),
-        ),
-        ...when(
-          this.canRemove(userId, track),
-          button("remove_queue_track", plain("Remove"), {
-            style: "danger",
-            value,
-          }),
-        ),
-      ];
-      return [
-        section(
-          `*${index + 1}. ${escape(shorten(track.title, sectionNameMax))}* — ${escape(shorten(track.artist, sectionNameMax))}\n${track.live ? "🔴 LIVE · " : ""}${addedBy(track)}`,
-          `queue_item_${track.id}`,
-        ),
-        ...when(
-          controls.length,
-          actions(`queue_actions_${track.id}`, controls),
-        ),
-      ];
-    });
-    // A long queue is more blocks than a dialog takes, and Slack would open
-    // none of it: the rest is counted in a last line instead.
-    const blocks = [...tools];
-    let shown = 0;
-    for (const row of rows) {
-      const more = shown + 1 < rows.length ? 1 : 0;
-      if (blocks.length + row.length + more > modalBlockMax) break;
-      blocks.push(...row);
-      shown++;
-    }
-    if (shown < rows.length)
-      blocks.push(
-        context("queue_more", `…and ${songCount(rows.length - shown)} more`),
-      );
     return {
       type: "modal",
       callback_id: "manage_queue",
@@ -8472,7 +8423,79 @@ export class Coordinator {
       private_metadata: JSON.stringify({ sessionId: this.id }),
       title: plain("HuddleFM queue"),
       close: plain("Close"),
-      blocks: this.queue.length ? blocks : [section("The queue is empty.")],
+      blocks: this.queue.length
+        ? fitQueueDialog([
+            ...when(
+              (manages && this.shufflableCount() > 1) ||
+                this.can(userId, "clear"),
+              actions("queue_tools", [
+                ...when(
+                  manages && this.shufflableCount() > 1,
+                  button("shuffle_queue", plain("Shuffle"), {
+                    value: this.id,
+                  }),
+                ),
+                ...when(
+                  this.can(userId, "clear"),
+                  button("clear_queue", plain("Clear"), {
+                    value: this.id,
+                    confirm: confirm(
+                      "Clear queue?",
+                      "This removes every upcoming track.",
+                      "Clear",
+                    ),
+                  }),
+                ),
+              ]),
+            ),
+            ...this.queue.flatMap((track, index) => {
+              const value = track.id;
+              const controls = [
+                ...when(
+                  manages && index,
+                  button("queue_play_next", plain("Play next"), { value }),
+                ),
+                ...when(
+                  manages && index,
+                  button("queue_move_up", plain("Up"), { value }),
+                ),
+                ...when(
+                  manages && index < last,
+                  button("queue_move_down", plain("Down"), { value }),
+                ),
+                ...when(
+                  track.automatic && this.can(userId, "add"),
+                  button("queue_keep_autoplay", plain("Add to queue"), {
+                    value,
+                  }),
+                ),
+                ...when(
+                  manages && !track.automatic,
+                  button("queue_move_to_position", plain("Move to…"), {
+                    value,
+                  }),
+                ),
+                ...when(
+                  this.canRemove(userId, track),
+                  button("remove_queue_track", plain("Remove"), {
+                    style: "danger",
+                    value,
+                  }),
+                ),
+              ];
+              return [
+                section(
+                  `*${index + 1}. ${escape(shorten(track.title, sectionNameMax))}* — ${escape(shorten(track.artist, sectionNameMax))}\n${track.live ? "🔴 LIVE · " : ""}${addedBy(track)}`,
+                  `queue_item_${track.id}`,
+                ),
+                ...when(
+                  controls.length,
+                  actions(`queue_actions_${track.id}`, controls),
+                ),
+              ];
+            }),
+          ])
+        : [section("The queue is empty.")],
     };
   }
 
@@ -8882,6 +8905,7 @@ export class Coordinator {
       {
         store: this.store,
         ...defined({ jellyfinUi: this.jellyfinUi, wrapped: this.wrapped }),
+        forgetAdded: (userId) => this.forgetAdded(userId),
       },
       userId,
       kind,
@@ -8892,7 +8916,6 @@ export class Coordinator {
       kind,
       ...(kind === "all" ? {} : { count }),
     });
-    if (kind === "added" || kind === "all") this.forgetAdded(userId);
     if (kind !== "own_save" && kind !== "channel_save")
       void this.recommendations?.refreshUser(userId);
     if (kind === "all") this.scrobbling?.syncAnalyticsUser(userId);
@@ -11154,15 +11177,14 @@ export class Coordinator {
       clearTimeout(this.aloneTimer);
       this.aloneTimer = undefined;
     }
-    // A song still being prepared is about to play, so the session isn't
-    // idle until the queue has nothing left to start.
+    // A song still being prepared or picked is about to play, so the session
+    // isn't idle until nothing is left that would start.
     this.holdLeaveTimer(
       "idle",
       () =>
         !this.current &&
-        !this.queue.some(
-          (entry) => entry.status === "preparing" || entry.status === "ready",
-        ),
+        !this.standbyWaits &&
+        !this.queue.some((entry) => entry.status === "preparing"),
       this.config.idleMs,
       "Nothing is playing, so I’ll leave in 2 minutes.",
     );

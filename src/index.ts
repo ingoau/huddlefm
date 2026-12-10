@@ -391,6 +391,9 @@ const restoreFailures = new Map<string, number>();
 const maxRestoreAttempts = 4;
 const restoring = new Set<string>();
 const restoreWork = new Set<Promise<void>>();
+// Opening picks still being made, which shutdown stops and waits for so
+// their downloads clean up before the catalog closes.
+const openings = new Set<OpeningPick>();
 const endCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const migratingControls = new Set<string>();
 let botUserId = "";
@@ -1305,12 +1308,15 @@ async function joinHuddle(
       },
       restored ? "Restoring huddle session" : "Joining huddle",
     );
-    if (!restored && !config.excludedUserIds.has(inviterUserId))
-      opening = pickOpening(
+    if (!restored && !config.excludedUserIds.has(inviterUserId)) {
+      const pick = pickOpening(
         { tracks: catalog, recommendations, store, botUserId },
         channelId,
         [inviterUserId],
       );
+      openings.add((opening = pick));
+      void pick.pick.finally(() => openings.delete(pick));
+    }
     captureAnalytics("huddle.join_started", {
       distinctId: inviterUserId,
       sessionId: restored?.id,
@@ -3332,6 +3338,11 @@ async function shutdownSteps() {
   );
   slackHuddle.stop();
   userSettings.close();
+  for (const opening of openings) opening.abort();
+  await Promise.race([
+    Promise.all([...openings].map((opening) => opening.pick)),
+    Bun.sleep(5_000),
+  ]);
   log.debug({ event: "shutdown_catalog" }, "Closing media catalog");
   await catalog.close();
   log.debug({ event: "shutdown_scrobbling" }, "Stopping scrobbling");

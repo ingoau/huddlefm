@@ -414,9 +414,7 @@ export class SlackHuddleAdapter {
               );
               // A dead link never finishes a close handshake; terminating
               // fires "close" at once, which reconnects.
-              const { terminate } = socket as { terminate?: () => void };
-              if (terminate) terminate.call(socket);
-              else socket.close();
+              (socket as unknown as { terminate(): void }).terminate();
               return;
             }
             socket.send(JSON.stringify({ type: "ping", id: Date.now() }));

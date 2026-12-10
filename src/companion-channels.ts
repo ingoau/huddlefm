@@ -336,9 +336,7 @@ export class CompanionChannels {
             );
           log.warn(
             { event: "member_cleanup_failed", ...job, abandoned, err: error },
-            abandoned
-              ? "Gave up removing companion channel member"
-              : "Could not remove companion channel member",
+            "Could not remove companion channel member",
           );
         }
       }),
@@ -375,9 +373,7 @@ export class CompanionChannels {
           }
           log.warn(
             { event: "message_cleanup_failed", ...job, abandoned, err: error },
-            abandoned
-              ? "Gave up deleting companion channel message"
-              : "Could not delete companion channel message",
+            "Could not delete companion channel message",
           );
         }
       }),

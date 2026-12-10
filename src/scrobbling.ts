@@ -12,7 +12,6 @@ import {
   type UserScrobbling,
 } from "./store.ts";
 import { logger } from "./logger.ts";
-import { timeoutSignal } from "./timeouts.ts";
 
 const lastFmEndpoint = "https://ws.audioscrobbler.com/2.0/";
 const listenBrainzEndpoint = "https://api.listenbrainz.org/1";
@@ -265,20 +264,17 @@ export class ScrobbleDispatcher {
     const current = this.store.getUserScrobbling(userId);
     let username = current.listenBrainzUsername;
     if (token) {
-      const { response, result } = await this.answered(
-        "ListenBrainz",
-        async (signal) => {
-          const response = await this.request(
-            `${listenBrainzEndpoint}/validate-token`,
-            { headers: { authorization: `Token ${token}` }, signal },
-          );
-          const result = (await response.json()) as {
-            valid?: boolean;
-            user_name?: string;
-          };
-          return { response, result };
+      const response = await this.request(
+        `${listenBrainzEndpoint}/validate-token`,
+        {
+          headers: { authorization: `Token ${token}` },
+          signal: this.deadline("ListenBrainz"),
         },
       );
+      const result = (await response.json()) as {
+        valid?: boolean;
+        user_name?: string;
+      };
       if (!response.ok || !result.valid || !result.user_name)
         throw new Error("That ListenBrainz user token is invalid");
       username = result.user_name;
@@ -569,19 +565,13 @@ export class ScrobbleDispatcher {
 
   // A provider that stops answering would otherwise hold up whoever waits on
   // it: for linking an account, that is everything else in the session.
-  private async answered<T>(
-    provider: string,
-    exchange: (signal: AbortSignal) => Promise<T>,
-  ) {
-    try {
-      return await exchange(
-        timeoutSignal(`${provider} request`, this.requestTimeoutMs),
-      );
-    } catch (error) {
-      if ((error as { name?: unknown } | undefined)?.name === "TimeoutError")
-        throw new Error(`${provider} did not answer in time`, { cause: error });
-      throw error;
-    }
+  private deadline(provider: string) {
+    const controller = new AbortController();
+    setTimeout(
+      () => controller.abort(new Error(`${provider} did not answer in time`)),
+      this.requestTimeoutMs,
+    ).unref();
+    return controller.signal;
   }
 
   private async lastFm(method: string, params: Record<string, string> = {}) {
@@ -593,28 +583,22 @@ export class ScrobbleDispatcher {
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([key, value]) => key + value)
         .join("") + this.config.lastFmSharedSecret;
-    const { response, result } = await this.answered(
-      "Last.fm",
-      async (signal) => {
-        const response = await this.request(lastFmEndpoint, {
-          method: "POST",
-          headers: {
-            "content-type": "application/x-www-form-urlencoded; charset=utf-8",
-          },
-          body: new URLSearchParams({
-            ...signed,
-            api_sig: createHash("md5").update(signature, "utf8").digest("hex"),
-            format: "json",
-          }),
-          signal,
-        });
-        const result = (await response.json()) as Record<string, unknown> & {
-          error?: number;
-          message?: string;
-        };
-        return { response, result };
+    const response = await this.request(lastFmEndpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
       },
-    );
+      body: new URLSearchParams({
+        ...signed,
+        api_sig: createHash("md5").update(signature, "utf8").digest("hex"),
+        format: "json",
+      }),
+      signal: this.deadline("Last.fm"),
+    });
+    const result = (await response.json()) as Record<string, unknown> & {
+      error?: number;
+      message?: string;
+    };
     if (!response.ok || result.error)
       throw new ScrobbleError(
         "lastfm",
@@ -630,10 +614,11 @@ export class ScrobbleDispatcher {
     track: ScrobbleTrack,
     listenedAt?: number,
   ) {
-    const response = await this.answered("ListenBrainz", (signal) =>
-      this.request(`${listenBrainzEndpoint}/submit-listens`, {
+    const response = await this.request(
+      `${listenBrainzEndpoint}/submit-listens`,
+      {
         method: "POST",
-        signal,
+        signal: this.deadline("ListenBrainz"),
         headers: {
           authorization: `Token ${token}`,
           "content-type": "application/json",
@@ -657,7 +642,7 @@ export class ScrobbleDispatcher {
             },
           ],
         }),
-      }),
+      },
     );
     if (!response.ok)
       throw new ScrobbleError(
@@ -838,16 +823,14 @@ export class PlaybackScrobbler {
   private announce(userIds: Iterable<string>) {
     if (!this.current?.playing) return;
     const { listeners, track } = this.current;
-    const enabled = [...userIds].filter((userId) => {
-      const listener = listeners.get(userId);
-      // Someone who left the huddle is no longer listening to it.
-      return (
-        listener?.active &&
-        (listener.confirmed ||
+    // Someone who left the huddle is no longer listening to it.
+    const enabled = [...userIds].filter(
+      (userId) =>
+        listeners.get(userId)?.active &&
+        (listeners.get(userId)?.confirmed ||
           this.dispatcher.sessionEnabled(this.sessionId, userId) ||
-          this.dispatcher.scrobblesOwnTrack(this.sessionId, userId, track))
-      );
-    });
+          this.dispatcher.scrobblesOwnTrack(this.sessionId, userId, track)),
+    );
     this.dispatcher.nowPlaying(enabled, track);
   }
 

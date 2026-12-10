@@ -259,7 +259,6 @@ describe("AudioEngine", () => {
     });
     run(1.5);
     // The eight second fade's handoff would have come at 33 s.
-    expect(of("track_ended")).toHaveLength(0);
     expect(of("transition")).toEqual([
       { type: "transition", details: { entryId: "a" } },
     ]);

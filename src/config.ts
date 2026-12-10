@@ -109,9 +109,8 @@ const longestTimerMs = 2_147_483_647;
 
 /**
  * The port, playback limits and leave timers, with anything worth telling
- * whoever runs the bot. A value that is not a number in range keeps its
- * default rather than becoming 0 or NaN, which would end every session as it
- * starts or leave a limit unenforced.
+ * whoever runs the bot. A value out of range keeps its default rather than
+ * becoming 0 or NaN, which would end every session as it starts.
  */
 export function parseLimits(env: Record<string, string | undefined>) {
   const warnings: string[] = [];

@@ -5855,6 +5855,11 @@ test("agentAdd restores autoplay when aborted during autoplay hold", async () =>
   } as never;
   const test = setup(tracks);
   await test.coordinator.start();
+  Reflect.set(
+    test.coordinator,
+    "current",
+    queued("now", { status: "playing" }),
+  );
   Reflect.set(test.coordinator, "queue", [
     {
       id: "auto",
@@ -5929,6 +5934,11 @@ test("agentAdd restores autoplay when aborted during preparation", async () => {
   } as never;
   const test = setup(tracks);
   await test.coordinator.start();
+  Reflect.set(
+    test.coordinator,
+    "current",
+    queued("now", { status: "playing" }),
+  );
   Reflect.set(test.coordinator, "queue", [
     {
       id: "auto",
@@ -12027,9 +12037,18 @@ test("a session still ends when Slack won't take its recap", async () => {
   const result = setup();
   await result.coordinator.start();
   failing(result);
+  // Nor is Slack ending the huddle refused for a host who is not in it.
+  Reflect.set(result.coordinator, "hostId", "gone");
   await result.coordinator.endFromSlack();
   expect(ended(result)).toBeTrue();
   expect(result.media).toContainEqual({ type: "leave" });
+  expect(auditOf(result, "session.ended")).toEqual([
+    [
+      "session.ended",
+      "gone",
+      expect.objectContaining({ reason: "huddle ended" }),
+    ],
+  ]);
 
   // A rejoin that gives up ends the session with nobody waiting on it, so a
   // rejection there would be unhandled.
@@ -12045,24 +12064,6 @@ test("a session still ends when Slack won't take its recap", async () => {
   await Bun.sleep(5);
 });
 
-test("Slack ending the huddle ends a session whose host is not in it", async () => {
-  const result = setup();
-  await result.coordinator.start();
-  Reflect.set(result.coordinator, "hostId", "gone");
-  await result.coordinator.endFromSlack();
-  expect(ended(result)).toBeTrue();
-  expect(result.ephemeral).not.toContain(
-    "You do not have permission to end this session.",
-  );
-  expect(auditOf(result, "session.ended")).toEqual([
-    [
-      "session.ended",
-      "gone",
-      expect.objectContaining({ reason: "huddle ended" }),
-    ],
-  ]);
-});
-
 test("a restored session lets go of a host who is not in the huddle", async () => {
   const result = setup(undefined, undefined, {
     ...pausedSaved(),
@@ -12074,10 +12075,6 @@ test("a restored session lets go of a host who is not in the huddle", async () =
   expect(auditOf(result, "host.left")).toEqual([
     ["host.left", "gone", { sessionId: "saved" }],
   ]);
-  expect(await result.coordinator.agentClaimHost("guest")).toEqual({
-    ok: true,
-    hostId: "guest",
-  });
   await result.coordinator.endFromSlack();
 
   // A host who is there stays host.
@@ -12090,26 +12087,18 @@ test("a restored session lets go of a host who is not in the huddle", async () =
 test("reconciling participants lets go of a host the session never tracked", async () => {
   const result = setup();
   await result.coordinator.start();
+  const listed = ["bot", "host", "guest", "late"];
   Reflect.set(result.coordinator, "hostId", "late");
   // Slack lists them: they are only a join the session missed.
-  expect(
-    await result.coordinator.reconcileParticipants([
-      "bot",
-      "host",
-      "guest",
-      "late",
-    ]),
-  ).toEqual({ added: ["late"], removed: [] });
+  expect(await result.coordinator.reconcileParticipants(listed)).toEqual({
+    added: ["late"],
+    removed: [],
+  });
   expect(Reflect.get(result.coordinator, "hostId")).toBe("late");
 
   Reflect.set(result.coordinator, "hostId", "gone");
   expect(
-    await result.coordinator.reconcileParticipants([
-      "bot",
-      "host",
-      "guest",
-      "late",
-    ]),
+    await result.coordinator.reconcileParticipants(listed),
   ).toBeUndefined();
   expect(Reflect.get(result.coordinator, "hostId")).toBeUndefined();
   expect(auditOf(result, "host.left")).toEqual([
@@ -12118,7 +12107,7 @@ test("reconciling participants lets go of a host the session never tracked", asy
   await result.coordinator.endFromSlack();
 });
 
-test("the idle timer waits for a song that is still being prepared", async () => {
+test("the idle timer waits for a song being prepared or picked for Play something", async () => {
   let fail = (_error: Error) => {};
   const tracks = {
     resolve: async () => ({
@@ -12147,10 +12136,30 @@ test("the idle timer waits for a song that is still being prepared", async () =>
   expect(ended(result)).toBeFalse();
   expect(JSON.stringify(result.posted)).not.toContain("Nothing is playing");
 
-  // The countdown starts once the queue has nothing left to play.
   fail(new Error("Video unavailable"));
   await added;
   expect(queueIds(result.coordinator)).toEqual([]);
+  // Play something waits on a pick still being made.
+  const picked = Promise.withResolvers<void>();
+  Reflect.set(result.coordinator, "standbyWork", {
+    key: "warm",
+    follows: "",
+    mode: "huddle",
+    controller: new AbortController(),
+    done: picked.promise,
+    hurry: () => {},
+  });
+  const taken = Reflect.get(result.coordinator, "takeStandby").call(
+    result.coordinator,
+    "",
+    "huddle",
+  );
+  await Bun.sleep(120);
+  expect(ended(result)).toBeFalse();
+
+  // It found nothing, so the countdown starts again.
+  picked.resolve();
+  await taken;
   expect(ended(result)).toBeFalse();
   await until(() => ended(result));
 });
@@ -12231,7 +12240,7 @@ test("a session ended while suspended is saved as what it was doing", async () =
   expect(Reflect.get(restored.coordinator, "state")).toBe("paused");
 });
 
-test("a held autoplay pick whose preparation ended is not put back", async () => {
+test("a held autoplay pick is put back only if it can play, and starts if nothing does", async () => {
   const removed: string[] = [];
   const result = setup();
   await result.coordinator.start();
@@ -12250,7 +12259,7 @@ test("a held autoplay pick whose preparation ended is not put back", async () =>
 
   // Its download finished or failed while it was out of the queue, and so
   // was discarded: nothing would ever make it ready.
-  restore([pick("stale", "preparing")]);
+  await restore([pick("stale", "preparing")]);
   expect(queueIds(result.coordinator)).toEqual([]);
   expect(removed).toEqual(["stale"]);
   expect(scheduled).toBe(1);
@@ -12261,10 +12270,11 @@ test("a held autoplay pick whose preparation ended is not put back", async () =>
       AbortController
     >
   ).set("downloading", new AbortController());
-  restore([pick("downloading", "preparing"), pick("ready", "ready")]);
-  expect(queueIds(result.coordinator)).toEqual(["downloading", "ready"]);
+  // Nothing played since the song it was held for ended.
+  await restore([pick("downloading", "preparing"), pick("ready", "ready")]);
+  expect(Reflect.get(result.coordinator, "current")?.id).toBe("ready");
+  expect(queueIds(result.coordinator)).toEqual(["downloading"]);
   expect(removed).toEqual(["stale"]);
-  expect(scheduled).toBe(1);
   await result.coordinator.endFromSlack();
 });
 
@@ -12281,22 +12291,23 @@ function sectionLengths(blocks: unknown): number[] {
   ];
 }
 
-test("the queue dialog stays within the blocks Slack takes", async () => {
+test("the queue dialog and recap stay within what Slack takes", async () => {
   const result = setup();
   await result.coordinator.start();
-  Reflect.set(
-    result.coordinator,
-    "queue",
-    Array.from({ length: 50 }, (_, index) => queued(`track-${index}`)),
-  );
-  const view = (userId: string) =>
-    (
+  const view = (length: number, extra = {}) => {
+    Reflect.set(
+      result.coordinator,
+      "queue",
+      Array.from({ length }, (_, index) => queued(`track-${index}`, extra)),
+    );
+    return (
       Reflect.get(result.coordinator, "queueView") as (id: string) => {
-        blocks: { type: string; block_id?: string }[];
+        blocks: { block_id?: string }[];
       }
-    ).call(result.coordinator, userId);
+    ).call(result.coordinator, "host").blocks;
+  };
   // The host has controls under each song: two blocks a song.
-  const host = view("host").blocks;
+  const host = view(50);
   expect(host).toHaveLength(100);
   expect(host.at(-2)?.block_id).toBe("queue_actions_track-48");
   expect(host.at(-1) as unknown).toEqual({
@@ -12305,34 +12316,19 @@ test("the queue dialog stays within the blocks Slack takes", async () => {
     elements: [{ type: "mrkdwn", text: "…and 1 song more" }],
   });
   // A short queue is all shown.
-  Reflect.set(
-    result.coordinator,
-    "queue",
-    Array.from({ length: 49 }, (_, index) => queued(`track-${index}`)),
-  );
-  expect(view("host").blocks).toHaveLength(99);
-  expect(JSON.stringify(view("host"))).not.toContain("queue_more");
-  await result.coordinator.endFromSlack();
-});
+  expect(view(49)).toHaveLength(99);
 
-test("long names can't push a section past what Slack takes", async () => {
-  const result = setup();
-  await result.coordinator.start();
-  const long = queued("long", {
+  // Nor can long names push a section past the characters Slack takes.
+  const long = {
     title: "&".repeat(5_000),
     artist: "<".repeat(5_000),
     duration: 600,
-  });
-  Reflect.set(result.coordinator, "queue", [long]);
-  const dialog = (
-    Reflect.get(result.coordinator, "queueView") as (id: string) => {
-      blocks: unknown[];
-    }
-  ).call(result.coordinator, "host");
-  expect(Math.max(...sectionLengths(dialog.blocks))).toBeLessThanOrEqual(3_000);
-
+  };
+  expect(Math.max(...sectionLengths(view(1, long)))).toBeLessThanOrEqual(3_000);
   Reflect.set(result.coordinator, "queue", []);
-  Reflect.set(result.coordinator, "history", [{ ...long, status: "played" }]);
+  Reflect.set(result.coordinator, "history", [
+    queued("long", { ...long, status: "played" }),
+  ]);
   const recap = Reflect.get(result.coordinator, "recapBlocks").call(
     result.coordinator,
     "Ended",
@@ -12344,14 +12340,6 @@ test("long names can't push a section past what Slack takes", async () => {
 });
 
 test("a cover from the web goes to media with the public proxy to fetch it through", async () => {
-  const song = (id: string, artwork?: string) => ({
-    sourceInput: `https://example.com/${id}`,
-    canonicalUrl: `https://example.com/${id}`,
-    sourceId: id,
-    title: `Song ${id}`,
-    artist: "Artist",
-    ...(artwork ? { artwork } : {}),
-  });
   const result = setup({
     streamProxy: "http://127.0.0.1:4000",
   } as unknown as TrackCatalog);
@@ -12360,20 +12348,15 @@ test("a cover from the web goes to media with the public proxy to fetch it throu
     Reflect.get(result.coordinator, "playMessage").call(
       result.coordinator,
       entry,
-    ) as Promise<{ artwork?: string; artworkProxy?: string }>;
+    ) as Promise<object>;
   expect(
-    await play(
-      queued("remote", song("remote", "https://example.com/cover.jpg")),
-    ),
+    await play(queued("remote", { artwork: "https://example.com/cover.jpg" })),
   ).toMatchObject({
     artwork: "https://example.com/cover.jpg",
     artworkProxy: "http://127.0.0.1:4000",
   });
   // A file's own cover is served on loopback, which no proxy reaches.
-  const local = await play(
-    queued("local", { ...song("local"), filePath: "package.json" }),
-  );
-  expect(local.artworkProxy).toBeUndefined();
+  const local = await play(queued("local", { filePath: "package.json" }));
   expect("artworkProxy" in local).toBeFalse();
   await result.coordinator.endFromSlack();
 });
@@ -12382,9 +12365,11 @@ test("agentAdd looks up only the links that could fit, a few at a time", async (
   let looking = 0;
   let most = 0;
   const looked: string[] = [];
+  let onLook = () => {};
   const tracks = {
     resolve: async (reference: string) => {
       looked.push(reference);
+      onLook();
       most = Math.max(most, ++looking);
       // Later ones resolve sooner, and still queue in the order given.
       await Bun.sleep(10 - Number(reference.replace("trackref_", "")));
@@ -12405,12 +12390,25 @@ test("agentAdd looks up only the links that could fit, a few at a time", async (
     { length: 8 },
     (_, index) => `trackref_${index}`,
   );
-  const playing = queued("now", { status: "playing" });
+  const add = async (queueLength: number, signal?: AbortSignal) => {
+    looked.length = 0;
+    most = 0;
+    const result = setup(tracks);
+    await result.coordinator.start();
+    Reflect.set(result.coordinator, "current", queued("now"));
+    Reflect.set(
+      result.coordinator,
+      "queue",
+      Array.from({ length: queueLength }, (_, index) => queued(`q-${index}`)),
+    );
+    try {
+      return await result.coordinator.agentAdd("host", references, signal);
+    } finally {
+      await result.coordinator.endFromSlack();
+    }
+  };
 
-  const roomy = setup(tracks);
-  await roomy.coordinator.start();
-  Reflect.set(roomy.coordinator, "current", playing);
-  expect(await roomy.coordinator.agentAdd("host", references)).toMatchObject({
+  expect(await add(0)).toMatchObject({
     ok: true,
     added: references
       .filter((reference) => reference !== "trackref_1")
@@ -12419,21 +12417,10 @@ test("agentAdd looks up only the links that could fit, a few at a time", async (
   });
   expect(looked).toEqual(references);
   expect(most).toBe(3);
-  await roomy.coordinator.endFromSlack();
 
   // Two slots left: the link that fails is made up for by the next, and
   // the rest are never looked up.
-  looked.length = 0;
-  most = 0;
-  const tight = setup(tracks);
-  await tight.coordinator.start();
-  Reflect.set(tight.coordinator, "current", playing);
-  Reflect.set(
-    tight.coordinator,
-    "queue",
-    Array.from({ length: 47 }, (_, index) => queued(`queued-${index}`)),
-  );
-  expect(await tight.coordinator.agentAdd("host", references)).toMatchObject({
+  expect(await add(47)).toMatchObject({
     ok: true,
     added: [{ title: "trackref_0" }, { title: "trackref_2" }],
     omitted: 5,
@@ -12441,24 +12428,16 @@ test("agentAdd looks up only the links that could fit, a few at a time", async (
   });
   expect(looked).toEqual(["trackref_0", "trackref_1", "trackref_2"]);
   expect(most).toBe(2);
-  await tight.coordinator.endFromSlack();
 
   // A full queue looks nothing up.
-  looked.length = 0;
-  const full = setup(tracks);
-  await full.coordinator.start();
-  Reflect.set(full.coordinator, "current", playing);
-  Reflect.set(
-    full.coordinator,
-    "queue",
-    Array.from({ length: 49 }, (_, index) => queued(`queued-${index}`)),
-  );
-  expect(await full.coordinator.agentAdd("host", references)).toEqual({
-    ok: false,
-    error: "The queue is full.",
-  });
+  expect(await add(49)).toEqual({ ok: false, error: "The queue is full." });
   expect(looked).toEqual([]);
-  await full.coordinator.endFromSlack();
+
+  // Nor does a cancelled add, once it is cancelled.
+  const controller = new AbortController();
+  onLook = () => controller.abort();
+  await expect(add(0, controller.signal)).rejects.toThrow();
+  expect(looked).toEqual(["trackref_0"]);
 });
 
 test("taking your name off the songs you added takes it off the session's recap", async () => {

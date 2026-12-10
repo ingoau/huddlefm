@@ -1233,9 +1233,13 @@ function connectedTimes(adapter: SlackHuddleAdapter, times: number) {
   });
 }
 
-test("drops a realtime socket that goes silent and reconnects", async () => {
+test("ignores frames that are not JSON objects, and reconnects a socket that goes silent", async () => {
+  const events: unknown[] = [];
+  const left = { type: "member_left_channel", channel: "C1", user: "U2" };
   const { adapter, gateway, close } = localGateway((socket, connection) => {
+    for (const frame of ["not json", "null", "[1]", "7"]) socket.send(frame);
     socket.send(JSON.stringify({ type: "hello" }));
+    if (connection === 1) socket.send(JSON.stringify(left));
     let pings = 0;
     return (message) => {
       // The first link goes half-open after one answer: it stays up but
@@ -1249,47 +1253,16 @@ test("drops a realtime socket that goes silent and reconnects", async () => {
   Reflect.set(adapter, "pingIntervalMs", 20);
   try {
     const reconnected = connectedTimes(adapter, 2);
-    await adapter.start(() => {});
+    await adapter.start((event) => events.push(event));
     await reconnected;
     // A link that answers its pings is left alone.
     await Bun.sleep(300);
     expect(gateway.connections).toBe(2);
+    expect(events).toEqual([normalizeRealtimeEvent(left)]);
   } finally {
     close();
   }
 }, 20_000);
-
-test("ignores realtime frames that are not JSON objects", async () => {
-  const events: unknown[] = [];
-  const { adapter, close } = localGateway((socket) => {
-    socket.send("not json");
-    socket.send("null");
-    socket.send("[1]");
-    socket.send(JSON.stringify({ type: "hello" }));
-    socket.send("7");
-    socket.send(
-      JSON.stringify({
-        type: "member_left_channel",
-        channel: "C1",
-        user: "U2",
-      }),
-    );
-  });
-  try {
-    await adapter.start((event) => events.push(event));
-    await Bun.sleep(50);
-    expect(events).toEqual([
-      normalizeRealtimeEvent({
-        type: "member_left_channel",
-        channel: "C1",
-        user: "U2",
-      }),
-    ]);
-    expect(events[0]).toBeDefined();
-  } finally {
-    close();
-  }
-});
 
 test("fails a connect whose socket closes before hello, and reconnects once", async () => {
   const { adapter, gateway, close } = localGateway((socket, connection) => {
