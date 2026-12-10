@@ -379,7 +379,7 @@ test("the Channels tab is only on Settings opened from a DM", () => {
     }),
   );
   expect(JSON.parse(blocked.private_metadata).channelId).toBe("C1");
-  expect(block(blocked, "settings_channel")!.accessory).toMatchObject({
+  expect(block(blocked, "settings_channel.C1")!.accessory).toMatchObject({
     initial_conversation: "C1",
   });
   expect(block(blocked, "channel_block")!.accessory).toMatchObject({

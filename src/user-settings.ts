@@ -281,6 +281,9 @@ export type SessionsHook = {
 
 export class UserSettings {
   private jellyfinUi?: JellyfinUi;
+  // The channel last picked on each Settings' Channels tab, so the redraw
+  // for a pick whose role lookup was slower can't replace a later one's.
+  private picks = new Map<string, string>();
 
   constructor(
     private services: {
@@ -344,7 +347,10 @@ export class UserSettings {
   async action(interaction: Interaction) {
     if (this.jellyfinUi?.handles(interaction))
       return this.jellyfinUi.action(interaction);
-    if (interaction.type === "view_closed") return;
+    if (interaction.type === "view_closed") {
+      if (interaction.viewId) this.picks.delete(interaction.viewId);
+      return;
+    }
     if (interaction.type === "view_submission") {
       if (interaction.actionId === "listenbrainz_token")
         return this.listenBrainzTokenSubmission(interaction);
@@ -480,12 +486,15 @@ export class UserSettings {
       tab?: SettingsTab;
       channelId?: string;
     } = {},
+    // Whether the redraw is still wanted once it is drawn.
+    current: () => boolean = () => true,
   ) {
     if (!viewId) return;
     const view = await this.view(interaction.userId, {
       ...this.context(interaction),
       ...change,
     });
+    if (!current()) return;
     await this.services.slack.updateModal(
       viewId,
       viewId === interaction.viewId ? interaction.viewHash : undefined,
@@ -522,11 +531,19 @@ export class UserSettings {
 
   private async pickChannel(interaction: Interaction) {
     const channelId = interaction.value;
-    if (!/^[CG][A-Z0-9]+$/.test(channelId)) return;
-    await this.redraw(interaction, interaction.viewId, {
-      tab: "channels",
-      channelId,
-    });
+    const { viewId } = interaction;
+    if (!viewId || !/^[CG][A-Z0-9]+$/.test(channelId)) return;
+    this.picks.delete(viewId);
+    this.picks.set(viewId, channelId);
+    // Settings closed without saying so leave theirs behind; the oldest go.
+    if (this.picks.size > 500)
+      this.picks.delete(this.picks.keys().next().value!);
+    await this.redraw(
+      interaction,
+      viewId,
+      { tab: "channels", channelId },
+      () => this.picks.get(viewId) === channelId,
+    );
   }
 
   // The channel the Channels tab has picked, if the user may still change

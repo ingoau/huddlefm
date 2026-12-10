@@ -3717,6 +3717,21 @@ export class Coordinator {
     );
   }
 
+  // Whether someone is a workspace admin decides whether Settings offers to
+  // turn HuddleFM off in the channel, so it is asked as they join rather than
+  // keeping their first Settings waiting on it.
+  private prefetchAdmin(userId: string) {
+    const admins = this.workspaceAdmins;
+    if (
+      !admins ||
+      admins.permissions === "none" ||
+      this.roomId.startsWith("D") ||
+      admins.known(userId)
+    )
+      return;
+    void admins.resolve(userId);
+  }
+
   memberJoined(userId: string) {
     if (this.isExcluded(userId)) return;
     // Slack sends a join for each connection, so someone opening the huddle
@@ -3734,6 +3749,7 @@ export class Coordinator {
     if (isNew) {
       void this.promptScrobbling(userId);
       this.prefetchRecommendations(userId);
+      this.prefetchAdmin(userId);
       // More people need more votes to skip.
       if (this.currentSkipVotes().length)
         void this.enqueue(() => this.skipVotesChanged());

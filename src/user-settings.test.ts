@@ -324,7 +324,7 @@ test("the Channels tab shows what the user may change in a channel they pick", a
   expect(JSON.parse(picked!.private_metadata!).channelId).toBe("C1");
   expect(blockIds(picked)).toEqual(
     expect.arrayContaining([
-      "settings_channel",
+      "settings_channel.C1",
       "channel_block",
       "channel_auto_join",
       "channel_defaults_saved",
@@ -419,4 +419,37 @@ test("Allow HuddleFM here turns a channel back on for whoever may", async () => 
   expect((calls.at(-1) as { text?: string }).text).toContain(
     "HuddleFM is on in <#C1> again.",
   );
+});
+
+test("a slower pick doesn't replace the channel picked after it", async () => {
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => (release = resolve));
+  const { settings, calls } = setup({
+    roles: () => ({ manage: true, block: true }),
+  });
+  const roles = (
+    settings as unknown as {
+      services: { channelAccess: { roles: (c: string) => Promise<unknown> } };
+    }
+  ).services.channelAccess;
+  const fast = roles.roles;
+  roles.roles = async (channelId: string) => {
+    if (channelId === "C1") await slow;
+    return fast(channelId);
+  };
+  const pick = (channelId: string) =>
+    settings.action(
+      interaction("pick_settings_channel", {
+        value: channelId,
+        metadata: channelsMetadata(),
+        viewId: "settings",
+      }),
+    );
+  const first = pick("C1");
+  await pick("C2");
+  release();
+  await first;
+  const updates = calls.filter((call) => call.method === "updateModal");
+  expect(updates).toHaveLength(1);
+  expect(JSON.parse(updates[0]!.view!.private_metadata!).channelId).toBe("C2");
 });

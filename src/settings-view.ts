@@ -182,7 +182,8 @@ export function compactForm(state: unknown): FormState {
   if (!isRecord(state)) return form;
   for (const [versionedId, block] of Object.entries(state)) {
     const blockId = unversionedBlockId(versionedId);
-    if (undraftedBlocks.has(blockId) || !isRecord(block)) continue;
+    if (undraftedBlocks.has(blockId.split(".")[0]!) || !isRecord(block))
+      continue;
     for (const [actionId, value] of Object.entries(block)) {
       if (!isRecord(value)) continue;
       const input: InputState = {};
@@ -828,6 +829,7 @@ function autoJoinBlocks(
   value: string,
   autoJoin: { enabledBy: string; enabledAt: number } | undefined,
   blocked = false,
+  where = "this channel",
 ) {
   return [
     { type: "header", text: plain("Auto join") },
@@ -837,8 +839,8 @@ function autoJoinBlocks(
       text: {
         type: "mrkdwn",
         text: autoJoin
-          ? `*On.* I join every new huddle in this channel by myself. Turned on by <@${autoJoin.enabledBy}> ${slackDate(autoJoin.enabledAt)}.${blocked ? " Paused while HuddleFM is off here." : ""}`
-          : "*Off.* I join a huddle in this channel when someone invites me.",
+          ? `*On.* I join every new huddle in ${where} by myself. Turned on by <@${autoJoin.enabledBy}> ${slackDate(autoJoin.enabledAt)}.${blocked ? " Paused while HuddleFM is off there." : ""}`
+          : `*Off.* I join a huddle in ${where} when someone invites me.`,
       },
       accessory: autoJoin
         ? button("disable_channel_auto_join", plain("Turn off"), { value })
@@ -847,7 +849,7 @@ function autoJoinBlocks(
             style: "primary",
             confirm: confirm(
               "Turn on auto join?",
-              "I'll join every new huddle in this channel as it starts, without waiting for an invite.",
+              `I'll join every new huddle in ${where} as it starts, without waiting for an invite.`,
               "Turn on",
             ),
           }),
@@ -856,7 +858,7 @@ function autoJoinBlocks(
 }
 
 // The channel's saved sessions the viewer may delete.
-function channelSaveBlocks(saves: ChannelSaveView[]) {
+function channelSaveBlocks(saves: ChannelSaveView[], where = "this channel") {
   return [
     ...when(saves.length, {
       type: "header",
@@ -874,7 +876,7 @@ function channelSaveBlocks(saves: ChannelSaveView[]) {
         value: save.id,
         confirm: confirm(
           "Delete saved session?",
-          "Nobody in this channel will be able to load it any more.",
+          `Nobody in ${where} will be able to load it any more.`,
           "Delete",
         ),
       }),
@@ -887,6 +889,7 @@ function channelSaveBlocks(saves: ChannelSaveView[]) {
 function channelBlockBlocks(
   value: string,
   blocked: { blockedBy: string; blockedAt: number } | undefined,
+  where = "this channel",
 ) {
   return [
     { type: "header", text: plain("HuddleFM in this channel") },
@@ -896,8 +899,8 @@ function channelBlockBlocks(
       text: {
         type: "mrkdwn",
         text: blocked
-          ? `*Off.* I don’t start sessions in this channel. Turned off by <@${blocked.blockedBy}> ${slackDate(blocked.blockedAt)}.`
-          : "*On.* Anyone in this channel can start a session in its huddles.",
+          ? `*Off.* I don’t start sessions in ${where}. Turned off by <@${blocked.blockedBy}> ${slackDate(blocked.blockedAt)}.`
+          : `*On.* Anyone in ${where} can start a session in its huddles.`,
       },
       accessory: blocked
         ? button("unblock_channel", plain("Turn on"), {
@@ -909,7 +912,7 @@ function channelBlockBlocks(
             style: "danger",
             confirm: confirm(
               "Turn off HuddleFM in this channel?",
-              "Any session in this channel ends now, and I won't start another here until a channel manager turns me back on.",
+              `Any session in ${where} ends now, and I won't start another there until a channel manager or workspace admin turns me back on.`,
               "Turn off",
             ),
           }),
@@ -920,7 +923,7 @@ function channelBlockBlocks(
 function channelBlocks(options: SettingsViewOptions) {
   const { access, channel, sessionId: value } = options;
   const defaults = channel.defaults;
-  return [
+  const blocks = [
     ...when(access.autoJoin, ...autoJoinBlocks(value, channel.autoJoin)),
     ...when(
       access.saveDefaults,
@@ -954,9 +957,13 @@ function channelBlocks(options: SettingsViewOptions) {
       ]),
     ),
     ...channelSaveBlocks(channel.saves),
+  ];
+  // Last, as it ends the session, and set apart from anything above it.
+  return [
+    ...blocks,
     ...when(
       access.block,
-      { type: "divider" },
+      ...when(blocks.length, { type: "divider" }),
       ...channelBlockBlocks(value, undefined),
     ),
   ];
@@ -970,9 +977,11 @@ export const pickChannelAction = "pick_settings_channel";
 // Channel tab's do; Save only saves the You tab.
 function channelsBlocks(channels: ChannelsView) {
   const { channelId } = channels;
+  // Named for the channel, so Slack shows the one these settings are for
+  // rather than keeping whatever was last picked in it.
   const picker = {
     type: "section",
-    block_id: "settings_channel",
+    block_id: channelId ? `settings_channel.${channelId}` : "settings_channel",
     text: {
       type: "mrkdwn",
       text: "Pick a channel you manage to change how HuddleFM works there.",
@@ -998,19 +1007,28 @@ function channelsBlocks(channels: ChannelsView) {
       ),
     ];
   const value = channelId;
+  const where = `<#${channelId}>`;
   const defaults = channels.defaults;
   return [
     picker,
-    ...when(channels.block, ...channelBlockBlocks(value, channels.blocked)),
+    ...when(
+      channels.block,
+      ...channelBlockBlocks(value, channels.blocked, where),
+    ),
     ...when(
       channels.manage,
-      ...autoJoinBlocks(value, channels.autoJoin, Boolean(channels.blocked)),
+      ...autoJoinBlocks(
+        value,
+        channels.autoJoin,
+        Boolean(channels.blocked),
+        where,
+      ),
       { type: "header", text: plain("Channel defaults") },
       context(
         "channel_defaults_saved",
         defaults
-          ? `Saved by <@${defaults.savedBy}> ${slackDate(defaults.savedAt)}. New sessions in this channel start with them. To change them, save a session’s settings from Settings in that session.`
-          : "None saved. New sessions in this channel start with the usual settings. To save some, use Settings in a session in this channel.",
+          ? `Saved by <@${defaults.savedBy}> ${slackDate(defaults.savedAt)}. New sessions in ${where} start with them. To change them, save a session’s settings from Settings in that session.`
+          : `None saved. New sessions in ${where} start with the usual settings. To save some, use Settings in a session there.`,
       ),
       ...when(
         defaults,
@@ -1026,7 +1044,7 @@ function channelsBlocks(channels: ChannelsView) {
         ]),
       ),
     ),
-    ...channelSaveBlocks(channels.saves),
+    ...channelSaveBlocks(channels.saves, where),
   ];
 }
 
