@@ -18,6 +18,7 @@ function fakeChime(afterJoin: Uint8Array[] = []) {
   const subscribes: Subscribe[] = [];
   const protocols: string[] = [];
   const sendStreams: Record<string, unknown>[][] = [];
+  const left = { leaves: 0, closed: 0 };
   let peer: InstanceType<typeof PeerConnection> | undefined;
 
   const answer = (offer: string) =>
@@ -101,7 +102,13 @@ function fakeChime(afterJoin: Uint8Array[] = []) {
             }),
           );
         }
-        if (frame.type === "LEAVE") socket.send(encodeFrame("LEAVE_ACK"));
+        if (frame.type === "LEAVE") {
+          left.leaves++;
+          socket.send(encodeFrame("LEAVE_ACK"));
+        }
+      },
+      close() {
+        left.closed++;
       },
     },
   });
@@ -113,6 +120,7 @@ function fakeChime(afterJoin: Uint8Array[] = []) {
     subscribes,
     protocols,
     sendStreams,
+    left,
     stop() {
       peer?.close();
       server.stop(true);
@@ -277,4 +285,41 @@ test("a screen share joins as the content attendee and offers its own size", asy
       max_bitrate_kbps: format.maxKbps,
     }),
   );
+}, 30_000);
+
+test("a share stopped while it connects leaves, rather than staying in the meeting", async () => {
+  const chime = fakeChime();
+  cleanup.push(() => chime.stop());
+  let connected = 0;
+  const link = new ChimeLink(
+    { MediaPlacement: { SignalingUrl: chime.url, AudioHostUrl: "audio" } },
+    { AttendeeId: "bot#content", JoinToken: "token#content" },
+    true,
+    {
+      log: () => {},
+      onSignaling: () => {},
+      onFrame: () => {},
+      onConnected: () => connected++,
+      onVideoChanged: () => {},
+      onPictureLoss: () => {},
+      onTerminal: (code, reason) => {
+        throw new Error(`terminal ${code}: ${reason}`);
+      },
+    },
+    false,
+    shareFormat(),
+  );
+  cleanup.push(() => link.close());
+  const started = link.start();
+  // Video mode goes off again while the share is still joining.
+  await until(() => chime.joins.length === 1);
+  await link.leave();
+  expect(chime.left.leaves).toBe(0);
+  await started;
+  expect(chime.subscribes.length).toBe(1);
+  expect(chime.left.leaves).toBe(1);
+  await until(() => chime.left.closed === 1);
+  expect(link.connected).toBe(false);
+  expect(connected).toBe(0);
+  expect((link as any).watchdog).toBeUndefined();
 }, 30_000);

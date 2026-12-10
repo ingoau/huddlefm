@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { FfmpegDecoder, FfmpegLog, inputArgs, sampleRate } from "./decoder.ts";
+import { createServer } from "node:http";
+import {
+  ffmpegEnv,
+  FfmpegDecoder,
+  FfmpegLog,
+  inputArgs,
+  sampleRate,
+} from "./decoder.ts";
+import { FfmpegFrameDecoder } from "./video-player.ts";
 
 test("opens a prepared file at where it is to start", () => {
   expect(inputArgs("file.opus", 12.5)).toEqual([
@@ -107,4 +115,90 @@ test.skipIf(!Bun.which("ffmpeg"))(
       await Bun.$`rm -rf ${directory}`.quiet();
     }
   },
+);
+
+test("an ffmpeg behind the proxy has it in its environment, and no exceptions", () => {
+  expect(ffmpegEnv()).toBeUndefined();
+  expect(ffmpegEnv({ live: true })).toBeUndefined();
+  expect(ffmpegEnv({ proxy: "http://127.0.0.1:4000" })).toMatchObject({
+    PATH: process.env.PATH,
+    http_proxy: "http://127.0.0.1:4000",
+    HTTP_PROXY: "http://127.0.0.1:4000",
+    no_proxy: "",
+    NO_PROXY: "",
+  });
+});
+
+/**
+ * Stands in for the public network proxy and for a far server whose stream
+ * is an ffconcat script. ffmpeg opens the script's entry itself, with none
+ * of the options the script was opened with; `direct` counts the requests
+ * that reach the far server's name without going through the proxy.
+ */
+async function concatThroughProxy() {
+  let direct = 0;
+  const far = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch() {
+      direct++;
+      return new Response(null, { status: 404 });
+    },
+  });
+  const asked: string[] = [];
+  const proxy = createServer((request, response) => {
+    const { pathname } = new URL(request.url!);
+    asked.push(pathname);
+    const script = "ffconcat version 1.0\nfile 'entry.mp3'\n";
+    // With its length, so ffmpeg takes the end as the end and not a drop.
+    if (pathname === "/stream.ffconcat")
+      response.writeHead(200, { "content-length": script.length }).end(script);
+    else response.writeHead(403).end();
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const { port } = proxy.address() as { port: number };
+  return {
+    url: `http://localhost:${far.port}/stream.ffconcat`,
+    proxy: `http://127.0.0.1:${port}`,
+    asked,
+    direct: () => direct,
+    stop() {
+      far.stop(true);
+      proxy.close();
+    },
+  };
+}
+
+test.skipIf(!Bun.which("ffmpeg"))(
+  "what a stream has ffmpeg open next goes through the proxy too",
+  async () => {
+    const decoders = {
+      audio: (url: string, proxy: string) =>
+        new FfmpegDecoder(url, 0, { proxy }),
+      video: (url: string, proxy: string) =>
+        new FfmpegFrameDecoder(
+          url,
+          0,
+          undefined,
+          { width: 320, height: 180, fps: 10 },
+          undefined,
+          { proxy },
+        ),
+    };
+    for (const open of Object.values(decoders)) {
+      const fixture = await concatThroughProxy();
+      const decoder = open(fixture.url, fixture.proxy);
+      try {
+        for (let attempt = 0; attempt < 500 && !decoder.error; attempt++)
+          await Bun.sleep(10);
+        expect(decoder.error).toContain("403");
+        expect(fixture.asked).toEqual(["/stream.ffconcat", "/entry.mp3"]);
+        expect(fixture.direct()).toBe(0);
+      } finally {
+        decoder.close();
+        fixture.stop();
+      }
+    }
+  },
+  15_000,
 );
