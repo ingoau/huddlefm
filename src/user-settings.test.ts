@@ -281,6 +281,36 @@ test("tells running sessions what changed", async () => {
   expect(scrobbling.settings("user").mode).toBe(mode);
 });
 
+test("tells running sessions when the user takes their name off songs", async () => {
+  const { store } = setup();
+  const forgotten: string[] = [];
+  const settings = new UserSettings({
+    slack: { updateModal: async () => {} } as unknown as SlackAppAdapter,
+    store,
+    audit: { record: () => {} } as unknown as AuditLog,
+    log: logger,
+    sessions: {
+      changed: () => {},
+      keepScrobbling: () => {},
+      addedForgotten: (userId) => forgotten.push(userId),
+    },
+  });
+  const press = (actionId: string) =>
+    settings.action(
+      interaction(actionId, {
+        value: personalSettingsId,
+        viewId: "dialog",
+        metadata: JSON.stringify({ sessionId: personalSettingsId }),
+      }),
+    );
+  // Other kinds leave who added what alone.
+  await press("delete_data_likes");
+  expect(forgotten).toEqual([]);
+  await press("delete_data_added");
+  await press("delete_all_data");
+  expect(forgotten).toEqual(["user", "user"]);
+});
+
 // Settings opened from a DM, on its Channels tab with the channel picked.
 const channelsMetadata = (channelId?: string) =>
   JSON.stringify({

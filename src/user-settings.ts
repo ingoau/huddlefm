@@ -275,6 +275,8 @@ export type SessionsHook = {
   changed(userId: string, change: { scrobblingEnabled: boolean }): void;
   /** The user's scrobbling default is about to change. */
   keepScrobbling(userId: string): void;
+  /** The user took their name off the songs they added. */
+  addedForgotten?(userId: string): void;
   /** HuddleFM was turned off in a channel: its sessions end. */
   channelBlocked?(channelId: string, userId: string): Promise<void>;
 };
@@ -891,6 +893,9 @@ export class UserSettings {
       kind,
       ...(kind === "all" ? {} : { count }),
     });
+    // A session running meanwhile still holds the songs it has played.
+    if (kind === "added" || kind === "all")
+      this.services.sessions?.addedForgotten?.(userId);
     if (kind !== "own_save" && kind !== "channel_save")
       void recommendations?.refreshUser(userId);
     if (kind === "all") {
