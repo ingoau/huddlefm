@@ -2013,51 +2013,25 @@ test("a like stays in the mix only with another lane or most of the room", () =>
 });
 
 test("ReceptionIndex pushes down songs rooms keep turning away", () => {
+  const row = (
+    sourceId: string,
+    title: string,
+    plays: number,
+    skips: number,
+    removals = 0,
+  ) => ({ sourceId, title, artist: "Band", plays, skips, removals });
   const index = new ReceptionIndex([
-    {
-      sourceId: "rejected001",
-      title: "Rejected",
-      artist: "Band",
-      plays: 8,
-      skips: 6,
-    },
-    {
-      sourceId: "fewouting01",
-      title: "Few",
-      artist: "Band",
-      plays: 3,
-      skips: 3,
-    },
-    {
-      sourceId: "liked000001",
-      title: "Liked",
-      artist: "Band",
-      plays: 10,
-      skips: 2,
-    },
+    row("rejected001", "Rejected", 8, 6),
+    row("fewouting01", "Few", 3, 3),
+    row("liked000001", "Liked", 10, 2),
     // Two uploads of one song add up by name.
-    {
-      sourceId: "uploadone01",
-      title: "Split",
-      artist: "Band",
-      plays: 3,
-      skips: 3,
-    },
-    {
-      sourceId: "uploadtwo01",
-      title: "Split (Official Video)",
-      artist: "Band",
-      plays: 2,
-      skips: 2,
-    },
-    // Taken out of the queue more often than it played.
-    {
-      sourceId: "removed0001",
-      title: "Removed",
-      artist: "Band",
-      plays: 1,
-      skips: 6,
-    },
+    row("uploadone01", "Split", 3, 3),
+    row("uploadtwo01", "Split (Official Video)", 2, 2),
+    // Taken out of the queue before it played: each is an outing too.
+    row("removed0001", "Removed", 10, 0, 6),
+    row("removed0002", "Mostly Removed", 4, 1, 4),
+    // Older removals read as skips, so skips can outnumber plays.
+    row("oldremoved1", "Old", 1, 6),
   ]);
   const song = (title: string, sourceId?: string) => ({
     title,
@@ -2069,45 +2043,72 @@ test("ReceptionIndex pushes down songs rooms keep turning away", () => {
   expect(index.multiplier(song("Few", "fewouting01"))).toBe(1);
   expect(index.multiplier(song("Liked", "liked000001"))).toBe(1);
   expect(index.multiplier(song("Split", "uploadone01"))).toBeCloseTo(0.1);
-  expect(index.multiplier(song("Removed", "removed0001"))).toBeCloseTo(0.1);
+  // Six removals over sixteen outings is not more often than not.
+  expect(index.multiplier(song("Removed", "removed0001"))).toBe(1);
+  // Five of eight outings turned away.
+  expect(index.multiplier(song("Mostly Removed", "removed0002"))).toBeCloseTo(
+    0.5625,
+  );
+  expect(index.multiplier(song("Old", "oldremoved1"))).toBeCloseTo(0.1);
   expect(index.multiplier(song("Unknown", "unknown0001"))).toBe(1);
-  expect(index.addedShare(song("Few", "fewouting01"))).toBeCloseTo(0.25);
-  expect(index.addedShare(song("Liked", "liked000001"))).toBeCloseTo(0.85);
+  // One skip of a song played once does not sink what it says about taste.
+  const once = new ReceptionIndex([row("onceonly001", "Once", 1, 1)]);
+  expect(once.addedShare(song("Once", "onceonly001"))).toBeCloseTo(0.75);
+  expect(index.addedShare(song("Few", "fewouting01"))).toBeCloseTo(0.55);
+  expect(index.addedShare(song("Liked", "liked000001"))).toBeCloseTo(0.875);
   expect(index.addedShare(song("Unknown"))).toBe(1);
+  // A name that says nothing is not matched to other songs by it.
+  const unnamed = new ReceptionIndex([row("unnamed0001", "!!!", 9, 9)]);
+  expect(unnamed.multiplier(song("???"))).toBe(1);
+  expect(unnamed.multiplier(song("!!!", "unnamed0001"))).toBeCloseTo(0.1);
 });
 
-test("songReception counts plays and room skips by upload", () => {
+test("songReception counts plays, skips and removals by upload", () => {
   const store = new Store(":memory:");
   addPastTrack(store, "host", "Song", "Band", "songsongson");
   addPastTrack(store, "guest", "Song", "Band", "songsongson");
   addPastTrack(store, "guest", "Queued", "Band", "queuedqueue", "ready");
-  for (let index = 0; index < 3; index++)
+  addPastTrack(store, "guest", "Failed", "Band", "failedfaile", "failed");
+  // Video mode's plays count, as its skips are in the room's.
+  store.addTrack({
+    id: "video-play",
+    sessionId: "session-host-songsongson",
+    requesterId: "host",
+    sourceInput: "https://example.com/songsongson",
+    canonicalUrl: "https://example.com/songsongson",
+    sourceId: "songsongson",
+    title: "Song",
+    artist: "Band",
+    status: "played",
+    isVideo: true,
+  });
+  const skip = (extra: { skippedAt?: number; removed?: boolean } = {}) =>
     store.recordRoomSkip({
       roomId: "channel",
       userId: "guest",
       sourceId: "songsongson",
       title: "Song",
       artist: "Band",
+      ...extra,
     });
+  skip();
+  skip();
+  skip({ removed: true });
+  // Out of the window.
+  skip({ skippedAt: 1 });
   store.recordRoomSkip({
     roomId: "channel",
     title: "No Source",
     artist: "Band",
-  });
-  store.recordRoomSkip({
-    roomId: "channel",
-    sourceId: "songsongson",
-    title: "Song",
-    artist: "Band",
-    skippedAt: 1,
   });
   expect(store.songReception(1_000)).toEqual([
     {
       sourceId: "songsongson",
       title: "Song",
       artist: "Band",
-      plays: 2,
-      skips: 3,
+      plays: 3,
+      skips: 2,
+      removals: 1,
     },
   ]);
   store.close();
@@ -2141,8 +2142,39 @@ test("huddle mix pushes down added songs rooms keep skipping", async () => {
   const candidates = await catalog.autoplayCandidates({ userIds: ["host"] });
   const score = (title: string) =>
     candidates.find((track) => track.metadata.title === title)!.score;
-  // Its own weight goes with how it went, and the room-wide record pushes it
-  // down again.
-  expect(score("Skipped")).toBeLessThan(score("Kept") * 0.1);
+  // Turned away 6 of 7 times: the room-wide record alone leaves 0.08 of its
+  // score, and the adder's own weight halving with it takes it under 0.06.
+  expect(score("Skipped")).toBeLessThan(score("Kept") * 0.06);
+  store.close();
+});
+
+test("huddle mix drops a lone like unless its likers are most of the room", async () => {
+  const store = new Store(":memory:");
+  addPastTrack(store, "host", "Added", "First Band", "addedadded0");
+  store.likeTrack({ userId: "host", title: "Liked", artist: "Second Band" });
+  const catalog = new RecommendationCatalog(
+    store,
+    {
+      searchSong: async (title: string, artist: string) => ({
+        sourceInput: `https://music.youtube.com/watch?v=${title.toLowerCase().padEnd(11, "x")}`,
+        canonicalUrl: `https://music.youtube.com/watch?v=${title.toLowerCase().padEnd(11, "x")}`,
+        sourceId: title.toLowerCase().padEnd(11, "x"),
+        title,
+        artist,
+      }),
+      upNextTracks: async () => [],
+    },
+    { random: () => 0 },
+  );
+  const titles = async (userIds: string[]) =>
+    (await catalog.autoplayCandidates({ userIds })).map(
+      (track) => track.metadata.title,
+    );
+  expect(await titles(["host"])).toContain("Liked");
+  // The guest's choice to keep out of the mix still makes them part of the
+  // room the like has to win over.
+  store.setHuddleMixOptIn("guest", false);
+  expect(await titles(["host", "guest"])).not.toContain("Liked");
+  expect(await titles(["host", "guest"])).toContain("Added");
   store.close();
 });

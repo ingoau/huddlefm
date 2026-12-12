@@ -101,7 +101,10 @@ const receptionSkipShare = 0.5;
 const receptionFloor = 0.1;
 // How much of an added song's weight goes with how often others turned it
 // away, so a song the room kept skipping says less about the adder's taste.
+// It is weighed as if the song had also gone out this many more times without
+// being turned away, so one skip of a song played once does not sink it.
 const ownAddSkipDiscount = 0.75;
+const ownAddPriorOutings = 2;
 
 export type TasteTrack = {
   title: string;
@@ -391,10 +394,12 @@ export function laneWeight(sources: readonly string[]) {
 export function supportedLikes(
   contributions: readonly TasteContribution[],
   roomSize: number,
+  // Everything that could back a like, by default the contributions alone.
+  support: readonly TasteContribution[] = contributions,
 ): TasteContribution[] {
   const independent = new Set<string>();
   const likers = new Map<string, Set<string>>();
-  for (const track of contributions) {
+  for (const track of support) {
     const key = keyOf(track);
     if (laneFamily(track.source) !== "added") independent.add(key);
     if (track.source !== "liked") continue;
@@ -405,41 +410,52 @@ export function supportedLikes(
   return contributions.filter((track) => {
     if (track.source !== "liked") return true;
     const key = keyOf(track);
-    return independent.has(key) || likers.get(key)!.size * 2 > roomSize;
+    const liked = likers.get(key)?.size ?? 1;
+    return independent.has(key) || liked * 2 > roomSize;
   });
 }
 
 // How songs have gone down across every room: how often each went out, and
 // what share of those times someone turned it away.
 export class ReceptionIndex {
-  private bySource = new Map<string, { plays: number; skips: number }>();
-  private byKey = new Map<string, { plays: number; skips: number }>();
+  private bySource = new Map<string, Reception>();
+  private byKey = new Map<string, Reception>();
 
   constructor(rows: readonly SongReception[]) {
     for (const row of rows) {
-      const plays = Number(row.plays) || 0;
-      const skips = Number(row.skips) || 0;
-      this.bySource.set(row.sourceId, { plays, skips });
+      const counts = {
+        plays: Number(row.plays) || 0,
+        skips: Number(row.skips) || 0,
+        removals: Number(row.removals) || 0,
+      };
+      this.bySource.set(row.sourceId, counts);
       // Uploads of the same song add up, as the mix matches songs by name.
-      const key = keyOf(row);
-      const song = this.byKey.get(key) ?? { plays: 0, skips: 0 };
-      song.plays += plays;
-      song.skips += skips;
+      const key = songKey(row);
+      if (!key) continue;
+      const song = this.byKey.get(key) ?? { plays: 0, skips: 0, removals: 0 };
+      song.plays += counts.plays;
+      song.skips += counts.skips;
+      song.removals += counts.removals;
       this.byKey.set(key, song);
     }
   }
 
-  // An autoplay pick taken out of the queue never played, so a song can be
-  // turned away more often than it played: each is an outing.
+  // How many times a song went out, played or taken out of the queue first,
+  // and how many of those someone turned it away.
   private reception(track: TasteTrack) {
+    const key = songKey(track);
     const counts = [
       track.sourceId ? this.bySource.get(track.sourceId) : undefined,
-      track.title.trim() && track.artist.trim()
-        ? this.byKey.get(keyOf(track))
-        : undefined,
+      key ? this.byKey.get(key) : undefined,
     ].map((count) => {
-      const outings = count ? Math.max(count.plays, count.skips) : 0;
-      return { outings, share: outings ? count!.skips / outings : 0 };
+      if (!count) return { outings: 0, turnedAway: 0 };
+      // Removals recorded before they were told apart read as skips, so a
+      // song can look skipped more often than it played.
+      const turnedAway = count.skips + count.removals;
+      return {
+        outings: Math.max(count.plays, count.skips) + count.removals,
+        turnedAway,
+      };
     });
     return counts.reduce((best, count) =>
       count.outings > best.outings ? count : best,
@@ -448,8 +464,10 @@ export class ReceptionIndex {
 
   // What the mix makes of a song rooms keep turning away, as a multiplier.
   multiplier(track: TasteTrack) {
-    const { outings, share } = this.reception(track);
-    if (outings < receptionMinOutings || share <= receptionSkipShare) return 1;
+    const { outings, turnedAway } = this.reception(track);
+    if (outings < receptionMinOutings) return 1;
+    const share = turnedAway / outings;
+    if (share <= receptionSkipShare) return 1;
     return Math.max(
       receptionFloor,
       ((1 - share) / (1 - receptionSkipShare)) ** 2,
@@ -458,8 +476,19 @@ export class ReceptionIndex {
 
   // How much of an added song's weight it keeps, given how it went.
   addedShare(track: TasteTrack) {
-    return 1 - ownAddSkipDiscount * this.reception(track).share;
+    const { outings, turnedAway } = this.reception(track);
+    return (
+      1 - (ownAddSkipDiscount * turnedAway) / (outings + ownAddPriorOutings)
+    );
   }
+}
+
+type Reception = { plays: number; skips: number; removals: number };
+
+// A song's key, or nothing when its name says too little to match it by.
+function songKey(track: { title: string; artist: string }) {
+  const key = keyOf(track);
+  return key.startsWith("\0") || key.endsWith("\0") ? undefined : key;
 }
 
 // Draws `count` items without replacement, each pick weighted by `weight`.
@@ -757,9 +786,6 @@ export class RecommendationCatalog {
     const known = new Set<string>();
     for (const profile of profiles)
       for (const key of profile.known) known.add(key);
-    const contributions = balanceTaste(
-      profiles.map((profile) => this.tasteSample(profile.contributions)),
-    );
     const relatedNudge = related
       .slice(0, 8)
       .map((track, index) =>
@@ -791,19 +817,32 @@ export class RecommendationCatalog {
             }));
           })
       : [];
-    const ranked = applySkipPenalties(
-      mergeTaste(
-        supportedLikes(
-          [
-            ...contributions,
-            ...poolDiscoveries,
-            ...similar,
-            ...similarArtists,
-            ...relatedNudge,
-          ],
-          options.userIds.length,
+    const others = [
+      ...poolDiscoveries,
+      ...similar,
+      ...similarArtists,
+      ...relatedNudge,
+    ];
+    // Unbacked likes leave before each listener's taste is sampled and
+    // balanced, judged against everyone's whole taste rather than a sample,
+    // so whether a like stays does not change from one pick to the next.
+    const support = [
+      ...profiles.flatMap((profile) => profile.contributions),
+      ...others,
+    ];
+    const contributions = balanceTaste(
+      profiles.map((profile) =>
+        this.tasteSample(
+          supportedLikes(
+            profile.contributions,
+            options.userIds.length,
+            support,
+          ),
         ),
-      ).map((track) => ({
+      ),
+    );
+    const ranked = applySkipPenalties(
+      mergeTaste([...contributions, ...others]).map((track) => ({
         ...track,
         score: track.score * laneWeight(track.sources),
       })),
