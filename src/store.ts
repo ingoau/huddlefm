@@ -2153,7 +2153,8 @@ export class Store {
   // played, a skip included, and how often someone turned it away, by a room
   // skip (an early skip by someone other than whoever chose it) or by taking
   // it out of the queue as autoplay's pick. Video mode's plays count too, as
-  // its skips are in the room's. One row per upload.
+  // its skips are in the room's, and each loop of a track is a play of its
+  // own; a row from before plays were counted played once. One row per upload.
   songReception(since: number): SongReception[] {
     return this.db
       .query(
@@ -2161,7 +2162,7 @@ export class Store {
           MAX(artist) AS artist, SUM(plays) AS plays, SUM(skips) AS skips,
           SUM(removals) AS removals
         FROM (
-          SELECT source_id, title, artist, 1 AS plays, 0 AS skips,
+          SELECT source_id, title, artist, MAX(plays, 1) AS plays, 0 AS skips,
             0 AS removals
           FROM tracks
           WHERE status = 'played' AND created_at >= ?

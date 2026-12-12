@@ -2054,6 +2054,12 @@ test("ReceptionIndex pushes down songs rooms keep turning away", () => {
   // One skip of a song played once does not sink what it says about taste.
   const once = new ReceptionIndex([row("onceonly001", "Once", 1, 1)]);
   expect(once.addedShare(song("Once", "onceonly001"))).toBeCloseTo(0.75);
+  // On a tie, the song's tally wins, with its other uploads' skips in it.
+  const tied = new ReceptionIndex([
+    row("tiedplayed1", "Tied", 10, 0),
+    row("tiedskippd1", "Tied (Lyrics)", 0, 6),
+  ]);
+  expect(tied.multiplier(song("Tied", "tiedplayed1"))).toBeCloseTo(0.64);
   expect(index.addedShare(song("Few", "fewouting01"))).toBeCloseTo(0.55);
   expect(index.addedShare(song("Liked", "liked000001"))).toBeCloseTo(0.875);
   expect(index.addedShare(song("Unknown"))).toBe(1);
@@ -2069,6 +2075,9 @@ test("songReception counts plays, skips and removals by upload", () => {
   addPastTrack(store, "guest", "Song", "Band", "songsongson");
   addPastTrack(store, "guest", "Queued", "Band", "queuedqueue", "ready");
   addPastTrack(store, "guest", "Failed", "Band", "failedfaile", "failed");
+  // Played three times over by looping; a row from before plays were counted
+  // played once.
+  store.setTrack("host-songsongson", { plays: 3 });
   // Video mode's plays count, as its skips are in the room's.
   store.addTrack({
     id: "video-play",
@@ -2106,7 +2115,7 @@ test("songReception counts plays, skips and removals by upload", () => {
       sourceId: "songsongson",
       title: "Song",
       artist: "Band",
-      plays: 3,
+      plays: 5,
       skips: 2,
       removals: 1,
     },

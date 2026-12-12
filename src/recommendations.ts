@@ -457,8 +457,10 @@ export class ReceptionIndex {
         turnedAway,
       };
     });
+    // The song's tally holds the upload's own, so on a tie it is the one that
+    // also knows how the song's other uploads went.
     return counts.reduce((best, count) =>
-      count.outings > best.outings ? count : best,
+      count.outings >= best.outings ? count : best,
     );
   }
 
