@@ -3,6 +3,7 @@ import { logger } from "./logger.ts";
 import {
   usableHuddleMixSources,
   type HuddleMixSource,
+  type SongReception,
   type Store,
 } from "./store.ts";
 import {
@@ -83,6 +84,24 @@ const mixTasteScaleLimit = 4;
 const skipTrackPenalty = 0.2;
 const skipArtistPenalty = 0.6;
 const lanes = ["discover", "favourites"] as const;
+// A song two unrelated lanes put forward is skipped far less often than one
+// only one of them did, so each lane past the first adds this much again.
+const laneAgreementBoost = 0.6;
+// Of the lanes on their own, a listener's Last.fm history is the one rooms
+// skip least.
+const lastFmLaneBoost = 1.3;
+// How songs have gone down everywhere is read this far back, and again at
+// most this often: it moves slowly, and reading it walks every played track.
+const receptionWindowMs = 180 * 24 * 60 * 60_000;
+const receptionTtlMs = 10 * 60_000;
+// A song turned away more often than not, over enough outings to say so, is
+// pushed down in every room's mix, the further the more often it was.
+const receptionMinOutings = 5;
+const receptionSkipShare = 0.5;
+const receptionFloor = 0.1;
+// How much of an added song's weight goes with how often others turned it
+// away, so a song the room kept skipping says less about the adder's taste.
+const ownAddSkipDiscount = 0.75;
 
 export type TasteTrack = {
   title: string;
@@ -148,6 +167,7 @@ export type RecommendationStore = Pick<
   | "recentAutomaticTracks"
   | "recentLikes"
   | "findPlayedTrack"
+  | "songReception"
 >;
 
 type TasteArtist = { name: string; score: number };
@@ -339,6 +359,109 @@ function skipPenalty(
   return penalty;
 }
 
+// Lanes that can agree about a song independently. Adding and liking are both
+// the listener's own choices, and following on from the song playing comes
+// from the same similar-song lookups whichever service answered.
+const laneFamilyOf: Record<string, string> = {
+  huddlefm: "added",
+  liked: "added",
+  lastfm: "scrobbled",
+  listenbrainz: "scrobbled",
+  similar: "following",
+  related: "following",
+  discover: "discover",
+};
+
+function laneFamily(source: string) {
+  return laneFamilyOf[source] ?? source;
+}
+
+// How much a song's lanes are worth together: more for each independent lane
+// that put it forward, and a little more for one that came from Last.fm.
+export function laneWeight(sources: readonly string[]) {
+  const families = new Set(sources.map(laneFamily));
+  const agreement = 1 + laneAgreementBoost * Math.max(0, families.size - 1);
+  return agreement * (sources.includes("lastfm") ? lastFmLaneBoost : 1);
+}
+
+// A like is one person's taste, and on its own it splits a room more than any
+// other lane. So a liked song stays in the mix only when a lane other than the
+// listeners' own choices puts it forward too, or when the people who liked it
+// are most of the room.
+export function supportedLikes(
+  contributions: readonly TasteContribution[],
+  roomSize: number,
+): TasteContribution[] {
+  const independent = new Set<string>();
+  const likers = new Map<string, Set<string>>();
+  for (const track of contributions) {
+    const key = keyOf(track);
+    if (laneFamily(track.source) !== "added") independent.add(key);
+    if (track.source !== "liked") continue;
+    const users = likers.get(key) ?? new Set<string>();
+    users.add(track.userId);
+    likers.set(key, users);
+  }
+  return contributions.filter((track) => {
+    if (track.source !== "liked") return true;
+    const key = keyOf(track);
+    return independent.has(key) || likers.get(key)!.size * 2 > roomSize;
+  });
+}
+
+// How songs have gone down across every room: how often each went out, and
+// what share of those times someone turned it away.
+export class ReceptionIndex {
+  private bySource = new Map<string, { plays: number; skips: number }>();
+  private byKey = new Map<string, { plays: number; skips: number }>();
+
+  constructor(rows: readonly SongReception[]) {
+    for (const row of rows) {
+      const plays = Number(row.plays) || 0;
+      const skips = Number(row.skips) || 0;
+      this.bySource.set(row.sourceId, { plays, skips });
+      // Uploads of the same song add up, as the mix matches songs by name.
+      const key = keyOf(row);
+      const song = this.byKey.get(key) ?? { plays: 0, skips: 0 };
+      song.plays += plays;
+      song.skips += skips;
+      this.byKey.set(key, song);
+    }
+  }
+
+  // An autoplay pick taken out of the queue never played, so a song can be
+  // turned away more often than it played: each is an outing.
+  private reception(track: TasteTrack) {
+    const counts = [
+      track.sourceId ? this.bySource.get(track.sourceId) : undefined,
+      track.title.trim() && track.artist.trim()
+        ? this.byKey.get(keyOf(track))
+        : undefined,
+    ].map((count) => {
+      const outings = count ? Math.max(count.plays, count.skips) : 0;
+      return { outings, share: outings ? count!.skips / outings : 0 };
+    });
+    return counts.reduce((best, count) =>
+      count.outings > best.outings ? count : best,
+    );
+  }
+
+  // What the mix makes of a song rooms keep turning away, as a multiplier.
+  multiplier(track: TasteTrack) {
+    const { outings, share } = this.reception(track);
+    if (outings < receptionMinOutings || share <= receptionSkipShare) return 1;
+    return Math.max(
+      receptionFloor,
+      ((1 - share) / (1 - receptionSkipShare)) ** 2,
+    );
+  }
+
+  // How much of an added song's weight it keeps, given how it went.
+  addedShare(track: TasteTrack) {
+    return 1 - ownAddSkipDiscount * this.reception(track).share;
+  }
+}
+
 // Draws `count` items without replacement, each pick weighted by `weight`.
 // Items with no usable weight are treated as barely eligible rather than
 // dropped, so a pool of tied zeros still yields a sample.
@@ -437,6 +560,7 @@ export class RecommendationCatalog {
   );
   private recordings = new Memo<TasteTrack | undefined>(lookupTtlMs, lookupCap);
   private random: () => number;
+  private receptionCache?: { at: number; index: ReceptionIndex };
 
   constructor(
     private store: RecommendationStore,
@@ -453,6 +577,18 @@ export class RecommendationCatalog {
     count: number,
   ) {
     return weightedSample(items, count, (item) => item.score, this.random);
+  }
+
+  // How songs have gone down in every room, read again every few minutes.
+  private reception() {
+    const now = Date.now();
+    const cached = this.receptionCache;
+    if (cached && now - cached.at < receptionTtlMs) return cached.index;
+    const index = new ReceptionIndex(
+      this.store.songReception(now - receptionWindowMs),
+    );
+    this.receptionCache = { at: now, index };
+    return index;
   }
 
   huddleMixOptedIn(userId: string) {
@@ -656,13 +792,21 @@ export class RecommendationCatalog {
           })
       : [];
     const ranked = applySkipPenalties(
-      mergeTaste([
-        ...contributions,
-        ...poolDiscoveries,
-        ...similar,
-        ...similarArtists,
-        ...relatedNudge,
-      ]),
+      mergeTaste(
+        supportedLikes(
+          [
+            ...contributions,
+            ...poolDiscoveries,
+            ...similar,
+            ...similarArtists,
+            ...relatedNudge,
+          ],
+          options.userIds.length,
+        ),
+      ).map((track) => ({
+        ...track,
+        score: track.score * laneWeight(track.sources),
+      })),
       options.skipped,
     ).filter((track) => !nowPlaying || keyOf(track) !== keyOf(nowPlaying));
     if (nowPlaying) {
@@ -678,10 +822,13 @@ export class RecommendationCatalog {
           track.score *= sameArtist;
     }
     // Push down whatever these listeners have already heard, or skipped, in
-    // earlier huddles. Applied last so it weighs the finished score.
-    if (options.fatigue)
-      for (const track of ranked)
-        track.score *= options.fatigue.multiplier(track, listeners);
+    // earlier huddles, and whatever rooms keep turning away. Applied last so
+    // it weighs the finished score.
+    const reception = this.reception();
+    const remembered = (track: TasteTrack) =>
+      (options.fatigue?.multiplier(track, listeners) ?? 1) *
+      reception.multiplier(track);
+    for (const track of ranked) track.score *= remembered(track);
     ranked.sort((a, b) => b.score - a.score);
     const recentKeys = new Set((options.recent ?? []).map(keyOf));
     const penalties = skipSets(options.skipped);
@@ -689,9 +836,7 @@ export class RecommendationCatalog {
       title: string;
       artist: string;
       sourceId?: string;
-    }) =>
-      skipPenalty(track, penalties) *
-      (options.fatigue?.multiplier(track, listeners) ?? 1);
+    }) => skipPenalty(track, penalties) * remembered(track);
     const eligible = ranked.filter((track) => !recentKeys.has(keyOf(track)));
     const isDiscovery = (track: ScoredTrack) => !known.has(keyOf(track));
     // A track is credited to the listeners whose taste put it forward, or,
@@ -864,13 +1009,21 @@ export class RecommendationCatalog {
 
   private async buildTaste(userId: string): Promise<TasteProfile> {
     const settings = this.store.getUserScrobbling(userId);
+    const reception = this.reception();
     const added = this.store
       .recentTracks(userId, recentAddLimit)
       // A contribution does not say it is live, so a stream picked from one
       // would be downloaded as a file.
       .filter((track) => !track.live)
+      // A song the room kept skipping when it played says less about the
+      // adder's taste than one it listened to.
       .map((track) =>
-        contributionFromMetadata(track, userId, "huddlefm", addedWeight),
+        contributionFromMetadata(
+          track,
+          userId,
+          "huddlefm",
+          addedWeight * reception.addedShare(track),
+        ),
       );
     // Liking a song is the only way to say "more of this" about something the
     // mix chose rather than something you queued, so it is the one positive

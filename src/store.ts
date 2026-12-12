@@ -209,6 +209,15 @@ export type RoomPlayRecord = {
   playedAt: number;
 };
 
+// How one upload of a song has gone down, in every room: see songReception.
+export type SongReception = {
+  sourceId: string;
+  title: string;
+  artist: string;
+  plays: number;
+  skips: number;
+};
+
 export type SkipRecord = {
   userId: string;
   title: string;
@@ -2132,6 +2141,29 @@ export class Store {
       ...(row.user_id ? { userId: String(row.user_id) } : {}),
       ...(row.source_id ? { sourceId: String(row.source_id) } : {}),
     }));
+  }
+
+  // How each song has gone down since `since`, in any room: how often it
+  // played, a skip included, and how often someone turned it away, which is a
+  // room skip (an early skip by someone other than whoever chose it, or an
+  // autoplay pick taken out of the queue). One row per upload.
+  songReception(since: number): SongReception[] {
+    return this.db
+      .query(
+        `SELECT source_id AS sourceId, MAX(title) AS title,
+          MAX(artist) AS artist, SUM(plays) AS plays, SUM(skips) AS skips
+        FROM (
+          SELECT source_id, title, artist, 1 AS plays, 0 AS skips
+          FROM tracks
+          WHERE status = 'played' AND is_video = 0 AND created_at >= ?
+          UNION ALL
+          SELECT source_id, title, artist, 0, 1
+          FROM room_skips
+          WHERE source_id IS NOT NULL AND skipped_at >= ?
+        )
+        GROUP BY source_id`,
+      )
+      .all(since, since) as SongReception[];
   }
 
   // Songs that failed since `since` in a way that will happen again (gone,
