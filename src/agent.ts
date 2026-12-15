@@ -428,7 +428,7 @@ function isWorkingToolOutcome(output: unknown) {
   );
 }
 
-const AGENT_FAILED_TEXT = "Something went wrong. Try adding through the UI.";
+const AGENT_FAILED_TEXT = "Something went wrong. Try using the player instead.";
 
 /**
  * What to tell the user, and whether it worked. When something changed, the
