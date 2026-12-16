@@ -2133,10 +2133,12 @@ export class Coordinator {
         ? "huddle ended"
         : gaveUp === "channel_blocked"
           ? "HuddleFM was turned off in this channel"
-          : "media connection ended",
+          : gaveUp === "huddle_blocked"
+            ? "HuddleFM was kept out of this huddle"
+            : "media connection ended",
       {
         media: { ...close, autoRejoin: gaveUp ?? "failed" },
-        restorable: gaveUp !== "channel_blocked",
+        restorable: gaveUp !== "channel_blocked" && gaveUp !== "huddle_blocked",
       },
     );
   }
@@ -9915,16 +9917,15 @@ export class Coordinator {
       interaction.state.block_huddle?.enabled?.selected_options?.length,
     );
     const alreadyEnded = this.state === "ended";
-    const saved = await this.end(
-      interaction.userId,
-      "ended by host",
-      owner ? { save: { owner, name } } : {},
-    );
+    const saved = await this.end(interaction.userId, "ended by host", {
+      ...(owner ? { save: { owner, name } } : {}),
+      blockHuddle: block,
+    });
     if (this.state !== "ended") return;
-    // Ended by this dialog, or by something else as it was submitted: either
-    // way it is what the user asked of the huddle, which their right to end
-    // the session, checked when the dialog opened, covers.
-    if (block) this.blockHuddle(interaction.userId);
+    // Ended by something else as this was submitted: keeping HuddleFM out is
+    // still what the user asked of the huddle, which their right to end the
+    // session, checked when the dialog opened, covers.
+    if (block && alreadyEnded) this.blockHuddle(interaction.userId);
     const session = this.communism ? "Our session" : "The session";
     const ended = !owner
       ? `${session} has ended.`
@@ -11320,6 +11321,9 @@ export class Coordinator {
       authorized?: boolean;
       // Whether the recap offers to restore the session.
       restorable?: boolean;
+      // Keeps HuddleFM out of the rest of the huddle, from the moment the
+      // session is ended, before the bot has left it.
+      blockHuddle?: boolean;
     } = {},
   ): Promise<boolean> {
     if (this.state === "ended") return false;
@@ -11346,6 +11350,7 @@ export class Coordinator {
       "Ending session",
     );
     this.state = "ended";
+    if (userId && options.blockHuddle) this.blockHuddle(userId);
     this.playbackScrobbling?.finish();
     this.stopWork();
     void this.closeVideoRequest("The session ended.");

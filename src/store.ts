@@ -30,10 +30,10 @@ export const permissionPresets = {
   ),
 };
 
-/** Music, or watching videos together on a screen share. */
 // A huddle lasts hours at most, so a block this old is of one long over.
 export const huddleBlockMaxAgeMs = 2 * 24 * 60 * 60_000;
 
+/** Music, or watching videos together on a screen share. */
 export const mediaModes = ["music", "video"] as const;
 export type MediaMode = (typeof mediaModes)[number];
 

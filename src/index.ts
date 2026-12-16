@@ -1064,6 +1064,14 @@ async function refusalNotice(
   return { text: joinRefusedMessage(source) };
 }
 
+/** A restore given up on because HuddleFM was kept out of its huddle. */
+class HuddleBlockedError extends Error {
+  override name = "HuddleBlockedError";
+  constructor() {
+    super("HuddleFM was kept out of this huddle");
+  }
+}
+
 /** A join refused because another session has, or is joining, the huddle. */
 class HuddleTakenError extends Error {
   override name = "HuddleTakenError";
@@ -1183,11 +1191,11 @@ async function joinHuddle(
     return { refused: true as const, reason: CHANNEL_BLOCKED_REASON };
   }
   // Kept out of this huddle by whoever ended its session, until it ends.
-  // Only an ended session's huddle is blocked, which is never restored or
-  // rejoined by itself, so those are left to their own checks.
-  const huddleBlock =
-    callId && !isSystemRestore ? store.huddleBlock(callId) : undefined;
+  // Restores and rejoins check this themselves to give up, but one under
+  // way as the session was ended meets it here.
+  const huddleBlock = callId ? store.huddleBlock(callId) : undefined;
   if (huddleBlock) {
+    if (isSystemRestore) throw new HuddleBlockedError();
     const joinSource = source ?? (autoJoined ? "auto_join" : "invite");
     const details = {
       reason: HUDDLE_BLOCKED_REASON,
@@ -1775,6 +1783,11 @@ function huddleRejoiner(sessionId: string): HuddleRejoiner {
           "HuddleFM is turned off in this channel",
           "channel_blocked",
         );
+      if (store.huddleBlock(room.callId))
+        throw new RejoinGiveUp(
+          "HuddleFM was kept out of this huddle",
+          "huddle_blocked",
+        );
       // Tracked as a restore, so shutdown waits for it before it suspends
       // the sessions, this one among them once it has resumed.
       restoring.add(sessionId);
@@ -1861,6 +1874,13 @@ async function restoreSession(boot: SavedSession) {
       "restore_huddle_ended",
       "session.restore_huddle_ended",
       "Expired session because its huddle ended",
+    );
+  // Its End dialog was confirmed while it waited, keeping HuddleFM out.
+  if (store.huddleBlock(room.callId))
+    return abandon(
+      "restore_huddle_blocked",
+      "session.restore_huddle_blocked",
+      "Dropped interrupted session because HuddleFM was kept out of its huddle",
     );
   // Another huddle in the same place: the media is in one that ended.
   if (hostedSession && room.callId !== saved.callId) {

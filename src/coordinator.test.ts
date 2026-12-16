@@ -9935,6 +9935,11 @@ test("ending can keep HuddleFM out of the rest of the huddle", async () => {
   const dialog = JSON.stringify(result.pushedModals.at(-1));
   expect(dialog).toContain("block_huddle");
   expect(dialog).toContain("Keep HuddleFM out of this huddle");
+  // Blocked before the bot leaves, so an invitation as it goes is declined.
+  let blockedAtLeave: unknown;
+  Reflect.set(result.coordinator, "leaveMedia", async () => {
+    blockedAtLeave = store.huddleBlock("call");
+  });
   await result.coordinator.action(
     submission(result.coordinator, "end_session_confirm", "host", {
       save_to: { choice: { selected_option: { value: "none" } } },
@@ -9948,6 +9953,7 @@ test("ending can keep HuddleFM out of the rest of the huddle", async () => {
     channelId: "channel",
     blockedBy: "host",
   });
+  expect(blockedAtLeave).toMatchObject({ blockedBy: "host" });
   expect(JSON.stringify(result.updatedModals.at(-1))).toContain(
     "The session has ended. HuddleFM won’t join this huddle again.",
   );
