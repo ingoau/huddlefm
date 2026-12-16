@@ -9960,6 +9960,33 @@ test("ending can keep HuddleFM out of the rest of the huddle", async () => {
   store.close();
 });
 
+test("ending still finishes when keeping HuddleFM out fails", async () => {
+  const store = new Store(":memory:");
+  const result = sessionSaveSetup(store);
+  await result.coordinator.start();
+  Reflect.set(store, "setHuddleBlock", () => {
+    throw new Error("disk full");
+  });
+  await result.coordinator.action(
+    submission(result.coordinator, "end_session_confirm", "host", {
+      save_to: { choice: { selected_option: { value: "none" } } },
+      block_huddle: {
+        enabled: { selected_options: [{ value: "enabled" }] },
+      },
+    }),
+  );
+  expect(Reflect.get(result.coordinator, "state")).toBe("ended");
+  expect(result.audit).toContainEqual([
+    "session.ended",
+    "host",
+    expect.anything(),
+  ]);
+  expect(JSON.stringify(result.updatedModals.at(-1))).toContain(
+    "HuddleFM couldn’t be kept out of this huddle.",
+  );
+  store.close();
+});
+
 test("ending without the box ticked leaves the huddle open", async () => {
   const store = new Store(":memory:");
   const result = sessionSaveSetup(store);
