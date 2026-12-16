@@ -21,6 +21,9 @@ export type JoinRefusedReason =
 /** The button that turns HuddleFM back on in a channel it was refused in. */
 export const allowChannelAction = "allow_channel";
 
+/** The button that lets HuddleFM back into a huddle it was kept out of. */
+export const allowHuddleAction = "allow_huddle";
+
 export function joinRefusedMessage(
   source: JoinSource,
   reason: JoinRefusedReason = USER_IN_ANOTHER_HUDDLE_REASON,
@@ -65,6 +68,38 @@ export function channelBlockedNotice(
           text: { type: "plain_text", text: "Allow HuddleFM here" },
           style: "primary",
           value: channelId,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * What to tell someone HuddleFM was refused to in a huddle it was kept out
+ * of: with a button to let it back in for whoever may.
+ */
+export function huddleBlockedNotice(
+  source: JoinSource,
+  callId: string,
+  canAllow: boolean,
+) {
+  const text = joinRefusedMessage(source, HUDDLE_BLOCKED_REASON);
+  if (!canAllow) return { text };
+  return {
+    text,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: `${text} You can remove the block.`,
+        },
+        accessory: {
+          type: "button",
+          action_id: allowHuddleAction,
+          text: { type: "plain_text", text: "Remove block" },
+          style: "primary",
+          value: callId,
         },
       },
     ],

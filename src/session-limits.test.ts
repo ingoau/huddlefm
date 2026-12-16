@@ -9,7 +9,9 @@ import {
   RecentHuddleLeaves,
   USER_IN_ANOTHER_HUDDLE_REASON,
   allowChannelAction,
+  allowHuddleAction,
   channelBlockedNotice,
+  huddleBlockedNotice,
   findUserHuddleConflict,
   HUDDLE_BLOCKED_REASON,
   joinRefusedMessage,
@@ -536,6 +538,18 @@ test("recordJoinRefused writes to the audit log, PostHog analytics, and logger",
   });
 
   rmSync(directory, { recursive: true });
+});
+
+test("a refusal in a blocked huddle offers to remove the block only to whoever may", () => {
+  expect(huddleBlockedNotice("invite", "R1", false)).toEqual({
+    text: joinRefusedMessage("invite", HUDDLE_BLOCKED_REASON),
+  });
+  const allowed = JSON.stringify(
+    huddleBlockedNotice("mention", "R1", true).blocks,
+  );
+  expect(allowed).toContain(`"action_id":"${allowHuddleAction}"`);
+  expect(allowed).toContain('"value":"R1"');
+  expect(allowed).toContain("Remove block");
 });
 
 test("a refusal in a blocked channel offers to allow it only to whoever may", () => {

@@ -9889,7 +9889,7 @@ export class Coordinator {
           toggle("enabled", "Keep HuddleFM out of this huddle", false),
           {
             optional: true,
-            hint: "Nobody can bring HuddleFM back into this huddle until it ends. Your next huddle here can have it again.",
+            hint: "Until this huddle ends, only channel managers can bring HuddleFM back. Your next huddle here can have it again.",
           },
         ),
       ],

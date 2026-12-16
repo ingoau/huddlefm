@@ -60,6 +60,7 @@ import {
   RecentHuddleLeaves,
   USER_IN_ANOTHER_HUDDLE_REASON,
   channelBlockedNotice,
+  huddleBlockedNotice,
   findUserHuddleConflict,
   joinRefusedMessage,
   recordJoinRefused,
@@ -1048,19 +1049,36 @@ async function blockedNotice(
 }
 
 /**
+ * What to tell someone refused in a huddle HuddleFM was kept out of, with
+ * the button to let it back in when they may: whoever may turn it off and
+ * on in the channel.
+ */
+async function huddleBlockNotice(
+  source: JoinSource,
+  channelId: string,
+  callId: string,
+  userId: string,
+) {
+  const roles = await channelAccess.roles(channelId, userId);
+  return huddleBlockedNotice(source, callId, roles.block);
+}
+
+/**
  * What to tell someone refused a session: the text, and blocks with it for a
- * channel HuddleFM is turned off in.
+ * channel HuddleFM is turned off in or a huddle it was kept out of.
  */
 async function refusalNotice(
   source: JoinSource,
-  result: { reason?: string },
+  result: { reason?: string; callId?: string },
   channelId: string,
   userId: string,
 ): Promise<{ text: string; blocks?: unknown[] }> {
   if (result.reason === CHANNEL_BLOCKED_REASON)
     return blockedNotice(source, channelId, userId);
   if (result.reason === HUDDLE_BLOCKED_REASON)
-    return { text: joinRefusedMessage(source, HUDDLE_BLOCKED_REASON) };
+    return result.callId
+      ? huddleBlockNotice(source, channelId, result.callId, userId)
+      : { text: joinRefusedMessage(source, HUDDLE_BLOCKED_REASON) };
   return { text: joinRefusedMessage(source) };
 }
 
@@ -1220,8 +1238,18 @@ async function joinHuddle(
               "Could not decline a huddle invitation",
             ),
           );
+      const notice = await huddleBlockNotice(
+        "invite",
+        channelId,
+        callId!,
+        actorUserId,
+      );
       await slackApp
-        .dm(actorUserId, joinRefusedMessage("invite", HUDDLE_BLOCKED_REASON))
+        .dm(
+          actorUserId,
+          notice.text,
+          notice.blocks ? { blocks: notice.blocks } : {},
+        )
         .catch((error) =>
           log.warn(
             {
@@ -1234,7 +1262,7 @@ async function joinHuddle(
           ),
         );
     }
-    return { refused: true as const, reason: HUDDLE_BLOCKED_REASON };
+    return { refused: true as const, reason: HUDDLE_BLOCKED_REASON, callId };
   }
   if (huddleTaken(channelId, callId))
     throw new HuddleTakenError(
