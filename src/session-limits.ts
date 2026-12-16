@@ -84,7 +84,10 @@ export function huddleBlockedNotice(
   canAllow: boolean,
 ) {
   const text = joinRefusedMessage(source, HUDDLE_BLOCKED_REASON);
-  if (!canAllow) return { text };
+  if (!canAllow)
+    return {
+      text: `${text} Channel managers and workspace admins can remove the block.`,
+    };
   return {
     text,
     blocks: [

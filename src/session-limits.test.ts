@@ -542,7 +542,7 @@ test("recordJoinRefused writes to the audit log, PostHog analytics, and logger",
 
 test("a refusal in a blocked huddle offers to remove the block only to whoever may", () => {
   expect(huddleBlockedNotice("invite", "R1", false)).toEqual({
-    text: joinRefusedMessage("invite", HUDDLE_BLOCKED_REASON),
+    text: `${joinRefusedMessage("invite", HUDDLE_BLOCKED_REASON)} Channel managers and workspace admins can remove the block.`,
   });
   const allowed = JSON.stringify(
     huddleBlockedNotice("mention", "R1", true).blocks,

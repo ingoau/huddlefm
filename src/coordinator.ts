@@ -9922,10 +9922,6 @@ export class Coordinator {
       blockHuddle: block,
     });
     if (this.state !== "ended") return;
-    // Ended by something else as this was submitted: keeping HuddleFM out is
-    // still what the user asked of the huddle, which their right to end the
-    // session, checked when the dialog opened, covers.
-    if (block && alreadyEnded) this.blockHuddle(interaction.userId);
     const session = this.communism ? "Our session" : "The session";
     const ended = !owner
       ? `${session} has ended.`
@@ -9934,9 +9930,13 @@ export class Coordinator {
         : alreadyEnded
           ? `${session} had already ended, so it was not saved.`
           : `${session} has ended, but it could not be saved.`;
-    const text = block
-      ? `${ended} HuddleFM won’t join this huddle again.`
-      : ended;
+    // Ended by something else as this was submitted, it keeps nobody out:
+    // another session may have the huddle by now.
+    const text = !block
+      ? ended
+      : alreadyEnded
+        ? `${session} had already ended, so ${owner ? "it was not saved and " : ""}HuddleFM wasn’t kept out of this huddle.`
+        : `${ended} HuddleFM won’t join this huddle again.`;
     // Settings stays open under the dialog; say why its controls are gone.
     if (interaction.previousViewId)
       await this.slack

@@ -1085,7 +1085,7 @@ async function refusalNotice(
 /** A restore given up on because HuddleFM was kept out of its huddle. */
 class HuddleBlockedError extends Error {
   override name = "HuddleBlockedError";
-  constructor() {
+  constructor(readonly block?: { blockedBy: string }) {
     super("HuddleFM was kept out of this huddle");
   }
 }
@@ -1210,10 +1210,9 @@ async function joinHuddle(
   }
   // Kept out of this huddle by whoever ended its session, until it ends.
   // Restores and rejoins check this themselves to give up, but one under
-  // way as the session was ended meets it here.
-  const huddleBlock = callId ? store.huddleBlock(callId) : undefined;
-  if (huddleBlock) {
-    if (isSystemRestore) throw new HuddleBlockedError();
+  // way as the session was ended meets it here. Checked again as the join
+  // is reserved, since a user's join can wait on another huddle first.
+  const refuseBlocked = async (huddleBlock: { blockedBy: string }) => {
     const joinSource = source ?? (autoJoined ? "auto_join" : "invite");
     const details = {
       reason: HUDDLE_BLOCKED_REASON,
@@ -1263,6 +1262,11 @@ async function joinHuddle(
         );
     }
     return { refused: true as const, reason: HUDDLE_BLOCKED_REASON, callId };
+  };
+  const huddleBlock = callId ? store.huddleBlock(callId) : undefined;
+  if (huddleBlock) {
+    if (isSystemRestore) throw new HuddleBlockedError();
+    return refuseBlocked(huddleBlock);
   }
   if (huddleTaken(channelId, callId))
     throw new HuddleTakenError(
@@ -1274,6 +1278,8 @@ async function joinHuddle(
       throw new HuddleTakenError(
         "HuddleFM is already joining or active in this huddle",
       );
+    const block = callId ? store.huddleBlock(callId) : undefined;
+    if (block) throw new HuddleBlockedError(block);
     joiningChannels.add(channelId);
     if (callId) joiningCalls.add(callId);
     const entry: InFlightJoin = {
@@ -1306,7 +1312,11 @@ async function joinHuddle(
         (Boolean(result?.overtaken) ||
           recentLeaves.has(conflict.callId, actorUserId)),
       reserve: reserveJoin,
+    }).catch((error) => {
+      if (!(error instanceof HuddleBlockedError && error.block)) throw error;
+      return { ok: "blocked" as const, block: error.block };
     });
+    if (reservation.ok === "blocked") return refuseBlocked(reservation.block);
     if (!reservation.ok) {
       if (shuttingDown) throw new Error("HuddleFM is shutting down");
       if (huddleTaken(channelId, callId))
@@ -2211,17 +2221,20 @@ async function endedBeforeConfirming(interaction: Interaction) {
   )
     return;
   const choice = interaction.state.save_to?.choice?.selected_option?.value;
-  const blocked = blockEndedHuddle(interaction);
   const ended =
     choice && choice !== "none"
       ? "The session had already ended, so it was not saved."
       : "The session has already ended.";
+  // Nor kept out of its huddle, which another session may have by now.
+  const block = Boolean(
+    interaction.state.block_huddle?.enabled?.selected_options?.length,
+  );
   await slackApp
     .updateModal(
       interaction.previousViewId,
       undefined,
       settingsMessageView(
-        blocked ? `${ended} HuddleFM won’t join this huddle again.` : ended,
+        block ? `${ended} HuddleFM wasn’t kept out of this huddle.` : ended,
       ),
     )
     .catch((error) =>
@@ -2234,33 +2247,6 @@ async function endedBeforeConfirming(interaction: Interaction) {
         "Could not update Settings for a session that already ended",
       ),
     );
-}
-
-// Keeping HuddleFM out of the huddle still stands once the session is gone:
-// the user could end it when the dialog opened, which is what that takes.
-// Not while another session has the huddle, which started since and is not
-// the one they meant to end.
-function blockEndedHuddle(interaction: Interaction) {
-  if (!interaction.state.block_huddle?.enabled?.selected_options?.length)
-    return false;
-  let sessionId: unknown;
-  try {
-    sessionId = JSON.parse(interaction.metadata || "{}")?.sessionId;
-  } catch {
-    return false;
-  }
-  if (typeof sessionId !== "string") return false;
-  const huddle = store.sessionHuddle(sessionId);
-  if (!huddle) return false;
-  const { callId, channelId } = huddle;
-  if (runtimeForCall(callId) || joiningCalls.has(callId)) return false;
-  store.setHuddleBlock(callId, { channelId, userId: interaction.userId });
-  audit.record("huddle.blocked", interaction.userId, {
-    sessionId,
-    channelId,
-    callId,
-  });
-  return true;
 }
 
 // A scrobbling prompt stays up after its session ends, with nothing left to

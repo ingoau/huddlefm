@@ -2818,18 +2818,6 @@ export class Store {
     })();
   }
 
-  /** The huddle call a session was in, and its channel, ended or not. */
-  sessionHuddle(
-    sessionId: string,
-  ): { callId: string; channelId: string } | undefined {
-    const row = this.db
-      .query(
-        "SELECT call_id, COALESCE(source_channel_id, channel_id) AS channel_id FROM sessions WHERE id = ?",
-      )
-      .get(sessionId) as { call_id: string; channel_id: string } | null;
-    return row ? { callId: row.call_id, channelId: row.channel_id } : undefined;
-  }
-
   setPermission(sessionId: string, capability: string, allowed: boolean) {
     this.db
       .query(

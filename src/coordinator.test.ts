@@ -9978,6 +9978,25 @@ test("ending without the box ticked leaves the huddle open", async () => {
   store.close();
 });
 
+test("an end dialog confirmed after the session ended keeps nobody out", async () => {
+  const store = new Store(":memory:");
+  const result = sessionSaveSetup(store);
+  await result.coordinator.start();
+  await result.coordinator.endFromSlack();
+  await result.coordinator.action(
+    submission(result.coordinator, "end_session_confirm", "host", {
+      block_huddle: {
+        enabled: { selected_options: [{ value: "enabled" }] },
+      },
+    }),
+  );
+  expect(store.huddleBlock("call")).toBeUndefined();
+  expect(JSON.stringify(result.updatedModals.at(-1))).toContain(
+    "The session had already ended, so HuddleFM wasn’t kept out of this huddle.",
+  );
+  store.close();
+});
+
 test("a denied end keeps the huddle open", async () => {
   const store = new Store(":memory:");
   const result = sessionSaveSetup(store);
