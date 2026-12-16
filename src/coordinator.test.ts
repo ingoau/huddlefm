@@ -10823,6 +10823,10 @@ test("client mods can keep HuddleFM out of the rest of the huddle as they end", 
     command: { type: "end", save: "none", block: true },
   });
   expect(Reflect.get(result.coordinator, "state")).toBe("ended");
+  // with nothing saved, a notice still says what the box did
+  expect(JSON.stringify(result.ephemeralCalls)).toContain(
+    "HuddleFM won’t join this huddle again.",
+  );
   expect(store.huddleBlock("call")).toMatchObject({
     channelId: "channel",
     blockedBy: "host",

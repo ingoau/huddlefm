@@ -1675,7 +1675,7 @@ function Settings(props: {
 /**
  * Ending, as End session's dialog in Slack asks it: whether to save the
  * queue and settings for a later session, to this channel or the user's
- * account.
+ * account, and whether to keep HuddleFM out of the rest of this huddle.
  */
 function EndSession(props: { platform: Platform; back: () => void }) {
   const { platform } = props;

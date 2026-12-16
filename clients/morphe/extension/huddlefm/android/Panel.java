@@ -1647,11 +1647,18 @@ final class Panel {
     String[] choices = {"Don't save", "Save to this channel", "Save to my account"};
     String[] saves = {"none", "channel", "user"};
     // under the choices, drawn in the dialog's dark theme, not the huddle's
-    CheckBox block = new CheckBox(new android.view.ContextThemeWrapper(activity, android.R.style.Theme_DeviceDefault));
+    Context dark = new android.view.ContextThemeWrapper(activity, android.R.style.Theme_DeviceDefault);
+    CheckBox block = new CheckBox(dark);
     block.setText("Keep HuddleFM out of this huddle");
+    TextView hint = new TextView(dark);
+    hint.setText("Until this huddle ends, only channel managers can bring HuddleFM back. Your next huddle here can have it again.");
+    hint.setTextSize(13);
+    hint.setAlpha(0.7f);
+    hint.setPadding(dp(32), 0, 0, 0);
     LinearLayout wrap = Ui.column(activity);
     wrap.setPadding(dp(20), dp(8), dp(20), 0);
     wrap.addView(block);
+    wrap.addView(hint);
     new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
         .setTitle("End session?")
         .setItems(choices, (d, which) -> {

@@ -9958,7 +9958,7 @@ export class Coordinator {
             "Could not update Settings after ending the session",
           ),
         );
-    else if (owner) await this.notice(interaction.userId, text);
+    else if (owner || block) await this.notice(interaction.userId, text);
   }
 
   // Keeps HuddleFM out of this huddle until it ends: invitations to it are

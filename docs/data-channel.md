@@ -211,7 +211,7 @@ Does what one of the player's buttons or dialogs does, as the sender: the bot ru
 | `start_communism` |                                                                                               | Settings' Start communism mode, for whoever may change host settings |
 | `play_something`  |                                                                                               | Play something, in music mode                                        |
 | `keep`            | `trackId`, an autoplay pick                                                                   | queue's Add to queue                                                 |
-| `end`             | `save` (`none`, `channel` or `user`), maybe `name`, and `block`                               | End session's dialog, saving the session if asked                    |
+| `end`             | `save` (`none`, `channel` or `user`), maybe `name` and `block: true`                          | End session's dialog, saving the session if asked                    |
 | `saves`           |                                                                                               | Load saved session's list                                            |
 | `load`            | `saveId`, and `forget: true` to delete it after                                               | Load saved session                                                   |
 | `lyrics`          | `trackId`, the song playing                                                                   | the video card's lyrics                                              |
