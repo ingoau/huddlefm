@@ -56,6 +56,7 @@ import {
 import { ScrobbleDispatcher } from "./scrobbling.ts";
 import {
   CHANNEL_BLOCKED_REASON,
+  HUDDLE_BLOCKED_REASON,
   RecentHuddleLeaves,
   USER_IN_ANOTHER_HUDDLE_REASON,
   channelBlockedNotice,
@@ -1058,6 +1059,8 @@ async function refusalNotice(
 ): Promise<{ text: string; blocks?: unknown[] }> {
   if (result.reason === CHANNEL_BLOCKED_REASON)
     return blockedNotice(source, channelId, userId);
+  if (result.reason === HUDDLE_BLOCKED_REASON)
+    return { text: joinRefusedMessage(source, HUDDLE_BLOCKED_REASON) };
   return { text: joinRefusedMessage(source) };
 }
 
@@ -1178,6 +1181,52 @@ async function joinHuddle(
         );
     }
     return { refused: true as const, reason: CHANNEL_BLOCKED_REASON };
+  }
+  // Kept out of this huddle by whoever ended its session, until it ends.
+  // Only an ended session's huddle is blocked, which is never restored or
+  // rejoined by itself, so those are left to their own checks.
+  const huddleBlock =
+    callId && !isSystemRestore ? store.huddleBlock(callId) : undefined;
+  if (huddleBlock) {
+    const joinSource = source ?? (autoJoined ? "auto_join" : "invite");
+    const details = {
+      reason: HUDDLE_BLOCKED_REASON,
+      source: joinSource,
+      channelId,
+      callId,
+      blockedBy: huddleBlock.blockedBy,
+      ...(restored ? { restoredSessionId: restored.id } : {}),
+    };
+    audit.record("huddle.join_refused", actorUserId, details);
+    log.info(
+      { event: "huddle_join_refused", userId: actorUserId, ...details },
+      "Refused huddle join because HuddleFM was kept out of the huddle",
+    );
+    if (joinSource === "invite") {
+      if (!huddleTaken(channelId, callId))
+        await slackHuddle
+          .decline(channelId, callId!)
+          .catch((error) =>
+            log.warn(
+              { event: "invite_decline_failed", channelId, err: error },
+              "Could not decline a huddle invitation",
+            ),
+          );
+      await slackApp
+        .dm(actorUserId, joinRefusedMessage("invite", HUDDLE_BLOCKED_REASON))
+        .catch((error) =>
+          log.warn(
+            {
+              event: "join_refused_dm_failed",
+              channelId,
+              userId: actorUserId,
+              err: error,
+            },
+            "Could not DM user about refused huddle invitation",
+          ),
+        );
+    }
+    return { refused: true as const, reason: HUDDLE_BLOCKED_REASON };
   }
   if (huddleTaken(channelId, callId))
     throw new HuddleTakenError(
@@ -2114,14 +2163,17 @@ async function endedBeforeConfirming(interaction: Interaction) {
   )
     return;
   const choice = interaction.state.save_to?.choice?.selected_option?.value;
+  const blocked = blockEndedHuddle(interaction);
+  const ended =
+    choice && choice !== "none"
+      ? "The session had already ended, so it was not saved."
+      : "The session has already ended.";
   await slackApp
     .updateModal(
       interaction.previousViewId,
       undefined,
       settingsMessageView(
-        choice && choice !== "none"
-          ? "The session had already ended, so it was not saved."
-          : "The session has already ended.",
+        blocked ? `${ended} HuddleFM won’t join this huddle again.` : ended,
       ),
     )
     .catch((error) =>
@@ -2134,6 +2186,33 @@ async function endedBeforeConfirming(interaction: Interaction) {
         "Could not update Settings for a session that already ended",
       ),
     );
+}
+
+// Keeping HuddleFM out of the huddle still stands once the session is gone:
+// the user could end it when the dialog opened, which is what that takes.
+// Not while another session has the huddle, which started since and is not
+// the one they meant to end.
+function blockEndedHuddle(interaction: Interaction) {
+  if (!interaction.state.block_huddle?.enabled?.selected_options?.length)
+    return false;
+  let sessionId: unknown;
+  try {
+    sessionId = JSON.parse(interaction.metadata || "{}")?.sessionId;
+  } catch {
+    return false;
+  }
+  if (typeof sessionId !== "string") return false;
+  const huddle = store.sessionHuddle(sessionId);
+  if (!huddle) return false;
+  const { callId, channelId } = huddle;
+  if (runtimeForCall(callId) || joiningCalls.has(callId)) return false;
+  store.setHuddleBlock(callId, { channelId, userId: interaction.userId });
+  audit.record("huddle.blocked", interaction.userId, {
+    sessionId,
+    channelId,
+    callId,
+  });
+  return true;
 }
 
 // A scrobbling prompt stays up after its session ends, with nothing left to
@@ -2510,7 +2589,11 @@ async function autoJoinHuddle(
   });
   // Turned off while this looked at the huddle: nobody asked for the bot,
   // so nobody is told.
-  if ("refused" in result && result.reason !== CHANNEL_BLOCKED_REASON) {
+  if (
+    "refused" in result &&
+    result.reason !== CHANNEL_BLOCKED_REASON &&
+    result.reason !== HUDDLE_BLOCKED_REASON
+  ) {
     const notice = await refusalNotice(
       "auto_join",
       result,
@@ -3167,6 +3250,9 @@ await slackHuddle.start((event) => {
         );
     return;
   }
+  // The huddle is over, and with it any block on it.
+  if (event.type === "HuddleEnded")
+    store.setHuddleBlock(event.callId, undefined);
   const runtime = runtimeForCall(event.callId);
   if (!runtime?.coordinator) return;
   if (

@@ -11,6 +11,7 @@ import {
   allowChannelAction,
   channelBlockedNotice,
   findUserHuddleConflict,
+  HUDDLE_BLOCKED_REASON,
   joinRefusedMessage,
   recordJoinRefused,
   reserveUserHuddleJoin,
@@ -395,6 +396,13 @@ test("joinRefusedMessage tailors copy for auto-join and manual restore", () => {
   expect(joinRefusedMessage("invite")).toContain("starting another session");
   expect(joinRefusedMessage("mention")).toBe(joinRefusedMessage("invite"));
   expect(joinRefusedMessage("local_api")).toBe(joinRefusedMessage("invite"));
+});
+
+test("joinRefusedMessage explains a huddle HuddleFM was kept out of", () => {
+  for (const source of ["invite", "mention", "manual_restore"] as const)
+    expect(joinRefusedMessage(source, HUDDLE_BLOCKED_REASON)).toContain(
+      "kept out of the rest of this huddle",
+    );
 });
 
 test("recordJoinRefused writes to the audit log, PostHog analytics, and logger", async () => {

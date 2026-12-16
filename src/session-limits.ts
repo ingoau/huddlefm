@@ -10,8 +10,13 @@ export const defaultRecentLeaveWindowMs = 10_000;
 
 export const CHANNEL_BLOCKED_REASON = "channel_blocked" as const;
 
+/** Whoever ended the huddle's session kept HuddleFM out of it until it ends. */
+export const HUDDLE_BLOCKED_REASON = "huddle_blocked" as const;
+
 export type JoinRefusedReason =
-  typeof USER_IN_ANOTHER_HUDDLE_REASON | typeof CHANNEL_BLOCKED_REASON;
+  | typeof USER_IN_ANOTHER_HUDDLE_REASON
+  | typeof CHANNEL_BLOCKED_REASON
+  | typeof HUDDLE_BLOCKED_REASON;
 
 /** The button that turns HuddleFM back on in a channel it was refused in. */
 export const allowChannelAction = "allow_channel";
@@ -25,6 +30,8 @@ export function joinRefusedMessage(
     const where = channelId ? `<#${channelId}>` : "this channel";
     return `HuddleFM is turned off in ${where}, so I can’t start a session there.`;
   }
+  if (reason === HUDDLE_BLOCKED_REASON)
+    return "HuddleFM was kept out of the rest of this huddle when its session ended, so I can’t join it again. I can join the next huddle here.";
   if (source === "auto_join")
     return "I didn’t auto-join this huddle because you’re already in another huddle with HuddleFM.";
   if (source === "manual_restore")

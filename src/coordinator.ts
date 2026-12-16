@@ -9881,6 +9881,15 @@ export class Coordinator {
             hint: "Saving under a name you have used before replaces that save.",
           },
         ),
+        input(
+          "block_huddle",
+          "Rest of this huddle",
+          toggle("enabled", "Keep HuddleFM out of this huddle", false),
+          {
+            optional: true,
+            hint: "Nobody can bring HuddleFM back into this huddle until it ends. Your next huddle here can have it again.",
+          },
+        ),
       ],
     });
   }
@@ -9902,6 +9911,9 @@ export class Coordinator {
         : choice === "user"
           ? { type: "user", id: interaction.userId }
           : undefined;
+    const block = Boolean(
+      interaction.state.block_huddle?.enabled?.selected_options?.length,
+    );
     const alreadyEnded = this.state === "ended";
     const saved = await this.end(
       interaction.userId,
@@ -9909,14 +9921,21 @@ export class Coordinator {
       owner ? { save: { owner, name } } : {},
     );
     if (this.state !== "ended") return;
+    // Ended by this dialog, or by something else as it was submitted: either
+    // way it is what the user asked of the huddle, which their right to end
+    // the session, checked when the dialog opened, covers.
+    if (block) this.blockHuddle(interaction.userId);
     const session = this.communism ? "Our session" : "The session";
-    const text = !owner
+    const ended = !owner
       ? `${session} has ended.`
       : saved
         ? `${session} has ended and was saved as “${escape(name)}”.`
         : alreadyEnded
           ? `${session} had already ended, so it was not saved.`
           : `${session} has ended, but it could not be saved.`;
+    const text = block
+      ? `${ended} HuddleFM won’t join this huddle again.`
+      : ended;
     // Settings stays open under the dialog; say why its controls are gone.
     if (interaction.previousViewId)
       await this.slack
@@ -9932,6 +9951,23 @@ export class Coordinator {
           ),
         );
     else if (owner) await this.notice(interaction.userId, text);
+  }
+
+  // Keeps HuddleFM out of this huddle until it ends: invitations to it are
+  // declined, and mentions and restores in it are refused.
+  private blockHuddle(userId: string) {
+    const callId = this.room.huddleCallId;
+    const channelId = this.roomId;
+    this.store.setHuddleBlock(callId, { channelId, userId });
+    this.audit.record("huddle.blocked", userId, {
+      sessionId: this.id,
+      channelId,
+      callId,
+    });
+    this.log.info(
+      { event: "huddle_blocked", userId, callId },
+      "Kept HuddleFM out of the rest of the huddle",
+    );
   }
 
   // The idle player's other button: pick a saved session, from this channel
