@@ -3977,7 +3977,8 @@ export class Coordinator {
     );
   }
 
-  // End session's dialog, submitted: maybe saving the session first. Its
+  // End session's dialog, submitted: maybe saving the session first, and
+  // keeping HuddleFM out of the rest of the huddle if asked. Its
   // notice of how that went is posted as usual, since the session it would
   // answer over is over.
   private async pluginEnd(userId: string, command: PluginCommand) {
@@ -3996,6 +3997,12 @@ export class Coordinator {
         save_name: {
           value: {
             value: typeof command.name === "string" ? command.name : "",
+          },
+        },
+        block_huddle: {
+          enabled: {
+            selected_options:
+              command.block === true ? [{ value: "enabled" }] : [],
           },
         },
       },

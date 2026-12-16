@@ -10813,6 +10813,42 @@ test("client mods seek, move and end with a save as the player's dialogs do", as
   });
 });
 
+test("client mods can keep HuddleFM out of the rest of the huddle as they end", async () => {
+  const store = new Store(":memory:");
+  const result = await pluginSetup({ store });
+  await result.send("host", { type: "sync" });
+  await result.send("host", {
+    type: "command",
+    id: "r1",
+    command: { type: "end", save: "none", block: true },
+  });
+  expect(Reflect.get(result.coordinator, "state")).toBe("ended");
+  expect(store.huddleBlock("call")).toMatchObject({
+    channelId: "channel",
+    blockedBy: "host",
+  });
+  expect(result.audit).toContainEqual([
+    "huddle.blocked",
+    "host",
+    expect.objectContaining({ via: "data_channel" }),
+  ]);
+  store.close();
+});
+
+test("client mods ending without block leave the huddle open", async () => {
+  const store = new Store(":memory:");
+  const result = await pluginSetup({ store });
+  await result.send("host", { type: "sync" });
+  await result.send("host", {
+    type: "command",
+    id: "r1",
+    command: { type: "end", save: "none", block: "yes" },
+  });
+  expect(Reflect.get(result.coordinator, "state")).toBe("ended");
+  expect(store.huddleBlock("call")).toBeUndefined();
+  store.close();
+});
+
 test("client mods add a pasted link as Add songs' search has it", async () => {
   const result = await pluginSetup();
   await result.send("host", {
