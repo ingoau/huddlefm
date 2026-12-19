@@ -246,7 +246,11 @@ export class SlackAppAdapter {
     this.stopping = false;
     this.starting = true;
     try {
-      await retryTransient("slack_app_connect", () => this.connect(), retry);
+      await retryTransient(
+        "slack_app_connect",
+        () => this.connectUnlessStopped(),
+        retry,
+      );
     } finally {
       this.starting = false;
     }
@@ -575,6 +579,11 @@ export class SlackAppAdapter {
     return members;
   }
 
+  private async connectUnlessStopped() {
+    if (this.stopping) throw new Error("Stopped before connecting");
+    await this.connect();
+  }
+
   private async connect() {
     const startedAt = Date.now();
     log.info(
@@ -597,10 +606,11 @@ export class SlackAppAdapter {
     try {
       result = (await response.json()) as typeof result;
     } catch (error) {
-      throw new TransientNetworkError(
-        `apps.connections.open answered HTTP ${response.status} without JSON`,
-        { cause: error },
-      );
+      // A page in place of Slack's answer is something on the way, such as a
+      // captive portal, unless the request itself was wrong.
+      const message = `apps.connections.open answered HTTP ${response.status} without JSON`;
+      if (response.status >= 400) throw new Error(message, { cause: error });
+      throw new TransientNetworkError(message, { cause: error });
     }
     if (!result.ok || !result.url)
       throw new Error(

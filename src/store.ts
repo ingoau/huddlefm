@@ -1721,6 +1721,19 @@ export class Store {
     })();
   }
 
+  /**
+   * Moves a suspended session's deadline later, never earlier, so a deadline
+   * the app moved on while it waited for Slack survives another restart.
+   */
+  extendResumeDeadline(sessionId: string, resumeUntil: number) {
+    this.db
+      .query(
+        `UPDATE sessions SET resume_until = ?
+        WHERE id = ? AND status != 'ended' AND resume_until < ?`,
+      )
+      .run(resumeUntil, sessionId, resumeUntil);
+  }
+
   expireSession(sessionId: string) {
     this.db.transaction(() => {
       this.db

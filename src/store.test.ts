@@ -498,6 +498,13 @@ test("marks only sessions that saved no deadline as interrupted", () => {
   const [saved] = store.resumableSessions(1, 30 * 60_000).sessions;
   expect(saved?.resumeUntil).toBe(180_000);
   expect(saved).not.toHaveProperty("interrupted");
+  // A deadline moved on while waiting for Slack outlasts another restart,
+  // and is never moved back.
+  store.extendResumeDeadline("session", 600_000);
+  store.extendResumeDeadline("session", 300_000);
+  expect(store.resumableSessions(500_000, 30 * 60_000).sessions).toEqual([
+    expect.objectContaining({ id: "session", resumeUntil: 600_000 }),
+  ]);
   store.close();
 });
 

@@ -1364,3 +1364,20 @@ test("starts through a first socket that closes before hello, connecting again o
     close();
   }
 }, 20_000);
+
+test("fails at once when the workspace URL answers with a page that is not Slack", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    return new Response("<html>Not found</html>", { status: 404 });
+  }) as unknown as typeof fetch;
+  try {
+    await expect(
+      verifySlackIdentity(identity, { sleep: async () => {} }),
+    ).rejects.toThrow("auth.test answered HTTP 404 without JSON");
+    expect(requests).toBe(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

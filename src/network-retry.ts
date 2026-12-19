@@ -33,8 +33,11 @@ const transientCodes = new Set([
   "UND_ERR_CONNECT_TIMEOUT",
   "UND_ERR_SOCKET",
   "UND_ERR_HEADERS_TIMEOUT",
-  // Axios, which YouTube Music's client uses.
+  // Axios, which YouTube Music's client uses: no answer, or a server error.
   "ERR_NETWORK",
+  "ERR_BAD_RESPONSE",
+  // A clock still behind after a power cut, until it syncs.
+  "CERT_NOT_YET_VALID",
 ]);
 
 /**

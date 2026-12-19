@@ -184,10 +184,11 @@ export async function authTest(
   try {
     result = (await response.json()) as typeof result;
   } catch (error) {
-    throw new TransientNetworkError(
-      `auth.test answered HTTP ${response.status} without JSON`,
-      { cause: error },
-    );
+    // A page in place of Slack's answer is something on the way, such as a
+    // captive portal, unless the request itself was wrong.
+    const message = `auth.test answered HTTP ${response.status} without JSON`;
+    if (response.status >= 400) throw new Error(message, { cause: error });
+    throw new TransientNetworkError(message, { cause: error });
   }
   return { ...result, status: response.status };
 }
@@ -371,7 +372,11 @@ export class SlackHuddleAdapter {
     this.onEvent = onEvent;
     this.starting = true;
     try {
-      await retryTransient("slack_huddle_connect", () => this.connect(), retry);
+      await retryTransient(
+        "slack_huddle_connect",
+        () => this.connectUnlessStopped(),
+        retry,
+      );
     } finally {
       this.starting = false;
     }
@@ -384,6 +389,11 @@ export class SlackHuddleAdapter {
     clearTimeout(this.reconnectTimer);
     this.socket?.close();
     log.info({ event: "stopped" }, "Slack huddle connection stopped");
+  }
+
+  private async connectUnlessStopped() {
+    if (this.stopping) throw new Error("Stopped before connecting");
+    await this.connect();
   }
 
   private async connect() {
