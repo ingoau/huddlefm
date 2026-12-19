@@ -9,8 +9,14 @@ import {
 const keepAliveMs = 500;
 /** Seconds between keyframes, so a new viewer gets a picture quickly. */
 const keyframeSeconds = 2;
-/** Keyframe requests this soon after a keyframe wait out the rest. */
-const minKeyframeGapMs = 500;
+/**
+ * Restarting the encoder is the only way to answer a keyframe request, and
+ * each restart costs a new ffmpeg and x264 setup. Viewers ask often (each
+ * join, each lost packet), so restarts are kept this far apart, and a request
+ * the scheduled keyframe will answer within a second is left to it.
+ */
+const minRestartGapMs = keyframeSeconds * 1_000;
+const scheduledKeyframeSoonMs = 1_000;
 
 /** The raw frames a feed hands its encoder. */
 export type FeedInput = {
@@ -127,6 +133,7 @@ export class VideoFeed {
   // turns on one stream share it.
   private readonly epoch: number;
   private keyframeAt = 0;
+  private restartAt = -Infinity;
   private awaitingKeyframe = false;
   private keyframeTimer?: ReturnType<typeof setTimeout>;
   private sent: Buffer | undefined;
@@ -218,11 +225,15 @@ export class VideoFeed {
    */
   requestKeyframe() {
     if (!this.encoder || this.awaitingKeyframe || this.keyframeTimer) return;
-    const wait = this.keyframeAt + minKeyframeGapMs - performance.now();
+    const now = performance.now();
+    const scheduledAt = this.keyframeAt + keyframeSeconds * 1_000;
+    if (scheduledAt - now <= scheduledKeyframeSoonMs) return;
+    const wait = this.restartAt + minRestartGapMs - now;
     this.keyframeTimer = setTimeout(
       () => {
         this.keyframeTimer = undefined;
         if (!this.encoder) return;
+        this.restartAt = performance.now();
         this.stop();
         this.start();
       },
