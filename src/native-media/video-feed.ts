@@ -7,6 +7,14 @@ import {
 } from "./video-format.ts";
 /** An unchanged frame is skipped, but one still goes out this often. */
 const keepAliveMs = 500;
+/**
+ * A still picture is looked at this often rather than at the full frame
+ * rate: drawing nothing new 24 times a second costs more than the card
+ * itself. The full rate comes back as soon as something moves.
+ */
+const stillCheckMs = 250;
+/** Unchanged frames in a row that make a picture still. */
+const stillAfterFrames = 3;
 /** Seconds between keyframes, so a new viewer gets a picture quickly. */
 const keyframeSeconds = 2;
 /**
@@ -125,7 +133,7 @@ export function encoderArgs(
  */
 export class VideoFeed {
   private encoder?: Bun.Subprocess<"pipe", "pipe", "pipe">;
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
   private input: FeedInput;
   private format: VideoFormat;
   // One timestamp base for every encoder this feed runs, so a restart
@@ -189,6 +197,7 @@ export class VideoFeed {
     // encoder would show late. While the last frame is still going in, the
     // next is left out rather than queued, and not even drawn.
     let writing = false;
+    let unchanged = 0;
     const written = () => {
       writing = false;
     };
@@ -197,6 +206,7 @@ export class VideoFeed {
       try {
         const frame = this.frame();
         if (!frame) return;
+        unchanged = frame === this.sent ? unchanged + 1 : 0;
         const now = performance.now();
         if (frame === this.sent && now - this.sentAt < keepAliveMs) return;
         this.sent = frame;
@@ -214,7 +224,16 @@ export class VideoFeed {
     // has not changed, so the opening keyframe is out as soon as ffmpeg is.
     this.sent = undefined;
     write();
-    this.timer = setInterval(write, 1_000 / this.format.fps);
+    const frameMs = 1_000 / this.format.fps;
+    const tick = () => {
+      if (this.encoder !== encoder) return;
+      write();
+      this.timer = setTimeout(
+        tick,
+        unchanged >= stillAfterFrames ? stillCheckMs : frameMs,
+      );
+    };
+    this.timer = setTimeout(tick, frameMs);
   }
 
   /**
@@ -242,7 +261,7 @@ export class VideoFeed {
   }
 
   stop() {
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = undefined;
     clearTimeout(this.keyframeTimer);
     this.keyframeTimer = undefined;
