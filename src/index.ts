@@ -30,6 +30,7 @@ import {
   stripMentions,
 } from "./agent.ts";
 import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
+import { PrerenderCache } from "./prerender-cache.ts";
 import { loadConfig } from "./config.ts";
 import { Coordinator, type OpeningPick, pickOpening } from "./coordinator.ts";
 import { parseLikeValue, settingsMessageView } from "./coordinator-ui.ts";
@@ -293,6 +294,12 @@ const jellyfin = config.jellyfin
     })
   : undefined;
 const lyrics = new LyricsCatalog();
+// Songs encoded once at a session's volume, so media processes can send
+// them as stored instead of encoding them as they play.
+const prerender = new PrerenderCache(
+  "data/cache/prerender",
+  config.prerenderCacheBytes,
+);
 const recommendations = new RecommendationCatalog(store, catalog, config);
 const slackApp = new SlackAppAdapter(config);
 const workspaceAdmins = new WorkspaceAdmins(
@@ -1567,7 +1574,7 @@ async function joinHuddle(
       catalog,
       lyrics,
       audit,
-      config,
+      { ...config, prerender },
       bootstrap.bridgeToken,
       (message) => void runtime?.media.send(message),
       async () => {
@@ -2667,6 +2674,20 @@ async function mediaRoutes(
       ? fileResponse(Bun.file(path), request, { "cache-control": "no-store" })
       : notFound();
   }
+  if (url.pathname.startsWith("/packets/")) {
+    const path = runtime?.coordinator?.packetsPath(
+      url.pathname.slice(9),
+      token,
+    );
+    return path && (await Bun.file(path).exists())
+      ? new Response(Bun.file(path), {
+          headers: {
+            "cache-control": "no-store",
+            "content-type": "application/octet-stream",
+          },
+        })
+      : notFound();
+  }
   if (url.pathname.startsWith("/stream/")) {
     const stream = url.pathname.slice(8);
     // ffmpeg stops reading for a while once it is far enough ahead, which
@@ -3179,58 +3200,48 @@ await slackHuddle.start((event) => {
           .repost()
           .then(() => settleMention(true))
           .catch(actionFailed);
-      } else if (command) {
-        // A command runs straight away, with no AI call.
-        void runMentionCommand(coordinator, event.userId, command, {
-          agentAvailable: agentConfigured(),
-        })
-          .then((reply) => {
-            settleMention(reply.ok);
-            return mentionEphemeral(
-              event.channelId,
-              event.userId,
-              reply.text,
-              event.threadTs,
-              coordinator.room.companionChannelId,
-            );
-          })
-          .catch(
-            failed("mention_command_failed", "Could not run mention command"),
-          );
-      } else if (!agentConfigured()) {
-        settleMention(false);
-        void mentionEphemeral(
-          event.channelId,
-          event.userId,
-          "I didn’t recognise that command. Mention me with `help` to see what I can do, or with nothing else to bring the player to the bottom of the thread.",
-          event.threadTs,
-          coordinator.room.companionChannelId,
-        ).catch(
-          hintFailed(
-            "agent_unconfigured_notice_failed",
-            "Could not send agent configuration notice",
-          ),
-        );
       } else {
-        void runAgentCommand({
-          coordinator,
-          userId: event.userId,
-          text: event.text,
-          botUserId,
-        })
-          .then((reply) => {
-            settleMention(reply.ok);
-            return mentionEphemeral(
-              event.channelId,
-              event.userId,
-              reply.text,
-              event.threadTs,
-              coordinator.room.companionChannelId,
-            );
-          })
-          .catch(
-            failed("mention_agent_failed", "Could not handle agent mention"),
+        const answer = (reply: { ok: boolean; text: string }) => {
+          settleMention(reply.ok);
+          return mentionEphemeral(
+            event.channelId,
+            event.userId,
+            reply.text,
+            event.threadTs,
+            coordinator.room.companionChannelId,
           );
+        };
+        const unrecognised = {
+          ok: false,
+          text: "I didn’t recognise that command. Mention me with `help` to see what I can do, or with nothing else to bring the player to the bottom of the thread.",
+        };
+        const askAgent = () =>
+          agentConfigured()
+            ? runAgentCommand({
+                coordinator,
+                userId: event.userId,
+                text: event.text,
+                botUserId,
+              })
+            : Promise.resolve(unrecognised);
+        if (command) {
+          // A command runs straight away, with no AI call. A song asked for
+          // by a name the search can't place goes to the agent after all.
+          void runMentionCommand(coordinator, event.userId, command, {
+            agentAvailable: agentConfigured(),
+          })
+            .then((reply) => (reply.agent ? askAgent() : reply))
+            .then(answer)
+            .catch(
+              failed("mention_command_failed", "Could not run mention command"),
+            );
+        } else {
+          void askAgent()
+            .then(answer)
+            .catch(
+              failed("mention_agent_failed", "Could not handle agent mention"),
+            );
+        }
       }
     }
     if (!mentioned) runtime?.coordinator?.threadActivity(event.userId);

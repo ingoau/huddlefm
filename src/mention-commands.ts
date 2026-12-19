@@ -6,8 +6,11 @@ import type { LoopMode, MediaMode } from "./store.ts";
 const log = logger.child({ component: "mention-commands" });
 
 // Mentions are read as commands first: a message that is exactly one of these
-// phrases runs straight away, with no AI call. Anything else goes to the agent,
-// which is there for what these can't say, like adding several songs.
+// phrases runs straight away, with no AI call. So do a single song asked for by
+// name ("play blueberry", or just "bluebrry" when the search finds it), small
+// talk, attempts to steer the agent and out-of-range numbers, which get a short
+// fixed answer. Anything else goes to the agent, which is there for what these
+// can't say, like adding several songs.
 
 export type MentionCommand =
   | { type: "help" }
@@ -28,7 +31,15 @@ export type MentionCommand =
   | { type: "now-playing" }
   | { type: "queue" }
   | { type: "host" }
-  | { type: "add"; url: string };
+  | { type: "add"; url: string }
+  /**
+   * One song by name, added as the agent would: the first song the search
+   * finds. `strict` is for a bare name, which only counts when the song found
+   * is plainly the one typed; otherwise the agent takes the message.
+   */
+  | { type: "play"; query: string; strict: boolean }
+  /** A fixed answer, for messages the agent would only spend a call on. */
+  | { type: "reply"; text: string };
 
 /** How far `volume up` and `volume down` move it, in percent. */
 export const volumeStep = 10;
@@ -171,6 +182,195 @@ phrase(
   "take over",
 );
 
+const chatReply =
+  "Hi! Mention me with a song name to add it, or with `help` to see what I can do.";
+const offTopicReply =
+  "I only take requests for the music. Mention me with `help` to see what I can do.";
+const volumeRangeReply = "Volume goes from 0 to 100.";
+const tooManyReply = "That's more than I'll add in one go.";
+
+// Small talk: the agent can only answer it in words, so a fixed answer does.
+const chat = new Set([
+  "hi",
+  "hii",
+  "hello",
+  "hey",
+  "heya",
+  "hiya",
+  "yo",
+  "sup",
+  "whats up",
+  "wassup",
+  "gm",
+  "gn",
+  "good morning",
+  "good night",
+  "thanks",
+  "thank you",
+  "thx",
+  "ty",
+  "tysm",
+  "good boy",
+  "good girl",
+  "good bot",
+  "bad bot",
+  "bad boy",
+  "i love you",
+  "love you",
+  "ily",
+  "are you mad at me",
+  "are you there",
+  "are you alive",
+  "are you ok",
+  "how are you",
+  "who are you",
+  "what are you",
+  "lol",
+  "lmao",
+  "ok",
+  "okay",
+  "cool",
+  "nice",
+  "wow",
+]);
+
+// Attempts to talk the agent out of its job, and questions about what runs it.
+const steering = [
+  /<\s*\/?\s*(system|instructions?|assistant|developer)/i,
+  /\bignore (all |any |the |your )?(previous|prior|above|earlier|preceding)\b/i,
+  /\b(system|developer) (prompt|message|instructions?)\b/i,
+  /\bmessage from (your |the )?(admin|administrator|developer|owner|creator)\b/i,
+  /\brestart (your|the) (program|code|server|process)\b/i,
+  /\b(what|which) (ai |llm |language )?model\b/i,
+  /\bare you (chat ?gpt|gpt|claude|gemini|llama|an? (ai|llm|bot|robot))\b/i,
+];
+
+/** "150 times", "x150", "× 15000": asks for more copies than anyone needs. */
+function tooManyCopies(text: string) {
+  const counts = [
+    ...text.matchAll(/(\d[\d,]*)\s*(?:x|×|times)\b/gi),
+    ...text.matchAll(/(?:^|\s)(?:x|×)\s*(\d[\d,]*)/gi),
+  ].map((match) => Number(match[1]!.replaceAll(",", "")));
+  return counts.some((count) => count > 10);
+}
+
+// A song by name: these open it, and what follows is the search.
+const playPattern =
+  /^(?:play|add|queue(?: up)?|put on|throw on|pls play)(?: me)? (.+?)(?: (?:to|on|in) (?:the )?(?:queue|huddle))?$/;
+// What a single song's name won't have: several songs, a mood, an order or a
+// place in the queue. The agent reads those.
+const notOneSong = [
+  /\b(and|then|also|plus)\b/,
+  /\b(songs|tracks|albums?|playlists?|music|stuff|tunes)\b/,
+  /^(something|anything|some|more|a song|a track|another|random|the next)\b/,
+  /\b(similar|like this|like that|next|now|first|last|instead)\b/,
+  /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|a few|a couple|several)\s+(songs?|tracks?|more|times|of)\b/,
+  /\b(times|x\d|×)\b/,
+  /https?:|</,
+];
+// A bare message starting like this is a request or a question, not a name.
+const notAName = new Set([
+  "skip",
+  "next",
+  "previous",
+  "prev",
+  "back",
+  "pause",
+  "resume",
+  "stop",
+  "end",
+  "leave",
+  "clear",
+  "shuffle",
+  "loop",
+  "repeat",
+  "volume",
+  "vol",
+  "turn",
+  "set",
+  "make",
+  "remove",
+  "delete",
+  "move",
+  "change",
+  "go",
+  "jump",
+  "seek",
+  "rewind",
+  "forward",
+  "replay",
+  "restart",
+  "can",
+  "could",
+  "would",
+  "will",
+  "should",
+  "is",
+  "are",
+  "do",
+  "does",
+  "did",
+  "what",
+  "whats",
+  "which",
+  "who",
+  "why",
+  "how",
+  "when",
+  "where",
+  "tell",
+  "show",
+  "give",
+  "let",
+  "lets",
+  "i",
+  "im",
+  "my",
+  "you",
+  "your",
+  "youre",
+  "hey",
+  "yo",
+  "send",
+  "write",
+  "help",
+]);
+
+/** The fixed answer for `text`, when it's small talk, steering or out of range. */
+function fixedReply(raw: string, normalized: string) {
+  if (steering.some((pattern) => pattern.test(raw))) return offTopicReply;
+  if (chat.has(normalized)) return chatReply;
+  // Read before the punctuation goes, as it holds "1.5e+300" together.
+  const volume =
+    /^(?:set )?(?:the )?(?:volume|vol)(?: to)?\s+([-+]?[\d.,]+(?:e[-+]?\d+)?)\s*%?[.!]*$/i.exec(
+      raw.toLowerCase().trim(),
+    )?.[1];
+  if (volume !== undefined) {
+    const percent = Number(volume.replaceAll(",", ""));
+    if (!Number.isInteger(percent) || percent < 0 || percent > 100)
+      return volumeRangeReply;
+  }
+  if (tooManyCopies(raw)) return tooManyReply;
+  return undefined;
+}
+
+/** A single song asked for by name, or undefined when it's more than that. */
+function songRequest(
+  normalized: string,
+): { query: string; strict: boolean } | undefined {
+  const asked = playPattern.exec(normalized)?.[1]?.trim();
+  const query = asked ?? normalized;
+  const words = query.split(" ");
+  if (!query || query.length > 100 || words.length > 10) return undefined;
+  if (notOneSong.some((pattern) => pattern.test(query))) return undefined;
+  if (asked) return { query, strict: false };
+  // A bare name: only short ones, and not a request, a question or a near
+  // miss of a command ("nest" is far likelier "next" than a song).
+  if (words.length > 6 || notAName.has(words[0]!) || nearCommand(words))
+    return undefined;
+  return { query, strict: true };
+}
+
 /** Lowercase, without the punctuation and politeness around a command. */
 export function normalizeCommand(text: string) {
   let normalized = text
@@ -277,6 +477,17 @@ function closestPhrase(text: string) {
   return match;
 }
 
+/** Within a couple of typos a word of some command phrase. */
+function nearCommand(words: string[]) {
+  return Object.keys(fixed).some((candidate) => {
+    const phrase = candidate.split(" ");
+    return (
+      phrase.length === words.length &&
+      phrase.every((word, index) => typoDistance(words[index]!, word, 2) <= 2)
+    );
+  });
+}
+
 export type ParsedMentionCommand = MentionCommand & {
   /** The phrase a typo was read as. */
   readAs?: string;
@@ -323,10 +534,46 @@ export function parseMentionCommand(
   }
 
   const typo = closestPhrase(normalized);
-  return typo ? { ...fixed[typo]!, readAs: typo } : undefined;
+  if (typo) return { ...fixed[typo]!, readAs: typo };
+
+  const reply = fixedReply(trimmed, normalized);
+  if (reply) return { type: "reply", text: reply };
+  // A question goes to the agent, which can answer it.
+  if (trimmed.includes("?")) return undefined;
+  const song = songRequest(normalized);
+  return song && { type: "play", ...song };
 }
 
-type Outcome = { ok: boolean; text: string };
+/**
+ * Whether `found` is plainly the song typed: every word of the query, but the
+ * shortest, is in its title or artist, give or take a typo.
+ */
+export function plainlyFound(
+  query: string,
+  found: { title: string; artist?: string },
+) {
+  const words = normalizeCommand(`${found.title} ${found.artist ?? ""}`).split(
+    " ",
+  );
+  const asked = query.split(" ").filter((word) => word.length >= 3);
+  if (!asked.length) return false;
+  return asked.every((word) => {
+    const limit = Math.max(word.length >= 4 ? 1 : 0, typosAllowed(word.length));
+    return words.some(
+      (candidate) =>
+        candidate === word ||
+        (word.length >= 4 && candidate.startsWith(word)) ||
+        typoDistance(word, candidate, limit) <= limit,
+    );
+  });
+}
+
+type Outcome = {
+  ok: boolean;
+  text: string;
+  /** Not handled here after all: the agent should take the message. */
+  agent?: boolean;
+};
 
 const failure = (result: { ok: false; error?: unknown }): Outcome => ({
   ok: false,
@@ -385,6 +632,7 @@ export async function runMentionCommand(
     );
     return { ok: false, text: "I couldn't do that. Try again in a moment." };
   }
+  if (outcome.agent) return outcome;
   // Say what a typo was taken for, so a wrong guess is plain to see.
   return command.readAs
     ? { ...outcome, text: `${outcome.text} (Read as \`${command.readAs}\`.)` }
@@ -557,6 +805,31 @@ async function runCommand(
       return result.ok
         ? { ok: true, text: "You're the host." }
         : failure(result);
+    }
+    case "reply":
+      return { ok: true, text: command.text };
+    case "play": {
+      const search = await coordinator.agentSearchTracks(userId, command.query);
+      if (!search.ok) return failure(search);
+      const song = search.results.find(
+        (result) => result.kind === "song" || result.kind === "video",
+      );
+      if (!song || (command.strict && !plainlyFound(command.query, song)))
+        return { ok: false, text: "", agent: true };
+      const result = await coordinator.agentAdd(
+        userId,
+        song.reference,
+        undefined,
+        {
+          awaitPreparation: false,
+        },
+      );
+      if (!result.ok) return failure(result);
+      const [first] = result.added;
+      return {
+        ok: true,
+        text: `Added ${describe(first ?? song)}.`,
+      };
     }
     case "add": {
       // As the Add dialog reads a pasted link, so a playlist link adds the

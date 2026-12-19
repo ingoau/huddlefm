@@ -195,6 +195,7 @@ import {
   type UserDataKind,
 } from "./user-settings.ts";
 import { WRAPPED_ACTION_ID } from "./wrapped/service.ts";
+import { volumeGain } from "./volume.ts";
 
 // What redrawing Settings may change about it.
 type SkipVote = {
@@ -301,6 +302,8 @@ type Entry = TrackMetadata & {
   videoChecked?: boolean;
   /** What a video's sound is turned by to reach the loudness target. */
   gainDb?: number;
+  /** The song encoded ahead of time at the session's volume; not persisted. */
+  storedPackets?: string;
   /** Watched as a video, which keeps it out of the music stats. */
   isVideo?: boolean;
   /** A prepared video's chapters, once read. */
@@ -1093,9 +1096,17 @@ export class Coordinator {
       video?: { sessionLimit: number };
       aprilFools?: boolean;
       wrapped?: { year: number };
+      /** Encodes songs ahead of time; see prerender-cache.ts. */
+      prerender?: {
+        request(
+          filePath: string,
+          gain: number,
+          durationSeconds?: number,
+        ): Promise<string | undefined>;
+      };
     },
     private mediaToken: string,
-    private sendMedia: (message: unknown) => void,
+    private mediaSend: (message: unknown) => void,
     private leaveMedia: () => Promise<void>,
     restored?: SavedSession,
     private scrobbling?: ScrobbleDispatcher,
@@ -6958,6 +6969,76 @@ export class Coordinator {
     );
     if (entry?.stream) return entry.stream.cover;
     return entry?.filePath ? embeddedArtworkPath(entry.filePath) : undefined;
+  }
+
+  /** Sends a message to the media process, and asks for songs it names encoded ahead. */
+  private sendMedia = (message: unknown) => {
+    this.mediaSend(message);
+    this.storedPacketsFor(message);
+  };
+
+  private storedVolumeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * The song a play or preload names, encoded ahead of time at the session's
+   * volume, so the media process can send it as stored rather than encoding
+   * it as it plays. A volume change asks again once it has settled.
+   */
+  private storedPacketsFor(message: unknown) {
+    if (!this.config.prerender || !message || typeof message !== "object")
+      return;
+    const { type, entryId, nextEntryId } = message as {
+      type?: string;
+      entryId?: string;
+      nextEntryId?: string;
+    };
+    if (type === "volume") {
+      clearTimeout(this.storedVolumeTimer);
+      this.storedVolumeTimer = setTimeout(() => {
+        for (const entry of [this.current, this.queue[0]])
+          if (entry) void this.requestStoredPackets(entry);
+      }, 5_000);
+      this.storedVolumeTimer.unref?.();
+      return;
+    }
+    const id =
+      type === "play" || type === "gain"
+        ? entryId
+        : type === "preload"
+          ? nextEntryId
+          : undefined;
+    const entry =
+      id && [this.current, ...this.queue].find((entry) => entry?.id === id);
+    if (entry) void this.requestStoredPackets(entry);
+  }
+
+  private async requestStoredPackets(entry: Entry) {
+    const prerender = this.config.prerender;
+    const filePath = entry.filePath;
+    if (!prerender || !filePath || entry.stream || this.videoMode) return;
+    if (entry.form && entry.form !== "audio") return;
+    const gain = Number(
+      (volumeGain(this.volume) * 10 ** ((entry.gainDb ?? 0) / 20)).toFixed(5),
+    );
+    const path = await prerender
+      .request(filePath, gain, entry.duration)
+      .catch(() => undefined);
+    if (!path || this.inactive() || entry.filePath !== filePath) return;
+    if (entry !== this.current && !this.queue.includes(entry)) return;
+    entry.storedPackets = path;
+    this.mediaSend({
+      type: "packets",
+      entryId: entry.id,
+      url: `http://127.0.0.1:${this.config.port}/packets/${entry.id}?token=${encodeURIComponent(this.mediaToken)}`,
+      gain,
+    });
+  }
+
+  /** The stored packets the media process fetches, as audioPath() is. */
+  packetsPath(entryId: string, token: string) {
+    if (token !== this.mediaToken) return;
+    return [this.current, ...this.queue].find((entry) => entry?.id === entryId)
+      ?.storedPackets;
   }
 
   private mediaUrl(entry: Entry) {

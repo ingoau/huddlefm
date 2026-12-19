@@ -44,6 +44,18 @@ const flowBlur = (76 * flowSize) / (layoutSize * flowReach);
 /** Seconds for the backdrop to wind down on pause, or back up on resume. */
 const flowEase = 0.35;
 const backdropFps = 12;
+/**
+ * Lyrics that only scroll or wipe are redrawn at this rate, not the feed's
+ * 24: drawing and encoding a full card for each step cost about a third of
+ * the lyrics layout's CPU, and half the steps look the same.
+ */
+const lyricsFps = 12;
+/**
+ * The timeline moves in steps this long. Each step is a whole new frame to
+ * draw, copy and encode, and the clock ticking every second was most of
+ * what a playing card cost.
+ */
+const clockStepSeconds = 5;
 /** How far down the lyrics layout's cover, shadow and header reach. */
 const foregroundBand = 190;
 const flowLayers = [
@@ -252,6 +264,7 @@ export class VideoCard {
   private flowTime = 0;
   private flowSpeed = 0;
   private backgroundAt = -Infinity;
+  private drawnAt = -Infinity;
   private track: Track = {
     title: "Ready for music",
     artist: "Waiting for the next track",
@@ -399,11 +412,14 @@ export class VideoCard {
   rgba() {
     const now = this.seconds();
     const progress = this.progress();
-    const position = progress?.position ?? 0;
+    const playing = progress?.position ?? 0;
     const duration = progress?.duration ?? 0;
+    // Where the timeline shows, a step at a time; the lyrics still follow
+    // the actual position.
+    const position = Math.floor(playing / clockStepSeconds) * clockStepSeconds;
     const amount =
       duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0;
-    const songTime = this.songTime(position, now);
+    const songTime = this.songTime(playing, now);
     const delta = clamp(
       this.lastFrameAt === undefined ? 0 : now - this.lastFrameAt,
       0,
@@ -440,9 +456,10 @@ export class VideoCard {
     if (
       this.frame &&
       key === this.frameKey &&
-      !lyricsMoving &&
       !stageMoving &&
-      !this.stageDirty
+      !this.stageDirty &&
+      // Only the lyrics move, if anything: they keep their own, lower rate.
+      (!lyricsMoving || now - this.drawnAt < 1 / lyricsFps)
     )
       return this.frame;
     this.frameKey = key;
@@ -479,6 +496,7 @@ export class VideoCard {
     // A copy of the pixels, RGBA and premultiplied, which is the same thing
     // for an opaque card. Five times quicker than getImageData().
     this.frame = this.canvas.data();
+    this.drawnAt = now;
     return this.frame;
   }
 

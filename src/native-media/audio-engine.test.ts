@@ -607,3 +607,86 @@ describe("streams", () => {
     expect(settled(engine)).toBeCloseTo(reference(decibels(-12)), 5);
   });
 });
+
+describe("stored packets", () => {
+  function storedSetup(trackSeconds = 10) {
+    const events: { type: string; details?: any }[] = [];
+    const decoders: FakeDecoder[] = [];
+    const packets = Array.from({ length: trackSeconds * 50 }, (_, index) =>
+      Uint8Array.of(index % 256, index >> 8),
+    );
+    const engine = new AudioEngine(
+      (url, start) => {
+        const decoder = new FakeDecoder(
+          url,
+          start,
+          Math.max(0, Math.round((trackSeconds - start) * sampleRate)),
+        );
+        decoders.push(decoder);
+        return decoder;
+      },
+      (type, details) => events.push({ type, details }),
+      undefined,
+      async () => packets,
+    );
+    // As the pacer does: a stored packet when there is one, else a render.
+    const tick = () => engine.storedPacket(960) ?? (engine.render(960), null);
+    const run = (seconds: number) => {
+      const sent: (Uint8Array | null)[] = [];
+      for (let frame = 0; frame < seconds * 50; frame++) sent.push(tick());
+      return sent;
+    };
+    return { engine, events, decoders, packets, run };
+  }
+
+  test("take over once the sound holds still, and give way to a change", async () => {
+    const { engine, events, decoders, packets, run } = storedSetup();
+    engine.setVolume(0.35);
+    const gain = 10 ** (2 * (0.35 - 1));
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain });
+    await Bun.sleep(0);
+    // Half a second of steady sound before they take over.
+    const first = run(1);
+    expect(first.slice(0, 25).every((packet) => packet === null)).toBeTrue();
+    const stored = first.filter((packet) => packet !== null);
+    expect(stored.length).toBeGreaterThan(20);
+    // Each is the packet for where playback is.
+    expect(stored.at(-1)).toBe(packets[49]!);
+    const live = decoders.length;
+    // A volume change: stored packets play on while a decoder opened ahead
+    // gets ready, then rendering takes over from exactly there.
+    engine.setVolume(0.5);
+    const after = run(1);
+    expect(decoders.length).toBe(live + 1);
+    expect(decoders.at(-1)!.start).toBeCloseTo(1.4, 5);
+    expect(after.slice(0, 20).every((packet) => packet !== null)).toBeTrue();
+    expect(after.slice(20).every((packet) => packet === null)).toBeTrue();
+    expect(events.some((event) => event.type === "track_ended")).toBeFalse();
+  });
+
+  test("never play at another gain", async () => {
+    const { engine, run } = storedSetup(2);
+    engine.setVolume(0.35);
+    engine.handle(play("a", { duration: 2 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 0.9 });
+    await Bun.sleep(0);
+    expect(run(1).every((packet) => packet === null)).toBeTrue();
+    engine.setVolume(1);
+    // gain 1 against stored 0.9: still not theirs
+    expect(run(0.5).every((packet) => packet === null)).toBeTrue();
+  });
+
+  test("a stored track that runs out ends like a drained one", async () => {
+    const { engine, events, run } = storedSetup(2);
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 2 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    const sent = run(3);
+    expect(sent.filter((packet) => packet !== null).length).toBe(75);
+    expect(events.filter((event) => event.type === "track_ended")).toEqual([
+      { type: "track_ended", details: { entryId: "a" } },
+    ]);
+  });
+});
