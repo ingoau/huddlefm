@@ -25,6 +25,18 @@ const preloadedFrames = sampleRate * 3;
 const stallFrames = sampleRate * 10;
 /** A loudness gain measured after its track started glides in this slowly. */
 const trimGlideFrames = sampleRate * 3;
+/** Samples per channel in one stored packet: 20 ms. */
+const packetFrames = sampleRate / 50;
+/** How long the sound must hold still before stored packets take over. */
+const steadyFrames = sampleRate / 2;
+/** How far ahead a decoder is reopened to take over from stored packets. */
+const resumeLeadSeconds = 0.4;
+/** Stored packets give way this long before a transition is due. */
+const transitionMarginSeconds = 2;
+
+/** A track encoded ahead of time at one gain, 20 ms a packet. */
+export type StoredPackets = { gain: number; list: Uint8Array[] };
+export type PacketLoader = (url: string) => Promise<Uint8Array[] | undefined>;
 
 /** A gain in decibels as a factor, with none as no change. */
 function decibels(value: unknown) {
@@ -52,6 +64,15 @@ class Deck {
   duration: number | undefined;
   /** Stops the duration probe when the deck goes. */
   readonly probing = new AbortController();
+  /** The track encoded ahead of time, when it has been. */
+  packets: StoredPackets | undefined;
+  /**
+   * Where the decoder's next frame is, while stored packets play and the
+   * decoder is left behind; undefined while it keeps up with `position`.
+   */
+  decoderPosition: number | undefined;
+  /** Where a decoder reopened to take over from stored packets starts. */
+  resumeAt: number | undefined;
   /** What its loudness is turned by, apart from fades. */
   private trim: Ramp = { from: 1, to: 1, start: 0, length: 0 };
 
@@ -68,7 +89,11 @@ class Deck {
 
   /** Moves playback to `seconds`, skipping decoded audio when it can. */
   seek(seconds: number) {
-    const ahead = seconds - this.position;
+    // Behind stored packets, the decoder is where it was left, not here.
+    const from = this.decoderPosition ?? this.position;
+    this.decoderPosition = undefined;
+    this.resumeAt = undefined;
+    const ahead = seconds - from;
     if (
       ahead >= 0 &&
       ahead * sampleRate <= this.decoder.bufferedFrames &&
@@ -120,6 +145,31 @@ class Deck {
     this.trim = { from: this.trimAt(at), to: gain, start: at, length };
   }
 
+  /** Leaves the decoder where it is while stored packets play. */
+  holdDecoder() {
+    this.decoderPosition ??= this.position;
+  }
+
+  /**
+   * Opens a decoder at `seconds`, ahead of where playback is, to take over
+   * from stored packets once playback gets there.
+   */
+  prepareResume(seconds: number) {
+    this.decoder.close();
+    this.decoder = this.factory(this.url, seconds, this.input);
+    this.decoderPosition = seconds;
+    this.resumeAt = seconds;
+  }
+
+  /** Brings a decoder left behind by stored packets up to `position`. */
+  syncDecoder() {
+    if (this.decoderPosition === undefined) return;
+    const position = this.position;
+    // seek() works from the decoder's place, and lands back on `position`.
+    this.position = this.decoderPosition;
+    this.seek(position);
+  }
+
   close() {
     this.decoder.close();
     this.probing.abort();
@@ -167,11 +217,18 @@ export class AudioEngine {
   private rested = false;
   /** The decks the last preload listed. */
   private kept = new Set<string>();
+  /** Stored packets that came before their deck. */
+  private pendingPackets = new Map<string, StoredPackets>();
+  /** The deck stored packets are playing, if any. */
+  private storedDeck: Deck | undefined;
+  /** Since when the sound has held still enough for stored packets. */
+  private steadySince: number | undefined;
 
   constructor(
     private decoderFactory: DecoderFactory,
     private emit: MediaEmit,
     private probe: DurationProbe = async () => undefined,
+    private loadPackets?: PacketLoader,
   ) {}
 
   /** Handles one coordinator media message. Returns false when unhandled. */
@@ -249,6 +306,8 @@ export class AudioEngine {
     this.listedDuration = undefined;
     for (const deck of this.decks.values()) deck.close();
     this.decks.clear();
+    this.storedDeck = undefined;
+    this.steadySince = undefined;
   }
 
   stopTone() {
@@ -333,6 +392,9 @@ export class AudioEngine {
         this.transitionMode = message.mode;
         if (this.transitioning) this.cancelTransition();
         return true;
+      case "packets":
+        this.receivePackets(message);
+        return true;
       default:
         return false;
     }
@@ -354,6 +416,8 @@ export class AudioEngine {
       startSeconds,
       input,
     );
+    if (!input) deck.packets = this.pendingPackets.get(entryId);
+    this.pendingPackets.delete(entryId);
     this.decks.set(entryId, deck);
     // A stream is not probed: the probe would reach it without the proxy,
     // and its length is listed, or it has none.
@@ -661,6 +725,7 @@ export class AudioEngine {
 
   private renderDeck(deck: Deck, out: Float32Array, frames: number) {
     if (!deck.playing) return;
+    deck.syncDecoder();
     const isCurrent = deck.entryId === this.currentId;
     const decoder = deck.decoder;
     if (decoder.error) {
@@ -714,6 +779,153 @@ export class AudioEngine {
         this.emit("stalled", { entryId: deck.entryId });
       }
     } else deck.underrunFrames = 0;
+  }
+
+  /** Takes in a track encoded ahead of time, for its deck now or later. */
+  private receivePackets(message: Record<string, any>) {
+    const entryId = String(message.entryId ?? "");
+    const gain = Number(message.gain);
+    if (!entryId || !this.loadPackets || !(gain >= 0)) return;
+    // Already here at this gain, as when the song preloaded now plays.
+    const known =
+      this.decks.get(entryId)?.packets ?? this.pendingPackets.get(entryId);
+    if (known?.gain === gain) return;
+    void this.loadPackets(String(message.url ?? ""))
+      .then((list) => {
+        if (!list?.length) return;
+        const stored = { gain, list };
+        const deck = this.decks.get(entryId);
+        if (deck) {
+          if (!deck.input) deck.packets = stored;
+          return;
+        }
+        // Only a few, for decks about to be made.
+        this.pendingPackets.set(entryId, stored);
+        for (const key of this.pendingPackets.keys()) {
+          if (this.pendingPackets.size <= 3) break;
+          this.pendingPackets.delete(key);
+        }
+      })
+      // The loader logs; the track plays as it would without them.
+      .catch(() => {});
+  }
+
+  /**
+   * Whether `deck` sounds exactly as its stored packets do now: playing on
+   * its own, at full level, with no fade, duck, tone or transition, at the
+   * gain they were made at.
+   */
+  private soundsStored(deck: Deck | undefined) {
+    if (!deck?.packets || !deck.playing || deck.input) return false;
+    if (deck.entryId !== this.currentId || deck.fade || deck.level !== 1)
+      return false;
+    if (this.tone || this.transitioning || this.handoff || this.fadeEnd)
+      return false;
+    for (const other of this.decks.values())
+      if (other !== deck && other.playing) return false;
+    const clock = this.clock;
+    const duck = this.duck;
+    if (duck.length > 0 && clock < duck.start + duck.length) return false;
+    if (Math.abs(duck.to - 1) > 1e-6) return false;
+    const trim = deck.trimAt(clock);
+    if (Math.abs(trim - deck.trimAt(clock + steadyFrames)) > 1e-9) return false;
+    const gain = this.master * trim;
+    if (Math.abs(gain - deck.packets.gain) > 1e-4 * Math.max(1, gain))
+      return false;
+    if (
+      this.transitionMode !== "none" &&
+      this.nextEntry &&
+      this.currentOutro !== undefined &&
+      deck.position >=
+        this.currentOutro - this.crossfadeSeconds() - transitionMarginSeconds
+    )
+      return false;
+    return true;
+  }
+
+  /**
+   * The current track's next 20 ms as a stored packet, while nothing about
+   * the sound is changing, advancing the clock as render() would; or
+   * undefined, to render and encode it instead. Stored packets take over
+   * once the sound has held still for half a second. When something
+   * changes, they play on until a decoder opened ahead takes over, so the
+   * switch back is seamless.
+   */
+  storedPacket(frames: number) {
+    if (frames !== packetFrames) return undefined;
+    this.runSchedule();
+    const deck = this.currentId ? this.decks.get(this.currentId) : undefined;
+    if (this.storedDeck && this.storedDeck !== deck)
+      this.storedDeck = undefined;
+    const steady = this.soundsStored(deck);
+    if (!steady) this.steadySince = undefined;
+    if (!this.storedDeck) {
+      if (!steady) return undefined;
+      this.steadySince ??= this.clock;
+      if (this.clock - this.steadySince < steadyFrames) return undefined;
+      this.storedDeck = deck!;
+    } else if (!steady) {
+      // Something changed: play on while a decoder opened ahead gets ready,
+      // as long as the stored sound is still the deck's own.
+      const alone = ![...this.decks.values()].some(
+        (other) => other !== deck && other.playing,
+      );
+      if (
+        !deck?.packets ||
+        !deck.playing ||
+        deck.fade ||
+        this.tone ||
+        this.transitioning ||
+        !alone
+      ) {
+        this.storedDeck = undefined;
+        return undefined;
+      }
+      if (deck.resumeAt === undefined) {
+        const at = deck.position + resumeLeadSeconds;
+        if (at >= (this.durationOf(deck) ?? Infinity)) {
+          this.storedDeck = undefined;
+          return undefined;
+        }
+        deck.prepareResume(at);
+      }
+      if (deck.position + packetFrames / sampleRate / 2 >= deck.resumeAt!) {
+        this.storedDeck = undefined;
+        return undefined;
+      }
+    }
+    const stored = this.storedDeck!;
+    // Steady again past a handover that wasn't needed after all: the next
+    // change opens a decoder afresh.
+    if (
+      steady &&
+      stored.resumeAt !== undefined &&
+      stored.position >= stored.resumeAt
+    )
+      stored.resumeAt = undefined;
+    return this.playStored(stored);
+  }
+
+  private playStored(deck: Deck) {
+    const packet = deck.packets!.list[Math.round(deck.position * 50)];
+    if (!packet) {
+      // Past the last packet: the track has ended, as a drained decoder says.
+      this.storedDeck = undefined;
+      deck.playing = false;
+      if (!deck.endedSent) {
+        deck.endedSent = true;
+        this.emit("track_ended", { entryId: deck.entryId });
+      }
+      return undefined;
+    }
+    deck.holdDecoder();
+    this.rested = false;
+    this.clock += packetFrames;
+    deck.position += packetFrames / sampleRate;
+    deck.underrunFrames = 0;
+    this.reportPosition(deck);
+    for (const other of this.decks.values()) this.reportLoad(other);
+    return packet;
   }
 
   // The page reported through <audio> timeupdate: every two seconds, and as

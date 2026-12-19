@@ -30,6 +30,7 @@ import {
   stripMentions,
 } from "./agent.ts";
 import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
+import { PrerenderCache } from "./prerender-cache.ts";
 import { loadConfig } from "./config.ts";
 import { Coordinator, type OpeningPick, pickOpening } from "./coordinator.ts";
 import { parseLikeValue, settingsMessageView } from "./coordinator-ui.ts";
@@ -293,6 +294,12 @@ const jellyfin = config.jellyfin
     })
   : undefined;
 const lyrics = new LyricsCatalog();
+// Songs encoded once at a session's volume, so media processes can send
+// them as stored instead of encoding them as they play.
+const prerender = new PrerenderCache(
+  "data/cache/prerender",
+  config.prerenderCacheBytes,
+);
 const recommendations = new RecommendationCatalog(store, catalog, config);
 const slackApp = new SlackAppAdapter(config);
 const workspaceAdmins = new WorkspaceAdmins(
@@ -1567,7 +1574,7 @@ async function joinHuddle(
       catalog,
       lyrics,
       audit,
-      config,
+      { ...config, prerender },
       bootstrap.bridgeToken,
       (message) => void runtime?.media.send(message),
       async () => {
@@ -2665,6 +2672,20 @@ async function mediaRoutes(
     const path = runtime?.coordinator?.audioPath(url.pathname.slice(7), token);
     return path && (await Bun.file(path).exists())
       ? fileResponse(Bun.file(path), request, { "cache-control": "no-store" })
+      : notFound();
+  }
+  if (url.pathname.startsWith("/packets/")) {
+    const path = runtime?.coordinator?.packetsPath(
+      url.pathname.slice(9),
+      token,
+    );
+    return path && (await Bun.file(path).exists())
+      ? new Response(Bun.file(path), {
+          headers: {
+            "cache-control": "no-store",
+            "content-type": "application/octet-stream",
+          },
+        })
       : notFound();
   }
   if (url.pathname.startsWith("/stream/")) {

@@ -17,6 +17,7 @@ import { AudioPresence } from "./audio-presence.ts";
 import { ContentShares, contentSuffix } from "./content-shares.ts";
 import { DataChannel, dataTopic } from "./data-channel.ts";
 import { FfmpegDecoder, probeDuration, sampleRate } from "./decoder.ts";
+import { parsePackets } from "./prerender.ts";
 import { SpeechSignals } from "./speech.ts";
 import type { LyricsCredits } from "./lyrics-view.ts";
 import type { DisplayMode } from "./video-card.ts";
@@ -51,6 +52,22 @@ function log(
   fields: Record<string, unknown> = {},
 ) {
   write({ log: { level, event, message, ...fields } });
+}
+
+/** A song encoded ahead of time, fetched from the server that made it. */
+async function loadStoredPackets(url: string) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const list = parsePackets(new Uint8Array(await response.arrayBuffer()));
+    if (!list) throw new Error("Not a stored packet file");
+    return list;
+  } catch (error) {
+    log("warn", "stored_packets_failed", "Stored packets could not be loaded", {
+      error: errorMessage(error),
+    });
+    return undefined;
+  }
 }
 
 let engine: AudioEngine | undefined;
@@ -106,6 +123,7 @@ async function start(bootstrap: ChimeBootstrap) {
     (url, startSeconds, input) => new FfmpegDecoder(url, startSeconds, input),
     emit,
     probeDuration,
+    loadStoredPackets,
   );
   engine = audio;
   audio.setVolume(bootstrap.initialVolume);
@@ -337,11 +355,14 @@ async function startPacer(audio: AudioEngine, chime: ChimeLink) {
     const target = Math.floor((performance.now() - base) / frameMs);
     while (sent < target) {
       sent++;
-      const samples = audio.render(frameSamples);
+      // A song encoded ahead of time goes out as it was stored, while
+      // nothing about the sound changes: no decoding or encoding at all.
+      const stored = audio.storedPacket(frameSamples);
+      const samples = stored ? undefined : audio.render(frameSamples);
       // Nothing playing: the silence from before goes out again, rather
       // than the encoder working through zeros at full effort every frame.
-      let packet = silence;
-      if (!audio.resting) {
+      let packet = stored ?? silence;
+      if (samples && !audio.resting) {
         for (let index = 0; index < samples.length; index++)
           samples[index] = Math.max(-1, Math.min(1, samples[index]!));
         packet = opus.encodeFloat(samples);
