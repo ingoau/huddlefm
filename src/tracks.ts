@@ -30,6 +30,7 @@ import {
   type JellyfinPlayback,
 } from "./jellyfin.ts";
 import { timeoutSignal } from "./timeouts.ts";
+import { retryTransient } from "./network-retry.ts";
 
 const log = logger.child({ component: "tracks" });
 const maxEmbeddedArtworkBytes = 5 * 1024 * 1024;
@@ -917,7 +918,9 @@ export class TrackCatalog {
         this.tokens?.start();
       }),
       this.cookies?.initialize(),
-      this.music.initialize(),
+      // YouTube Music's configuration is fetched once, so a start before the
+      // network is up waits for it rather than failing.
+      retryTransient("youtube_music_initialize", () => this.music.initialize()),
     ]);
     try {
       const failed = steps.find((step) => step.status === "rejected");
