@@ -50,6 +50,12 @@ const backdropFps = 12;
  * the lyrics layout's CPU, and half the steps look the same.
  */
 const lyricsFps = 12;
+/**
+ * The timeline moves in steps this long. Each step is a whole new frame to
+ * draw, copy and encode, and the clock ticking every second was most of
+ * what a playing card cost.
+ */
+const clockStepSeconds = 5;
 /** How far down the lyrics layout's cover, shadow and header reach. */
 const foregroundBand = 190;
 const flowLayers = [
@@ -406,11 +412,14 @@ export class VideoCard {
   rgba() {
     const now = this.seconds();
     const progress = this.progress();
-    const position = progress?.position ?? 0;
+    const playing = progress?.position ?? 0;
     const duration = progress?.duration ?? 0;
+    // Where the timeline shows, a step at a time; the lyrics still follow
+    // the actual position.
+    const position = Math.floor(playing / clockStepSeconds) * clockStepSeconds;
     const amount =
       duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0;
-    const songTime = this.songTime(position, now);
+    const songTime = this.songTime(playing, now);
     const delta = clamp(
       this.lastFrameAt === undefined ? 0 : now - this.lastFrameAt,
       0,
