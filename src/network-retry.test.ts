@@ -70,3 +70,39 @@ test("fails at once on a failure the network did not cause", async () => {
   expect(attempts).toBe(1);
   expect(waits).toEqual([]);
 });
+
+test("retries a rate limit raised with its response, as axios does", () => {
+  const limited = Object.assign(new Error("Request failed with status 429"), {
+    code: "ERR_BAD_REQUEST",
+    response: { status: 429 },
+  });
+  expect(
+    isTransientNetworkError(new Error("RequestError", { cause: limited })),
+  ).toBe(true);
+  expect(
+    isTransientNetworkError(
+      Object.assign(new Error("Not found"), {
+        code: "ERR_BAD_REQUEST",
+        response: { status: 404 },
+      }),
+    ),
+  ).toBe(false);
+});
+
+test("stops retrying once aborted, with the reason it was aborted for", async () => {
+  const stop = new AbortController();
+  const reason = new Error("cleanup failed: EACCES");
+  let attempts = 0;
+  const retrying = retryTransient(
+    "test",
+    async () => {
+      attempts++;
+      throw coded("refused", "ECONNREFUSED");
+    },
+    { initialDelayMs: 60_000, signal: stop.signal },
+  );
+  await Bun.sleep(10);
+  stop.abort(reason);
+  await expect(retrying).rejects.toBe(reason);
+  expect(attempts).toBe(1);
+});

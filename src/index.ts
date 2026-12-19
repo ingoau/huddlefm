@@ -3366,9 +3366,8 @@ for (const session of saved.sessions) {
     readyAt: restoresReadyAt,
     ttlMs: mediaHost ? hostedResumeTtlMs : resumeTtlMs,
   });
-  // An interrupted session keeps no deadline: it goes by its last heartbeat.
-  if (!session.interrupted)
-    store.extendResumeDeadline(session.id, session.resumeUntil);
+  // Kept, so a restart while it waits to be restored leaves it its window.
+  store.extendResumeDeadline(session.id, session.resumeUntil);
   pendingRestores.set(session.id, session);
 }
 await retryRestores();

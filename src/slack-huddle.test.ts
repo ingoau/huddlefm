@@ -69,6 +69,27 @@ test("fails at once on Slack credentials Slack rejects", async () => {
   }
 });
 
+test("fails on a rejected token while the other is still rate limited", async () => {
+  const originalFetch = globalThis.fetch;
+  let limited = 0;
+  globalThis.fetch = (async (_input, init) => {
+    const token = (init?.body as URLSearchParams).get("token");
+    if (token !== "xoxp-1")
+      return Response.json({ ok: false, error: "invalid_auth" });
+    // Limited until well after the other token was rejected.
+    return ++limited < 50
+      ? Response.json({ ok: false }, { status: 429 })
+      : Response.json({ ok: true, user_id: "UBOT" });
+  }) as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).rejects.toThrow(
+      "auth.test failed: invalid_auth",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("retries the first huddle connection until Slack answers", async () => {
   const originalFetch = globalThis.fetch;
   const outcomes: (() => Response)[] = [offline, offline];

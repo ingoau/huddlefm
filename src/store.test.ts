@@ -472,6 +472,16 @@ test("keeps a session a power cut interrupted while it was recently alive", () =
     expect.objectContaining({ interrupted: true, resumeUntil: cutAt + limit }),
   );
   expect(saved.expiredIds).toEqual(["stale"]);
+  // The window it is given once Slack answers outlasts another restart.
+  store.extendResumeDeadline("session", cutAt + limit + 60_000);
+  expect(
+    store.resumableSessions(cutAt + limit + 30_000, limit).sessions,
+  ).toEqual([
+    expect.objectContaining({
+      id: "session",
+      resumeUntil: cutAt + limit + 60_000,
+    }),
+  ]);
   // A session a person ended never comes back.
   expect(
     store.db.query("SELECT updated_at FROM sessions WHERE id = 'ended'").get(),

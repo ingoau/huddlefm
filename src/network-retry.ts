@@ -58,6 +58,9 @@ export function isTransientNetworkError(error: unknown): boolean {
     const { code, name } = current as { code?: unknown; name?: unknown };
     if (typeof code === "string" && transientCodes.has(code)) return true;
     if (name === "TimeoutError") return true;
+    // A rate limit, as axios raises it for YouTube Music, passes in time.
+    const { response } = current as { response?: { status?: unknown } };
+    if (response?.status === 429) return true;
   }
   return false;
 }
@@ -66,6 +69,8 @@ export type RetryOptions = {
   initialDelayMs?: number;
   maxDelayMs?: number;
   sleep?: (ms: number) => Promise<unknown>;
+  /** Stops retrying, throwing its reason, once aborted. */
+  signal?: AbortSignal;
 };
 
 /**
@@ -79,12 +84,15 @@ export async function retryTransient<T>(
     initialDelayMs = 1_000,
     maxDelayMs = 30_000,
     sleep = Bun.sleep,
+    signal,
   }: RetryOptions = {},
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await work();
     } catch (error) {
+      signal?.throwIfAborted();
       if (!isTransientNetworkError(error)) throw error;
       const delayMs = Math.min(maxDelayMs, initialDelayMs * 2 ** (attempt - 1));
       log.warn(
@@ -97,7 +105,14 @@ export async function retryTransient<T>(
         },
         "Network not reachable yet; retrying",
       );
-      await sleep(delayMs);
+      await (signal
+        ? Promise.race([
+            sleep(delayMs),
+            new Promise((resolve) =>
+              signal.addEventListener("abort", resolve, { once: true }),
+            ),
+          ])
+        : sleep(delayMs));
     }
   }
 }

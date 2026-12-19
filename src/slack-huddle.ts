@@ -1308,11 +1308,15 @@ export async function verifySlackIdentity(
 
   // Started before the network is up, as after a power cut, this waits for
   // it; a token Slack rejects still fails at once.
-  const [appUserId, huddleUserId] = await retryTransient(
-    "verify_slack_identity",
-    () => Promise.all([auth(config.xoxp), auth(config.xoxc, config.xoxd)]),
-    retry,
-  );
+  // Each token is retried on its own, so either one Slack rejects ends this.
+  const [appUserId, huddleUserId] = await Promise.all([
+    retryTransient("verify_slack_app_token", () => auth(config.xoxp), retry),
+    retryTransient(
+      "verify_slack_huddle_token",
+      () => auth(config.xoxc, config.xoxd),
+      retry,
+    ),
+  ]);
   if (appUserId !== huddleUserId)
     throw new Error(
       "Slack app and huddle credentials belong to different users",
