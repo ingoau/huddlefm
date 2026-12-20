@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { Coordinator } from "./coordinator.ts";
 import {
   parseMentionCommand,
+  plainlyFound,
   runMentionCommand,
   seekStep,
   typoDistance,
@@ -272,21 +273,60 @@ test("one song by name is searched for, with no AI call", () => {
   expect(parseMentionCommand("play blueberry")).toEqual({
     type: "play",
     query: "blueberry",
-    strict: false,
   });
   expect(parseMentionCommand("add Creep by Radiohead to the queue")).toEqual({
     type: "play",
     query: "creep by radiohead",
-    strict: false,
   });
-  expect(parseMentionCommand("bluebrry")).toEqual({
-    type: "play",
-    query: "bluebrry",
-    strict: true,
-  });
-  // a near miss of a command is not a song
+  // a name on its own isn't a command: the agent searches for it
+  expect(parseMentionCommand("bluebrry")).toBeUndefined();
   expect(parseMentionCommand("nest")).toBeUndefined();
   expect(parseMentionCommand("skip the next two songs")).toBeUndefined();
+});
+
+test("several songs, copies, genres and moods are the agent's", () => {
+  for (const text of [
+    "play creep, the boxer",
+    "play creep; the boxer",
+    "play creep / the boxer",
+    "play creep + the boxer",
+    "play creep 3 times",
+    "play creep 3x",
+    "play creep x 3",
+    "play creep twice",
+    "play creep three times",
+    "play jazz",
+    "play some chill lofi",
+    "play hip hop",
+    "play something sad",
+  ])
+    expect(parseMentionCommand(text)).toBeUndefined();
+});
+
+test("too many copies get the fixed answer", () => {
+  for (const text of [
+    "play creep 50x",
+    "play creep a hundred times",
+    "play creep fifty times",
+    "play creep x 11",
+  ])
+    expect(parseMentionCommand(text)).toEqual({
+      type: "reply",
+      text: "That's more than I'll add in one go.",
+    });
+});
+
+test("a song is plainly found by its name and artist", () => {
+  const creep = { title: "Creep", artist: "Radiohead" };
+  expect(plainlyFound("creep by radiohead", creep)).toBe(true);
+  expect(plainlyFound("creep by radiohed", creep)).toBe(true);
+  expect(plainlyFound("creep by coldplay", creep)).toBe(false);
+  const one = { title: "One", artist: "U2" };
+  expect(plainlyFound("one by u2", one)).toBe(true);
+  expect(plainlyFound("one by u3", one)).toBe(false);
+  const twentyTwo = { title: "22", artist: "Taylor Swift" };
+  expect(plainlyFound("22 taylor swift", twentyTwo)).toBe(true);
+  expect(plainlyFound("21 taylor swift", twentyTwo)).toBe(false);
 });
 
 test("small talk, steering and nonsense get a fixed answer", () => {
@@ -346,20 +386,30 @@ test("a song by name is added when the search plainly found it", async () => {
       };
     },
   } as unknown as Coordinator;
+  const agent = { agentAvailable: true };
   expect(
-    await runMentionCommand(coordinator, "U1", {
-      type: "play",
-      query: "bluebrry",
-      strict: true,
-    }),
+    await runMentionCommand(
+      coordinator,
+      "U1",
+      { type: "play", query: "bluebrry" },
+      agent,
+    ),
   ).toEqual({ ok: true, text: "Added *Blueberry Faygo* by Lil Mosey." });
-  // a bare name the search can't place is the agent's
+  // a name the search can't place is the agent's
+  expect(
+    await runMentionCommand(
+      coordinator,
+      "U1",
+      { type: "play", query: "orange juice" },
+      agent,
+    ),
+  ).toMatchObject({ agent: true });
+  // with no agent, the first song found is added
   expect(
     await runMentionCommand(coordinator, "U1", {
       type: "play",
-      query: "sad vibes",
-      strict: true,
+      query: "orange juice",
     }),
-  ).toMatchObject({ agent: true });
-  expect(added).toEqual(["song_1"]);
+  ).toMatchObject({ ok: true });
+  expect(added).toEqual(["song_1", "song_2"]);
 });
