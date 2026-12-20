@@ -114,10 +114,19 @@ export async function prerender(input: string, output: string, gain: number) {
         stderr.trim().split("\n").at(-1) || `ffmpeg exited ${code}`,
       );
     }
-    // The last part-filled packet, padded with silence.
+    // The last part-filled packet, padded with silence, then silence until
+    // the end has come out of the compressor's look-ahead too, as it does
+    // live. Past that the compressor only gives silence, so it stops there.
+    let trailing = 0;
     if (filled > 0) {
+      trailing = packetFrames - filled / 8;
       frame.fill(0, filled / 4);
       flush();
+    }
+    while (trailing < compressor.latencyFrames) {
+      frame.fill(0);
+      flush();
+      trailing += packetFrames;
     }
     await writer.end();
     if (!packets) throw new Error("No audio to render");

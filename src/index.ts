@@ -2675,10 +2675,8 @@ async function mediaRoutes(
       : notFound();
   }
   if (url.pathname.startsWith("/packets/")) {
-    const path = runtime?.coordinator?.packetsPath(
-      url.pathname.slice(9),
-      token,
-    );
+    const [entryId = "", render = ""] = url.pathname.slice(9).split("/");
+    const path = runtime?.coordinator?.packetsPath(entryId, render, token);
     return path && (await Bun.file(path).exists())
       ? new Response(Bun.file(path), {
           headers: {

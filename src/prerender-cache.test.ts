@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePackets } from "./native-media/prerender.ts";
@@ -63,3 +70,59 @@ test("a packet file that isn't one is turned away", () => {
   ]);
   expect(parsePackets(truncated)).toBeUndefined();
 });
+
+test("on startup, leftovers go and the directory is brought under its limit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "prerender-"));
+  try {
+    const cache = join(dir, "cache");
+    mkdirSync(cache);
+    writeFileSync(join(cache, "old.pkt"), Buffer.alloc(600));
+    utimesSync(join(cache, "old.pkt"), new Date(1_000), new Date(1_000));
+    writeFileSync(join(cache, "new.pkt"), Buffer.alloc(600));
+    writeFileSync(join(cache, "new.pkt.123.tmp"), Buffer.alloc(600));
+    const prerender = new PrerenderCache(cache, 1_000);
+    expect(await prerender.request(join(dir, "missing"), 1)).toBeUndefined();
+    expect(readdirSync(cache)).toEqual(["new.pkt"]);
+    // Off, it leaves the directory alone.
+    writeFileSync(join(cache, "other.pkt"), Buffer.alloc(600));
+    new PrerenderCache(cache, 0);
+    await Bun.sleep(10);
+    expect(readdirSync(cache).sort()).toEqual(["new.pkt", "other.pkt"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!hasFfmpeg)(
+  "a song bigger than the whole limit is not made again and again",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "prerender-"));
+    try {
+      const song = join(dir, "song.opus");
+      Bun.spawnSync([
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=440:d=2",
+        "-ac",
+        "2",
+        "-c:a",
+        "libopus",
+        song,
+      ]);
+      const prerender = new PrerenderCache(join(dir, "cache"), 100);
+      expect(await prerender.request(song, 0.5)).toBeUndefined();
+      const startedAt = performance.now();
+      expect(await prerender.request(song, 0.5)).toBeUndefined();
+      // Turned away up front, with no renderer run for it.
+      expect(performance.now() - startedAt).toBeLessThan(50);
+      expect(readdirSync(join(dir, "cache"))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);

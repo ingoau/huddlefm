@@ -104,7 +104,11 @@ export class Compressor {
       maxDelayFrames - 1,
       Math.floor(preDelaySeconds * sampleRate),
     );
+    this.latencyFrames = this.writeIndex;
   }
+
+  /** Frames the look-ahead holds back: a sample comes out this much later. */
+  readonly latencyFrames: number;
 
   /** Output level in dB, before makeup, for a steady input level in dB. */
   curve(input: number) {

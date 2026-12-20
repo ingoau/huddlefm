@@ -20,6 +20,10 @@ const maxSeconds = 20 * 60;
 export class PrerenderCache {
   private running = new Map<string, Promise<string | undefined>>();
   private work: Promise<unknown> = Promise.resolve();
+  /** Files that came out bigger than the whole limit, not to be made again. */
+  private oversized = new Set<string>();
+  /** Startup's clean-up, which requests wait for. */
+  private ready: Promise<void>;
 
   constructor(
     private directory: string,
@@ -30,7 +34,9 @@ export class PrerenderCache {
       process.execPath,
       new URL("./native-media/prerender.ts", import.meta.url).pathname,
     ],
-  ) {}
+  ) {
+    this.ready = this.enabled ? this.cleanUp() : Promise.resolve();
+  }
 
   get enabled() {
     return this.maxBytes > 0;
@@ -42,11 +48,13 @@ export class PrerenderCache {
    */
   async request(filePath: string, gain: number, durationSeconds?: number) {
     if (!this.enabled || !(gain >= 0)) return undefined;
+    await this.ready;
     if (durationSeconds && durationSeconds > maxSeconds) return undefined;
     const info = await stat(filePath).catch(() => undefined);
     if (!info?.isFile()) return undefined;
     const key = `${info.dev}-${info.ino}-${info.size}-${Math.round(info.mtimeMs)}-${gain.toFixed(5)}`;
     const output = `${this.directory}/${key}.pkt`;
+    if (this.oversized.has(output)) return undefined;
     const existing = this.running.get(key);
     if (existing) return existing;
     const done = this.make(filePath, output).finally(() =>
@@ -86,6 +94,9 @@ export class PrerenderCache {
       child.exited,
       new Response(child.stderr).text().catch(() => ""),
     ]);
+    // A renderer stopped part way, as by the timeout, leaves its temporary
+    // file behind (see native-media/prerender.ts).
+    await rm(`${output}.${child.pid}.tmp`, { force: true }).catch(() => {});
     if (code !== 0 || !(await Bun.file(output).exists())) {
       log.warn(
         { event: "prerender_failed", code, error: stderr.trim().slice(-300) },
@@ -98,7 +109,29 @@ export class PrerenderCache {
       "Song encoded ahead of time",
     );
     await this.prune();
+    // Pruning goes oldest first, so this one only goes when it alone is over
+    // the limit: it would only be made and removed again.
+    if (!(await Bun.file(output).exists())) {
+      this.oversized.add(output);
+      return undefined;
+    }
     return output;
+  }
+
+  /**
+   * Removes what renderers that never finished left behind, and brings the
+   * directory under its limit, which may have been lowered since it filled.
+   */
+  private async cleanUp() {
+    const names = await readdir(this.directory).catch(() => [] as string[]);
+    await Promise.all(
+      names
+        .filter((name) => name.endsWith(".tmp"))
+        .map((name) =>
+          rm(`${this.directory}/${name}`, { force: true }).catch(() => {}),
+        ),
+    );
+    await this.prune();
   }
 
   private gainOf(output: string) {

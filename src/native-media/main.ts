@@ -362,6 +362,20 @@ async function startPacer(audio: AudioEngine, chime: ChimeLink) {
       // Nothing playing: the silence from before goes out again, rather
       // than the encoder working through zeros at full effort every frame.
       let packet = stored ?? silence;
+      // Just back from stored packets: the encoder last heard the sound from
+      // before they took over, so it hears what they played first.
+      const primer = samples && audio.takePrimer();
+      if (primer)
+        for (
+          let offset = 0;
+          offset < primer.length;
+          offset += frameSamples * 2
+        ) {
+          const frame = primer.slice(offset, offset + frameSamples * 2);
+          for (let index = 0; index < frame.length; index++)
+            frame[index] = Math.max(-1, Math.min(1, frame[index]!));
+          opus.encodeFloat(frame);
+        }
       if (samples && !audio.resting) {
         for (let index = 0; index < samples.length; index++)
           samples[index] = Math.max(-1, Math.min(1, samples[index]!));

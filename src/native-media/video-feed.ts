@@ -246,7 +246,11 @@ export class VideoFeed {
     if (!this.encoder || this.awaitingKeyframe || this.keyframeTimer) return;
     const now = performance.now();
     const scheduledAt = this.keyframeAt + keyframeSeconds * 1_000;
-    if (scheduledAt - now <= scheduledKeyframeSoonMs) return;
+    // Only a keyframe still to come answers it; an overdue one means the
+    // encoder is behind, and a restart may be what gets it going again.
+    const untilScheduled = scheduledAt - now;
+    if (untilScheduled >= 0 && untilScheduled <= scheduledKeyframeSoonMs)
+      return;
     const wait = this.restartAt + minRestartGapMs - now;
     this.keyframeTimer = setTimeout(
       () => {

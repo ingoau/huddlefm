@@ -658,11 +658,56 @@ describe("stored packets", () => {
     // gets ready, then rendering takes over from exactly there.
     engine.setVolume(0.5);
     const after = run(1);
+    // One decoder, opened where playback was, and no other for the
+    // handover: rounding in the positions isn't read as a seek back.
     expect(decoders.length).toBe(live + 1);
-    expect(decoders.at(-1)!.start).toBeCloseTo(1.4, 5);
+    expect(decoders.at(-1)!.start).toBeCloseTo(1, 5);
     expect(after.slice(0, 20).every((packet) => packet !== null)).toBeTrue();
     expect(after.slice(20).every((packet) => packet === null)).toBeTrue();
     expect(events.some((event) => event.type === "track_ended")).toBeFalse();
+    // What stored packets played since then went through the compressor,
+    // and is there for the live encoder to hear first.
+    const primer = engine.takePrimer();
+    expect(primer?.length).toBe(960 * 3 * 2);
+    expect(primer!.some((sample) => sample !== 0)).toBeTrue();
+    expect(engine.takePrimer()).toBeUndefined();
+  });
+
+  test("wait for a slow decoder before handing over", async () => {
+    const { engine, decoders, run } = storedSetup();
+    engine.setVolume(0.35);
+    const gain = 10 ** (2 * (0.35 - 1));
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain });
+    await Bun.sleep(0);
+    run(1);
+    engine.setVolume(0.5);
+    run(0.02);
+    const resume = decoders.at(-1)!;
+    resume.available = 0;
+    // Past the handover point, the stored packets play on.
+    expect(run(1).every((packet) => packet !== null)).toBeTrue();
+    resume.available = Infinity;
+    expect(run(0.02)).toEqual([null]);
+    expect(decoders.at(-1)).toBe(resume);
+  });
+
+  test("open the decoder again when the one opened ahead fails", async () => {
+    const { engine, events, decoders, run } = storedSetup();
+    engine.setVolume(0.35);
+    const gain = 10 ** (2 * (0.35 - 1));
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain });
+    await Bun.sleep(0);
+    run(1);
+    engine.setVolume(0.5);
+    run(0.02);
+    const failed = decoders.at(-1)!;
+    failed.error = "boom";
+    const sent = run(1);
+    expect(decoders.at(-1)).not.toBe(failed);
+    expect(sent.some((packet) => packet === null)).toBeTrue();
+    expect(events.some((event) => event.type === "track_error")).toBeFalse();
   });
 
   test("never play at another gain", async () => {

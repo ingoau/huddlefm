@@ -7026,19 +7026,29 @@ export class Coordinator {
     if (!path || this.inactive() || entry.filePath !== filePath) return;
     if (entry !== this.current && !this.queue.includes(entry)) return;
     entry.storedPackets = path;
+    // The file's own name goes in the link too, so a fetch for this gain
+    // can't be answered with a file made later for another.
+    const render = path.slice(path.lastIndexOf("/") + 1, -".pkt".length);
     this.mediaSend({
       type: "packets",
       entryId: entry.id,
-      url: `http://127.0.0.1:${this.config.port}/packets/${entry.id}?token=${encodeURIComponent(this.mediaToken)}`,
+      url: `http://127.0.0.1:${this.config.port}/packets/${entry.id}/${render}?token=${encodeURIComponent(this.mediaToken)}`,
       gain,
     });
   }
 
-  /** The stored packets the media process fetches, as audioPath() is. */
-  packetsPath(entryId: string, token: string) {
+  /**
+   * The stored packets the media process fetches, as audioPath() is: only
+   * while they are still the ones `render` names.
+   */
+  packetsPath(entryId: string, render: string, token: string) {
     if (token !== this.mediaToken) return;
-    return [this.current, ...this.queue].find((entry) => entry?.id === entryId)
-      ?.storedPackets;
+    const path = [this.current, ...this.queue].find(
+      (entry) => entry?.id === entryId,
+    )?.storedPackets;
+    if (!path || path.slice(path.lastIndexOf("/") + 1) !== `${render}.pkt`)
+      return;
+    return path;
   }
 
   private mediaUrl(entry: Entry) {
