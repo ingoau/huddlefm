@@ -939,8 +939,9 @@ export class AudioEngine {
           deck.decoder.error ||
           deck.position - deck.resumeAt! >= resumeWaitSeconds
         ) {
-          // Ready, failed again (render() reports it), or too late to wait
-          // for: rendering takes over from here.
+          // A terminal error must reach renderDeck rather than letting
+          // syncDecoder seek on the failed decoder and open a third one.
+          if (deck.decoder.error) deck.decoderPosition = undefined;
           this.leaveStored(deck);
           return undefined;
         }

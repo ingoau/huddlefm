@@ -710,6 +710,31 @@ describe("stored packets", () => {
     expect(events.some((event) => event.type === "track_error")).toBeFalse();
   });
 
+  test("reports the second handover failure without opening a third decoder", async () => {
+    const { engine, events, decoders, run } = storedSetup();
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    run(1);
+    engine.setVolume(0.5);
+    run(0.02);
+    const first = decoders.at(-1)!;
+    first.error = "first failure";
+    run(0.5);
+    const second = decoders.at(-1)!;
+    expect(second).not.toBe(first);
+    second.error = "retry failed";
+    run(1);
+    expect(decoders.at(-1)).toBe(second);
+    expect(events.filter((event) => event.type === "track_error")).toEqual([
+      {
+        type: "track_error",
+        details: { entryId: "a", message: "retry failed" },
+      },
+    ]);
+  });
+
   test("never play at another gain", async () => {
     const { engine, run } = storedSetup(2);
     engine.setVolume(0.35);
