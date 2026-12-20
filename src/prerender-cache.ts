@@ -97,11 +97,20 @@ export class PrerenderCache {
     // A renderer stopped part way, as by the timeout, leaves its temporary
     // file behind (see native-media/prerender.ts).
     await rm(`${output}.${child.pid}.tmp`, { force: true }).catch(() => {});
-    if (code !== 0 || !(await Bun.file(output).exists())) {
+    const rendered =
+      code === 0 ? await stat(output).catch(() => undefined) : undefined;
+    if (!rendered?.isFile()) {
       log.warn(
         { event: "prerender_failed", code, error: stderr.trim().slice(-300) },
         "Song could not be encoded ahead of time; it plays as before",
       );
+      return undefined;
+    }
+    // Only an actual size above the whole limit is permanent for this key.
+    // Discard it before pruning so it cannot evict useful packet files.
+    if (rendered.size > this.maxBytes) {
+      this.oversized.add(output);
+      await rm(output, { force: true }).catch(() => {});
       return undefined;
     }
     log.debug(
@@ -109,13 +118,7 @@ export class PrerenderCache {
       "Song encoded ahead of time",
     );
     await this.prune();
-    // Pruning goes oldest first, so this one only goes when it alone is over
-    // the limit: it would only be made and removed again.
-    if (!(await Bun.file(output).exists())) {
-      this.oversized.add(output);
-      return undefined;
-    }
-    return output;
+    return (await Bun.file(output).exists()) ? output : undefined;
   }
 
   /**

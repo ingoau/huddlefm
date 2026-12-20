@@ -247,9 +247,6 @@ const steering = [
 
 // Number words a request may count copies with, and their values.
 const countWords: Record<string, number> = {
-  once: 1,
-  twice: 2,
-  thrice: 3,
   one: 1,
   two: 2,
   three: 3,
@@ -262,31 +259,67 @@ const countWords: Record<string, number> = {
   ten: 10,
   eleven: 11,
   twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
   twenty: 20,
+  thirty: 30,
+  forty: 40,
   fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
   hundred: 100,
   thousand: 1000,
   million: 1000000,
 };
-const countWord = Object.keys(countWords).join("|");
 
-/**
- * How many copies `text` asks for ("150 times", "x150", "× 15000", "3x",
- * "twice", "a hundred times"), or undefined when it asks for no count.
- */
+/** The largest stated repeat count, or undefined when there is no count. */
 function copyCount(text: string) {
   const lower = text.toLowerCase();
-  const counts = [
-    ...lower.matchAll(/(\d[\d,]*)\s*(?:x|×|times)(?![a-z])/g),
-    ...lower.matchAll(/(?:^|\s)(?:x|×)\s*(\d[\d,]*)/g),
-  ].map((match) => Number(match[1]!.replaceAll(",", "")));
-  for (const match of lower.matchAll(
-    new RegExp(`\\b(?:(?:a|${countWord})\\s+)?(${countWord})\\s+times\\b`, "g"),
-  ))
-    counts.push(countWords[match[1]!]!);
-  if (/\b(?:twice|thrice)\b/.test(lower))
-    counts.push(/\btwice\b/.test(lower) ? 2 : 3);
-  return counts.length ? Math.max(...counts) : undefined;
+  let largest: number | undefined;
+  const record = (count: number) => {
+    largest = Math.max(largest ?? 0, count);
+  };
+  // Read each run of digits once. Only check the suffix at the end of it,
+  // rather than retrying it from each digit of a non-count number.
+  const suffix = /\s*(?:x|×|times|copies)(?![a-z])/y;
+  for (const match of lower.matchAll(/\d[\d,]*/g)) {
+    suffix.lastIndex = match.index + match[0].length;
+    if (suffix.test(lower)) record(Number(match[0].replaceAll(",", "")));
+  }
+  for (const match of lower.matchAll(/(?:^|\s)(?:x|×)\s*(\d[\d,]*)/g))
+    record(Number(match[1]!.replaceAll(",", "")));
+
+  // Read the full adjacent number phrase before "times" or "copies".
+  let end = 0;
+  let group = 0;
+  let total = 0;
+  for (const { 0: word, index } of lower.matchAll(/\b[a-z]+\b/g)) {
+    if (!/^[\s-]+$/.test(lower.slice(end, index))) group = total = 0;
+    end = index + word.length;
+    const number = Object.hasOwn(countWords, word) ? countWords[word]! : 0;
+    if (number >= 1_000) {
+      total += (group || 1) * number;
+      group = 0;
+    } else if (number === 100) {
+      group = (group || 1) * number;
+    } else if (number) {
+      group += number;
+    } else if (word !== "and" && word !== "a") {
+      if ((word === "times" || word === "copies") && total + group > 0)
+        record(total + group);
+      if (word === "twice" || word === "thrice")
+        record(word === "twice" ? 2 : 3);
+      group = total = 0;
+    }
+  }
+  return largest;
 }
 
 /** Asks for more copies than anyone needs. */

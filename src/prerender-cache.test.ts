@@ -93,6 +93,49 @@ test("on startup, leftovers go and the directory is brought under its limit", as
   }
 });
 
+test("eviction does not mark an in-limit render as oversized", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "prerender-"));
+  try {
+    const cache = join(dir, "cache");
+    const song = join(dir, "song");
+    const script = join(dir, "renderer.ts");
+    mkdirSync(cache);
+    const recent = join(cache, "recent.pkt");
+    writeFileSync(recent, Buffer.alloc(60));
+    writeFileSync(song, Buffer.alloc(60));
+    writeFileSync(
+      script,
+      `import { copyFileSync, utimesSync } from "node:fs";
+      const [input, output] = process.argv.slice(2);
+      copyFileSync(input, output);
+      utimesSync(output, new Date(1000), new Date(1000));`,
+    );
+    const prerender = new PrerenderCache(cache, 100, [
+      process.execPath,
+      script,
+    ]);
+    expect(await prerender.request(song, 0.5)).toBeUndefined();
+    expect(readdirSync(cache)).toEqual(["recent.pkt"]);
+    rmSync(recent);
+    expect(await prerender.request(song, 0.5)).toBeDefined();
+
+    // A genuinely oversized packet file is discarded without removing
+    // other cached songs, even when that new file would sort last in LRU.
+    const huge = join(dir, "huge");
+    writeFileSync(huge, Buffer.alloc(120));
+    writeFileSync(
+      script,
+      `import { copyFileSync } from "node:fs";
+      copyFileSync(...process.argv.slice(2, 4));`,
+    );
+    const saved = readdirSync(cache);
+    expect(await prerender.request(huge, 0.5)).toBeUndefined();
+    expect(readdirSync(cache)).toEqual(saved);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(!hasFfmpeg)(
   "a song bigger than the whole limit is not made again and again",
   async () => {

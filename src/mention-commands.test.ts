@@ -295,6 +295,9 @@ test("several songs, copies, genres and moods are the agent's", () => {
     "play creep x 3",
     "play creep twice",
     "play creep three times",
+    "add two copies of Creep",
+    "add 3 copies of Creep",
+    "play creep ten times",
     "play jazz",
     "play some chill lofi",
     "play hip hop",
@@ -309,6 +312,10 @@ test("too many copies get the fixed answer", () => {
     "play creep a hundred times",
     "play creep fifty times",
     "play creep x 11",
+    "play creep twenty one times",
+    "play creep twenty-one times",
+    "play creep one hundred and one times",
+    "add eleven copies of Creep",
   ])
     expect(parseMentionCommand(text)).toEqual({
       type: "reply",
