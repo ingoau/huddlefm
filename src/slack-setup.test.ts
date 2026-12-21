@@ -27,6 +27,10 @@ function fakeSlack(overrides: Record<string, Handler> = {}) {
       token === "xoxp-dead"
         ? { ok: false, error: "token_revoked" }
         : { ok: true, user_id: "U1", team_id: "T1" },
+    "apps.connections.open": (_fields, token) =>
+      token === "xapp-dead"
+        ? { ok: false, error: "invalid_auth" }
+        : { ok: true, url: "wss://example" },
     "apps.manifest.create": () => ({ ok: true, app_id: `A${++apps}` }),
     "apps.manifest.update": () => ({ ok: true, permissions_updated: false }),
     "apps.icon.set": () => ({ ok: true }),
@@ -160,7 +164,11 @@ test("reuses a saved app whose tokens still work", async () => {
     xoxp: "xoxp-saved",
     xapp: "xapp-saved",
   });
-  expect(slack.methods()).toEqual(["auth.test", "auth.test"]);
+  expect(slack.methods()).toEqual([
+    "auth.test",
+    "auth.test",
+    "apps.connections.open",
+  ]);
 });
 
 test("installs again when the saved user token was revoked", async () => {
@@ -186,6 +194,7 @@ test("a manifest change without new permissions keeps the tokens", async () => {
     "auth.test",
     "apps.manifest.update",
     "auth.test",
+    "apps.connections.open",
   ]);
   expect(store.saved?.manifest).toBe(version);
   expect(store.saved?.installedManifest).toBe(version);
@@ -205,6 +214,7 @@ test("new permissions are installed for fresh tokens", async () => {
     "auth.test",
     "apps.manifest.update",
     "auth.test",
+    "apps.connections.open",
     "apps.developerInstall",
   ]);
   expect(store.saved?.installedManifest).toBe(version);
@@ -408,7 +418,9 @@ test("session calls send the client token and cookie, tokens go alone", async ()
   expect(form.get("token")).toBe("xoxc-1");
   expect(form.get("manifest")).toBe("{}");
   expect(requests[1]!.headers.get("cookie")).toBeNull();
-  expect((await requests[1]!.formData()).get("token")).toBe("xoxp-1");
+  expect(requests[1]!.headers.get("authorization")).toBe("Bearer xoxp-1");
+  expect((await requests[1]!.formData()).get("token")).toBeNull();
+  expect(requests[0]!.signal).toBeDefined();
 });
 
 test("the store keeps one Slack app", () => {
@@ -596,4 +608,42 @@ test("a token Slack says is gone for another reason is replaced", async () => {
     xoxp: "xoxp-1",
     xapp: "xapp-1",
   });
+});
+
+test("a dead app-level token is replaced too", async () => {
+  const slack = fakeSlack();
+  const store = memoryStore({ ...installed, appToken: "xapp-dead" });
+  expect(await setUp(slack, store)).toEqual({ xoxp: "xoxp-1", xapp: "xapp-1" });
+});
+
+test("an app recreated during an upgrade gets the full approval wait", async () => {
+  let first = true;
+  const slack = approvalSlack(undefined, "approved", {
+    "apps.manifest.update": () => ({ ok: true, permissions_updated: true }),
+  });
+  const install = slack.call;
+  let clock = 0;
+  const store = memoryStore({
+    ...installed,
+    manifest: "old",
+    installedManifest: "old",
+  });
+  await expect(
+    setUpSlackApp({
+      call: async (method, fields, token) => {
+        if (method === "apps.developerInstall" && first) {
+          first = false;
+          return { ok: false, error: "app_not_found" };
+        }
+        return install(method, fields, token);
+      },
+      store,
+      icon: async () => new Blob([]),
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    }),
+  ).rejects.toThrow("needs a Slack admin");
+  expect(clock).toBeGreaterThanOrEqual(5 * 60_000);
 });

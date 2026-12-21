@@ -98,17 +98,22 @@ export type SlackCall = (
 export function sessionCall(
   session: { workspaceUrl: string; xoxc: string; xoxd: string },
   fetchImpl: typeof fetch = fetch,
+  // A stalled call must not hold startup past the setup's own deadlines.
+  timeoutMs = 20_000,
 ): SlackCall {
   return async (method, fields = {}, token) => {
     const form = new FormData();
-    form.set("token", token ?? session.xoxc);
+    if (!token) form.set("token", session.xoxc);
     for (const [key, value] of Object.entries(fields)) form.set(key, value);
     const response = await fetchImpl(
       new URL(`/api/${method}`, session.workspaceUrl),
       {
         method: "POST",
-        headers: token ? undefined : { cookie: `d=${session.xoxd}` },
+        headers: token
+          ? { authorization: `Bearer ${token}` }
+          : { cookie: `d=${session.xoxd}` },
         body: form,
+        signal: AbortSignal.timeout(timeoutMs),
       },
     );
     const body = await response.text();
@@ -274,14 +279,19 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     }
   };
 
-  const tokenWorks = async (token: string) => {
-    const result = await call("auth.test", {}, token);
-    if (result.ok) return result.user_id === userId;
+  // Whether a saved token still works: the user token as the bot, checked
+  // with auth.test, or the app-level token, by opening a Socket Mode URL.
+  const tokenWorks = async (
+    token: string,
+    method: "auth.test" | "apps.connections.open",
+  ) => {
+    const result = await call(method, {}, token);
+    if (result.ok) return method !== "auth.test" || result.user_id === userId;
     if (!tokenUnsure.has(String(result.error))) return false;
     // A passing hiccup is no reason to install again.
     log.warn(
       { event: "slack_app_token_check_failed", error: result.error },
-      "Could not check the Slack app's user token",
+      "Could not check a Slack app token",
     );
     return true;
   };
@@ -324,7 +334,10 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
   if (!app.iconSet) app = await setIcon(app);
 
   let previous =
-    app.userToken && app.appToken && (await tokenWorks(app.userToken))
+    app.userToken &&
+    app.appToken &&
+    (await tokenWorks(app.userToken, "auth.test")) &&
+    (await tokenWorks(app.appToken, "apps.connections.open"))
       ? { xoxp: app.userToken, xapp: app.appToken }
       : undefined;
   // Tokens granted for an older manifest still do what they did, so they
@@ -361,7 +374,7 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
 
   // One wait covers the whole install. With tokens to carry on with it is
   // short, so a restart isn't held up while a change waits on an admin.
-  const deadline =
+  let deadline =
     now() +
     (previous ? Math.min(approvalWaitMs, upgradeWaitMs) : approvalWaitMs);
   let recreated = false;
@@ -395,6 +408,8 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
       recreated = true;
       previous = undefined;
       app = await setIcon(await create());
+      // A new app has no tokens to carry on with, so it gets the full wait.
+      deadline = now() + approvalWaitMs;
       continue;
     }
 

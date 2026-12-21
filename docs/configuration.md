@@ -13,7 +13,7 @@ Every option HuddleFM reads from `.env`. Only the Slack credentials are required
 
 ## Your own Slack app
 
-HuddleFM makes and installs its own Slack app unless both of these are set, for an app you made yourself. It needs the user scopes in [`src/slack-setup.ts`](../src/slack-setup.ts), Socket Mode and interactivity.
+HuddleFM makes and installs its own Slack app unless both of these are set, for an app you made yourself. Set both or neither: startup fails if only one is set. It needs the user scopes in [`src/slack-setup.ts`](../src/slack-setup.ts), Socket Mode and interactivity.
 
 | Variable     | Purpose                                        |
 | ------------ | ---------------------------------------------- |
