@@ -53,7 +53,7 @@ SLACK_XOXC=xoxc-...   # Browser session token
 SLACK_XOXD=xoxd-...   # Browser `d` cookie for that session
 ```
 
-On first start, HuddleFM creates a Slack app called HuddleFM as the bot user, installs it, and keeps its tokens in `data/`. If your workspace needs an admin to approve apps, it asks once and waits up to five minutes. If approval hasn't come by then, it exits, and each restart checks again without asking again. When a new version of HuddleFM needs more permissions, it updates the app and installs it again the same way.
+On first start, HuddleFM creates a Slack app called HuddleFM as the bot user, installs it, and keeps its tokens in `data/`. If your workspace needs an admin to approve apps, it asks once and waits up to five minutes. If approval hasn't come by then, it exits, and each restart checks again without asking again. When a new version of HuddleFM needs more permissions, it updates the app and asks again, carrying on with the permissions it has until they're approved.
 
 On Enterprise Grid, also set `SLACK_ENTERPRISE_XOXC` and `SLACK_TEAM_ID`, and keep `SLACK_XOXC` set, since that's what sets up the app. To use an app you made yourself instead, set its user token as `SLACK_XOXP` and its app-level token as `SLACK_XAPP`; it must belong to the same Slack user, which HuddleFM checks on startup.
 
