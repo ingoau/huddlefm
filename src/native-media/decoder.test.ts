@@ -93,6 +93,15 @@ test("reads the input's duration from the decoder without probing it again", asy
   expect(log.start).toBe(-0.007);
 });
 
+test("a duration without a starting timestamp is still usable", async () => {
+  const log = new FfmpegLog(
+    new Response("[info] Duration: 00:01:02.50, bitrate: 128 kb/s\n").body!,
+  );
+  await log.done;
+  expect(log.duration).toBe(62.5);
+  expect(log.start).toBeUndefined();
+});
+
 test.skipIf(!Bun.which("ffmpeg"))(
   "closing a decoder ends its ffmpeg even when the pipe is full",
   async () => {

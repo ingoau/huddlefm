@@ -725,6 +725,35 @@ test("doesn't extract an autoplay pick that is already cached", async () => {
   expect(keys).toHaveLength(1);
 });
 
+test("a failed download releases the next huddle waiting for the same audio", async () => {
+  const catalog = new TrackCatalog({
+    durationSeconds: 1200,
+    downloadBytes: 100_000_000,
+    mediaCacheBytes: 100_000_000,
+  });
+  const gate = Promise.withResolvers<void>();
+  const started: string[] = [];
+  Reflect.set(
+    catalog,
+    "download",
+    async (_track: unknown, _dir: string, id: string) => {
+      started.push(id);
+      if (id === "a") {
+        await gate.promise;
+        throw new Error("interrupted");
+      }
+      return id;
+    },
+  );
+  const first = catalog.prepare(queuedTrack, "one", "a");
+  const second = catalog.prepare(queuedTrack, "two", "b");
+  expect(started).toEqual(["a"]);
+  gate.resolve();
+  await expect(first).rejects.toThrow("interrupted");
+  expect(await second).toBe("b");
+  expect(started).toEqual(["a", "b"]);
+});
+
 test("limits track preparation globally and prioritizes queued work", async () => {
   const catalog = testCatalog();
   const gates = new Map(
@@ -3091,7 +3120,7 @@ async function fakeProxy(
 }
 
 test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
-  "a direct audio file uses the proxy once per reader, then replays from the cache",
+  "a verified direct audio file uses one proxied request across resolution, preparation and replay",
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "huddlefm-direct-"));
     const body = await readFile(await audioFixture(directory));
@@ -3111,6 +3140,7 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
     });
     try {
       await Reflect.get(catalog, "cache").initialize();
+      Reflect.set(catalog, "warmingDirectory", join(directory, "warming"));
       Reflect.set(catalog, "proxy", proxy);
       const url = "http://93.184.216.34/song.opus";
       let extractions = 0;
@@ -3135,11 +3165,55 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
       expect(repeat.title).not.toBe("Changed");
       const second = await catalog.prepare(repeat, directory, "two");
       expect(await readFile(second)).toEqual(await readFile(file));
-      expect(extractions).toBe(1);
-      expect(proxy.requested).toEqual([url, url]);
+      expect(extractions).toBe(0);
+      expect(proxy.requested).toEqual([url]);
+      expect(await readdir(join(directory, "warming"))).toEqual([]);
+      await catalog.resolveUrl(url + "?unused");
+      expect(await readdir(join(directory, "warming"))).toHaveLength(1);
+      await catalog.close();
+      expect(await readdir(join(directory, "warming"))).toEqual([]);
     } finally {
       await proxy.close();
       forgetPreparedMedia(directory);
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
+  "direct links honor duration limits and a mismatched container falls back without leaving a file",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-verify-"));
+    const body = await readFile(await audioFixture(directory));
+    const proxy = await fakeProxy(() => ({
+      status: 200,
+      body,
+      headers: {
+        "content-type": "audio/ogg",
+        "content-length": String(body.length),
+      },
+    }));
+    const catalog = new TrackCatalog({
+      durationSeconds: 1,
+      downloadBytes: 100_000_000,
+    });
+    const warming = join(directory, "warming");
+    Reflect.set(catalog, "warmingDirectory", warming);
+    Reflect.set(catalog, "proxy", proxy);
+    Reflect.set(catalog, "extractJson", async () => {
+      throw new Error("normal extractor");
+    });
+    try {
+      await expect(
+        catalog.resolveUrl("http://93.184.216.34/song.opus"),
+      ).rejects.toThrow("more than");
+      await expect(
+        catalog.resolveUrl("http://93.184.216.34/song.mp3"),
+      ).rejects.toThrow("normal extractor");
+      expect(await readdir(warming)).toEqual([]);
+      expect(Reflect.get(catalog, "activePreparations")).toBe(0);
+    } finally {
+      await catalog.close();
       await rm(directory, { recursive: true, force: true });
     }
   },
@@ -3163,6 +3237,19 @@ test("direct audio honors size limits, declines redirects and cleans up cancelle
   globalThis.fetch = (async (_url, init) => {
     expect(init?.redirect).toBe("manual");
     if (mode === "redirect") return Response.redirect("http://localhost/");
+    if (mode === "body") {
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(new Uint8Array([1, 2]));
+            await Bun.sleep(40);
+            controller.enqueue(new Uint8Array([3, 4]));
+            controller.close();
+          },
+        }),
+        { headers: { "content-length": "4", "content-type": "audio/mpeg" } },
+      );
+    }
     if (mode === "cancel") {
       cancel.abort();
       throw new Error("cancelled");
@@ -3175,9 +3262,14 @@ test("direct audio honors size limits, declines redirects and cleans up cancelle
     await expect(direct(url, "mp3", limit)).rejects.toThrow("too big");
     mode = "redirect";
     expect(await direct(url, "mp3", limit)).toBeUndefined();
+    mode = "body";
+    expect(await direct(url, "mp3", limit, undefined, 3)).toBeUndefined();
+    const file = await direct(url, "mp3", limit);
+    expect(Array.from(await readFile(file))).toEqual([1, 2, 3, 4]);
+    await rm(file);
     mode = "cancel";
     await expect(direct(url, "mp3", limit, cancel.signal)).rejects.toThrow(
-      "cancelled",
+      "Track preparation cancelled",
     );
     expect(await readdir(directory)).toEqual([]);
   } finally {

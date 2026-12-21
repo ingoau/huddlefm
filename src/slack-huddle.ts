@@ -333,6 +333,36 @@ export function companionPostingPrefs(userId: string) {
   };
 }
 
+/** Membership and control events can run during recovery, but starting
+ * another session must wait for the saved sessions to claim their calls. */
+export function afterHuddleStartup(
+  handle: (event: HuddleEvent) => void,
+  ready: Promise<void>,
+  restored: Promise<void>,
+) {
+  let started = false;
+  let recovered = false;
+  void ready.then(() => {
+    started = true;
+  });
+  void restored.then(() => {
+    recovered = true;
+  });
+  return (event: HuddleEvent) => {
+    const join =
+      event.type === "HuddleInvited" || event.type === "HuddleStarted";
+    if (join ? recovered : started) return handle(event);
+    void (join ? restored : ready)
+      .then(() => handle(event))
+      .catch((err) =>
+        log.warn(
+          { event: "pending_huddle_event_failed", err },
+          "Failed to process an early huddle event",
+        ),
+      );
+  };
+}
+
 export class SlackHuddleAdapter {
   private socket?: WebSocket;
   private pingTimer?: ReturnType<typeof setInterval>;
@@ -987,25 +1017,38 @@ export class SlackHuddleAdapter {
   // The channel check may grant access, or decline the invitation altogether.
   // Retry a speculative miss after it succeeds, and never record a call here.
   async prefetchInvitedRoom(callId: string) {
+    const startedAt = Date.now();
     try {
-      const info = await this.roomInfo(callId);
-      if (info.ok === true) return info;
-    } catch {}
+      const info = await this.roomInfo(callId, 1_500);
+      if (info.ok === true) return { info, startedAt };
+      log.debug(
+        { event: "room_prefetch_missed", callId, error: info.error },
+        "Room unavailable before access check",
+      );
+    } catch (err) {
+      log.debug(
+        { event: "room_prefetch_failed", callId, err },
+        "Could not prefetch invited room",
+      );
+    }
   }
 
   async joinInvited(
     channelId: string,
     callId: string,
     freeWilly: Record<string, unknown>,
-    prefetched?: Promise<Record<string, unknown> | undefined>,
+    prefetched?: ReturnType<SlackHuddleAdapter["prefetchInvitedRoom"]>,
   ) {
     const startedAt = Date.now();
     log.info(
       { event: "invite_join_started", channelId, callId },
       "Joining invited Slack huddle",
     );
+    const snapshot = await prefetched;
     const joined = normalizeInvitedJoinResponse(
-      (await prefetched) ?? (await this.roomInfo(callId)),
+      snapshot && Date.now() - snapshot.startedAt < 2_000
+        ? snapshot.info
+        : await this.roomInfo(callId),
       channelId,
       freeWilly,
     );
@@ -1042,7 +1085,7 @@ export class SlackHuddleAdapter {
     return participantIds(room.participants);
   }
 
-  private async roomInfo(callId: string) {
+  private async roomInfo(callId: string, timeoutMs = 10_000) {
     const response = await this.post(
       "/api/screenhero.rooms.info",
       formData({
@@ -1052,7 +1095,7 @@ export class SlackHuddleAdapter {
       }),
       // Reconciliation calls this on a timer, so a socket that dies without
       // closing has to surface as a failed pass rather than a hung one.
-      timeoutSignal("slack.screenhero.rooms.info", 10_000),
+      timeoutSignal("slack.screenhero.rooms.info", timeoutMs),
     );
     if (!response.ok)
       throw new Error(`screenhero.rooms.info HTTP ${response.status}`);

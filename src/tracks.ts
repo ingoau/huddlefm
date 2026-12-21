@@ -354,7 +354,7 @@ export type AudioAnalysis = {
 
 // Silence, and the level every quarter second, for the transition bounds.
 const transitionFilters =
-  "silencedetect=noise=-60dB:d=0.25,aresample=1000,asetnsamples=n=250:p=1,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level";
+  "silencedetect=noise=-60dB:d=0.25,aresample=1000,asetnsamples=n=250:p=1,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=print:key=lavfi.astats.Overall.RMS_level";
 
 /**
  * Copies a download's sound into `outputPath` as Matroska, which holds the
@@ -819,10 +819,20 @@ export class TrackCatalog {
   private tokens?: PoTokenServer;
   private cookies?: YouTubeCookies;
   private activePreparations = 0;
-  private preparingAudio = new Set<string>();
+  // A selection may be abandoned without ever reaching preparation.
+  private directFiles = new Map<
+    string,
+    {
+      path: string;
+      tags: EmbeddedMetadata;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private probingFiles = 0;
+  private preparingAudio = new Map<string, ReturnType<typeof setTimeout>>();
   private extractions = new Map<
     string,
-    { info: string; expiresAt: number; video: boolean; track?: TrackMetadata }
+    { info?: string; expiresAt: number; video: boolean; track?: TrackMetadata }
   >();
   private cache: MediaCache;
   private videoCache: MediaCache;
@@ -961,6 +971,9 @@ export class TrackCatalog {
 
   async close() {
     this.closing.abort();
+    await Promise.all(
+      [...this.directFiles.keys()].map((url) => this.discardDirect(url)),
+    );
     await this.tokens?.close();
     await this.proxy?.close();
     this.proxy = undefined;
@@ -1270,22 +1283,25 @@ export class TrackCatalog {
       previous?.track &&
       !previous.video &&
       previous.expiresAt > Date.now() &&
-      this.cache.has(this.cacheKey(previous.track))
+      (this.cache.has(this.cacheKey(previous.track)) ||
+        this.directFiles.has(url.href))
     ) {
       return urlResolved(
         { ...previous.track, sourceInput: url.href },
         startedAt,
       );
     }
-    // On ordinary audio links the extractor usually has only the filename.
-    // Read the tags alongside it. The extractor still decides what we can play.
-    const probing =
-      directAudioExtension(url) && !video ? new AbortController() : undefined;
-    const tags = probing
-      ? probeEmbeddedMetadata(url.href, probing.signal, this.proxyUrl).catch(
-          () => ({}),
-        )
-      : undefined;
+    // Plain audio files can identify themselves. Keep the bytes we probed
+    // so the player doesn't have to fetch the same file a second time.
+    const extension =
+      !video && !youtubeUrl(url.href) && directAudioExtension(url);
+    if (extension && this.proxy) {
+      const file = await this.probeDirect(url, extension, signal);
+      if (file) {
+        this.rememberExtraction(url.href, undefined, false, file);
+        return urlResolved(file, startedAt);
+      }
+    }
     const metadata = await this.extractJson(
       [
         "--dump-single-json",
@@ -1302,12 +1318,7 @@ export class TrackCatalog {
         url.href,
       ],
       signal,
-    ).catch((error) => {
-      probing?.abort();
-      throw error;
-    });
-    if (metadata.webpage_url && metadata.webpage_url !== url.href)
-      probing?.abort();
+    );
     if (metadata._type === "playlist" || metadata.entries)
       throw new TrackError("Playlists are not supported");
     if (metadata.live_status === "is_upcoming")
@@ -1359,9 +1370,7 @@ export class TrackCatalog {
     if (shouldProbeEmbeddedMetadata(track, metadata.extractor))
       track = applyEmbeddedMetadata(
         track,
-        tags && canonicalUrl === url.href
-          ? await tags
-          : await probeEmbeddedMetadata(canonicalUrl, undefined, this.proxyUrl),
+        await probeEmbeddedMetadata(canonicalUrl, signal, this.proxyUrl),
       );
     this.validate(track, video);
     // The extraction is only reused for the download or stream whose format
@@ -2556,19 +2565,22 @@ export class TrackCatalog {
       message: "Track exceeds the download limit",
     };
     const extraction = this.reusableExtraction(track.canonicalUrl);
-    let result = extraction
-      ? await timed("download", () =>
-          this.downloadExtracted(
-            extraction,
-            download,
-            track,
-            directory,
-            entryId,
-            signal,
-            limit,
-          ),
-        )
-      : undefined;
+    const staged = this.takeDirect(track.canonicalUrl);
+    let result = staged
+      ? { stdout: staged.path, stderr: "" }
+      : extraction
+        ? await timed("download", () =>
+            this.downloadExtracted(
+              extraction,
+              download,
+              track,
+              directory,
+              entryId,
+              signal,
+              limit,
+            ),
+          )
+        : undefined;
     const extractionReused = Boolean(result);
     if (!result) {
       try {
@@ -2615,7 +2627,8 @@ export class TrackCatalog {
       let embedded: EmbeddedMetadata | undefined;
       const metadata = keepSource
         ? timed("embedded_metadata", async () => {
-            embedded = await probeEmbeddedMetadata(sourcePath, signal);
+            embedded =
+              staged?.tags ?? (await probeEmbeddedMetadata(sourcePath, signal));
             applyEmbeddedMetadata(track, embedded);
             if (!track.artwork) {
               const coverPath = embeddedArtworkPath(filePath);
@@ -2806,16 +2819,111 @@ export class TrackCatalog {
     }
   }
 
+  private takeDirect(url: string) {
+    const file = this.directFiles.get(url);
+    if (file) {
+      clearTimeout(file.timer);
+      this.directFiles.delete(url);
+    }
+    return file;
+  }
+
+  private async discardDirect(url: string) {
+    const file = this.takeDirect(url);
+    if (file) await rm(file.path, { force: true });
+  }
+
+  private async probeDirect(url: URL, extension: string, signal?: AbortSignal) {
+    // Including in-flight downloads, retain at most 32 MiB on disk.
+    if (
+      this.probingFiles + this.directFiles.size >= 4 ||
+      this.activePreparations >= (this.limits.preparationConcurrency ?? 2)
+    )
+      return;
+    this.probingFiles++;
+    this.activePreparations++;
+    let path: string | undefined;
+    try {
+      await mkdir(this.warmingDirectory, { recursive: true });
+      const abort = signal
+        ? AbortSignal.any([signal, this.closing.signal])
+        : this.closing.signal;
+      path = await this.downloadDirect(
+        url,
+        extension,
+        {
+          directory: this.warmingDirectory,
+          prefix: `link-${crypto.randomUUID()}.`,
+          bytes: this.limits.downloadBytes,
+          message: "Track exceeds the download limit",
+        },
+        abort,
+        8 * 1024 * 1024,
+      );
+      if (!path) return;
+      const probe = await probeAudioFile(path, abort, undefined, true);
+      if (
+        !probe?.tags.duration ||
+        !probe.audioOnly ||
+        probe.format !== audioContainers[extension]
+      )
+        return;
+      const name = url.pathname
+        .split("/")
+        .pop()!
+        .slice(0, -extension.length - 1);
+      let title = name;
+      try {
+        title = decodeURIComponent(name);
+      } catch {
+        // A literal percent sign in a filename is legal on some servers.
+      }
+      const track: TrackMetadata = {
+        canonicalUrl: url.href,
+        sourceInput: url.href,
+        sourceId: title || url.href,
+        title: probe.tags.title || clampName(title || "Untitled"),
+        artist: probe.tags.artist || "Unknown artist",
+        album: probe.tags.album,
+        duration: probe.tags.duration,
+        kind: "song",
+      };
+      this.validate(track);
+
+      abort.throwIfAborted();
+      if (!this.directFiles.has(url.href)) {
+        const timer = setTimeout(
+          () => void this.discardDirect(url.href).catch(() => {}),
+          60_000,
+        );
+        timer.unref();
+        this.directFiles.set(url.href, { path, tags: probe.tags, timer });
+        path = undefined;
+      }
+      return track;
+    } finally {
+      this.probingFiles--;
+      this.activePreparations--;
+      this.startPreparations();
+      if (path) await rm(path, { force: true });
+    }
+  }
+
   private async downloadDirect(
     url: URL,
     extension: string,
     limit: DownloadLimit,
     signal?: AbortSignal,
+    probeLimit?: number,
   ) {
-    await assertPublicUrl(url);
+    // resolveUrl already checked a probe's address. A reused extraction
+    // needs a fresh check. In both cases the proxy validates the actual peer.
+    if (!probeLimit) await assertPublicUrl(url);
     const path = `${limit.directory}/${limit.prefix}${extension}`;
     let response: Response | undefined;
     let complete = false;
+    const headers = new AbortController();
+    const deadline = setTimeout(() => headers.abort(), 10_000);
     try {
       response = await fetch(url, {
         proxy: this.proxyUrl,
@@ -2823,8 +2931,12 @@ export class TrackCatalog {
         keepalive: false,
         redirect: "manual",
         headers: { "Accept-Encoding": "identity" },
-        signal: timeoutSignal("audio.download", 30_000, signal),
+        signal: AbortSignal.any([
+          headers.signal,
+          timeoutSignal("audio.download", 180_000, signal),
+        ]),
       });
+      clearTimeout(deadline);
       const bytes = Number(response.headers.get("content-length"));
       if (
         response.status !== 200 ||
@@ -2839,15 +2951,18 @@ export class TrackCatalog {
       )
         return;
       if (bytes > limit.bytes) throw new DownloadLimitError(limit.message);
+      if (probeLimit && bytes > probeLimit) return;
       const written = await Bun.write(path, response);
       if (written === bytes) {
         complete = true;
         return path;
       }
     } catch (error) {
-      if (signal?.aborted || error instanceof DownloadLimitError) throw error;
+      if (signal?.aborted) throw new TrackError("Track preparation cancelled");
+      if (error instanceof DownloadLimitError) throw error;
       // Some servers require the extractor's headers or download handling.
     } finally {
+      clearTimeout(deadline);
       if (!complete) {
         if (!response?.bodyUsed) await response?.body?.cancel().catch(() => {});
         await rm(path, { force: true });
@@ -2876,9 +2991,14 @@ export class TrackCatalog {
     } = record(metadata);
     this.extractions.delete(canonicalUrl);
     this.extractions.set(canonicalUrl, {
-      info: JSON.stringify(
-        video ? { ...info, automatic_captions: captions, subtitles } : info,
-      ),
+      info:
+        metadata === undefined
+          ? undefined
+          : JSON.stringify(
+              video
+                ? { ...info, automatic_captions: captions, subtitles }
+                : info,
+            ),
       // A stream plays from the extraction's URLs, so it takes a fresh one.
       expiresAt:
         Date.now() + (video ? videoExtractionReuseMs : extractionReuseMs),
@@ -3221,7 +3341,16 @@ export class TrackCatalog {
       const preparation = this.nextPreparation();
       if (!preparation) return;
       preparation.started?.();
-      if (preparation.cacheKey) this.preparingAudio.add(preparation.cacheKey);
+      // Let a duplicate use its own slot if the first download stalls or
+      // cannot fill the cache. Later duplicates can share that attempt too.
+      const key = preparation.cacheKey;
+      const timer = key
+        ? setTimeout(() => {
+            this.preparingAudio.delete(key);
+            this.startPreparations();
+          }, 5_000)
+        : undefined;
+      if (key && timer) this.preparingAudio.set(key, timer);
       this.activePreparations++;
       log.debug(
         {
@@ -3235,8 +3364,10 @@ export class TrackCatalog {
         .run()
         .then(preparation.resolve, preparation.reject)
         .finally(() => {
-          if (preparation.cacheKey)
-            this.preparingAudio.delete(preparation.cacheKey);
+          if (key && this.preparingAudio.get(key) === timer) {
+            clearTimeout(timer);
+            this.preparingAudio.delete(key);
+          }
           this.activePreparations--;
           log.debug(
             {
@@ -3534,6 +3665,17 @@ export function transitionData(output: string, duration: number) {
   return { introSeconds, outroSeconds, fadeInSeconds, fadeOutSeconds };
 }
 
+const audioContainers: Record<string, string> = {
+  mp3: "mp3",
+  flac: "flac",
+  wav: "wav",
+  oga: "ogg",
+  ogg: "ogg",
+  opus: "ogg",
+  m4a: "mov,mp4,m4a,3gp,3g2,mj2",
+  aac: "aac",
+};
+
 function directAudioExtension(url: URL) {
   return /\.(mp3|flac|wav|oga|ogg|opus|m4a|aac)$/i
     .exec(url.pathname)?.[1]
@@ -3799,6 +3941,15 @@ export async function probeEmbeddedMetadata(
   signal?: AbortSignal,
   proxyUrl?: string,
 ): Promise<EmbeddedMetadata> {
+  return (await probeAudioFile(input, signal, proxyUrl))?.tags ?? {};
+}
+
+async function probeAudioFile(
+  input: string,
+  signal?: AbortSignal,
+  proxyUrl?: string,
+  plainAudio = false,
+) {
   try {
     const result = await run(
       [
@@ -3808,7 +3959,16 @@ export async function probeEmbeddedMetadata(
         "-print_format",
         "json",
         "-show_entries",
-        "format=duration:format_tags:stream=codec_type",
+        "format=duration,format_name:format_tags:stream=codec_type:stream_disposition=attached_pic",
+        // A file from a link must not be able to open nested inputs.
+        ...(plainAudio
+          ? [
+              "-format_whitelist",
+              "mp3,flac,wav,ogg,aac,mov",
+              "-protocol_whitelist",
+              "file",
+            ]
+          : []),
         "-analyzeduration",
         "10000000",
         "-probesize",
@@ -3821,24 +3981,43 @@ export async function probeEmbeddedMetadata(
       proxyEnvironment(input, proxyUrl),
     );
     const data = JSON.parse(result.stdout) as {
-      format?: { duration?: string; tags?: Record<string, string> };
-      streams?: { codec_type?: string }[];
+      format?: {
+        duration?: string;
+        format_name?: string;
+        tags?: Record<string, string>;
+      };
+      streams?: {
+        codec_type?: string;
+        disposition?: { attached_pic?: number };
+      }[];
     };
     const tags = data.format?.tags ?? {};
     const duration = Number(data.format?.duration);
     return {
-      hasVideo: data.streams?.some((stream) => stream.codec_type === "video"),
-      title: tagValue(tags, "title", "TITLE", "track"),
-      artist: tagValue(
-        tags,
-        "artist",
-        "ARTIST",
-        "album_artist",
-        "ALBUMARTIST",
-        "albumartist",
-      ),
-      album: tagValue(tags, "album", "ALBUM"),
-      ...(Number.isFinite(duration) && duration > 0 ? { duration } : {}),
+      format: data.format?.format_name,
+      audioOnly:
+        data.streams?.filter((stream) => stream.codec_type === "audio")
+          .length === 1 &&
+        data.streams.every(
+          (stream) =>
+            stream.codec_type === "audio" ||
+            (stream.codec_type === "video" &&
+              stream.disposition?.attached_pic === 1),
+        ),
+      tags: {
+        hasVideo: data.streams?.some((stream) => stream.codec_type === "video"),
+        title: tagValue(tags, "title", "TITLE", "track"),
+        artist: tagValue(
+          tags,
+          "artist",
+          "ARTIST",
+          "album_artist",
+          "ALBUMARTIST",
+          "albumartist",
+        ),
+        album: tagValue(tags, "album", "ALBUM"),
+        ...(Number.isFinite(duration) && duration > 0 ? { duration } : {}),
+      },
     };
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -3846,7 +4025,7 @@ export async function probeEmbeddedMetadata(
       { event: "embedded_metadata_probe_failed", input, err: error },
       "Could not read embedded media metadata",
     );
-    return {};
+    return undefined;
   }
 }
 

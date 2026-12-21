@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   SlackHuddleAdapter,
+  afterHuddleStartup,
   activeHuddleRoom,
   activeRoomFromInfo,
   channelAccess,
@@ -333,6 +334,67 @@ test("normalizes an invited huddle from room metadata", () => {
     chimeMeeting: { MeetingId: "meeting" },
     chimeAttendee: { AttendeeId: "attendee", JoinToken: "secret" },
   });
+});
+
+test("early invitations wait for restores while membership events can reach the restored session", async () => {
+  const ready = Promise.withResolvers<void>();
+  const restored = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const dispatch = afterHuddleStartup(
+    (event) => seen.push(event.type),
+    ready.promise,
+    restored.promise,
+  );
+  dispatch({
+    type: "HuddleInvited",
+    callId: "R1",
+    channelId: "C1",
+    inviterUserId: "U1",
+  });
+  dispatch({ type: "MemberJoined", callId: "R1", userId: "U1" });
+  expect(seen).toEqual([]);
+  ready.resolve();
+  await ready.promise;
+  dispatch({
+    type: "HuddleStarted",
+    callId: "R2",
+    channelId: "C2",
+    threadTs: "1.2",
+    participantIds: [],
+  });
+  expect(seen).toEqual(["MemberJoined"]);
+  restored.resolve();
+  await restored.promise;
+  dispatch({ type: "MemberLeft", callId: "R1", userId: "U1" });
+  expect(seen).toEqual([
+    "MemberJoined",
+    "HuddleInvited",
+    "HuddleStarted",
+    "MemberLeft",
+  ]);
+});
+
+test("a slow access check refreshes the invited room's membership", async () => {
+  const adapter = createTestAdapter();
+  const old = {
+    id: "R1",
+    created_by: "U1",
+    thread_root_ts: "1.2",
+    participants: ["U1"],
+  };
+  const current = { ...old, participants: ["U2"] };
+  Reflect.set(adapter, "roomInfo", async () => ({ ok: true, room: current }));
+  const stale = Promise.resolve({
+    startedAt: Date.now() - 5000,
+    info: { ok: true, room: old },
+  });
+  const joined = await adapter.joinInvited(
+    "C1",
+    "R1",
+    { meeting: {}, attendee: {} },
+    stale,
+  );
+  expect(joined.participantIds).toEqual(["U2"]);
 });
 
 test("prefetches an invitation without recording a join and retries after access changes", async () => {

@@ -73,6 +73,7 @@ import { SlackAppAdapter, type Interaction } from "./slack-app.ts";
 import { slackAppTokens } from "./slack-setup.ts";
 import {
   SlackHuddleAdapter,
+  afterHuddleStartup,
   huddleHasParticipant,
   roomOwnsThread,
   verifySlackIdentity,
@@ -1399,6 +1400,7 @@ async function joinHuddle(
   }
   const startedAt = Date.now();
   let runtime: Runtime | undefined;
+  let waitingMedia: NativeMediaSession | undefined;
   let companionChannelId: string | undefined;
   let preparedParticipantIds = [inviterUserId];
   // What Play something will start with is picked and downloaded while the
@@ -1452,15 +1454,20 @@ async function joinHuddle(
     });
     // An invitation already identifies the meeting. Fetch its thread and
     // participant list while checking access, without joining either room.
+    const forcedCompanion = config.forcedCompanionChannelIds.has(channelId);
+    if (!reattach && !mediaHost) {
+      waitingMedia = createMediaSession(() => runtime);
+      waitingMedia.warm();
+    }
     const invitedRoom =
-      callId && inviteFreeWilly && !reattach
+      callId && inviteFreeWilly && !reattach && !forcedCompanion
         ? slackHuddle.prefetchInvitedRoom(callId)
         : undefined;
     try {
       companionChannelId = await companions.prepare(
         channelId,
         inviterUserId,
-        config.forcedCompanionChannelIds.has(channelId),
+        forcedCompanion,
       );
     } catch (error) {
       // Only an invitation has anything to decline.
@@ -1527,7 +1534,9 @@ async function joinHuddle(
               channelId,
               callId,
               inviteFreeWilly,
-              invitedRoom,
+              // Adding people to private controls needs a fresh participant
+              // list after the channel has been set up.
+              companionChannelId ? undefined : invitedRoom,
             )
           : await slackHuddle.join(channelId);
       // Joining by channel takes whatever huddle is there now, which may not
@@ -1569,9 +1578,10 @@ async function joinHuddle(
         sourceChannelId: channelId,
         callId: joined.huddleCallId,
         bootstrap,
-        media: createMediaSession(() => runtime),
+        media: waitingMedia ?? createMediaSession(() => runtime),
         heldPresence: [],
       };
+      waitingMedia = undefined;
       runtimes.set(bootstrap.sessionId, runtime);
       log.debug(
         {
@@ -1683,6 +1693,9 @@ async function joinHuddle(
         coordinator.id,
         coordinator.participantIds(),
       );
+      // Events during the handshake have no coordinator to receive them.
+      // Reconcile in the background as soon as the player is available.
+      if (invitedRoom) void reconcileParticipants(runtime);
       // A restored player that moved out of its companion channel leaves it,
       // and its members and messages are cleared up as at an end.
       if (
@@ -1780,6 +1793,7 @@ async function joinHuddle(
     joiningChannels.delete(channelId);
     if (callId) joiningCalls.delete(callId);
     inFlightJoins.delete(inFlight);
+    if (waitingMedia) background("discard_unused_media", waitingMedia.close());
   }
 }
 
@@ -3029,13 +3043,14 @@ slackApp.onAction = async (interaction) => {
         : (coordinatorFor(interaction)?.action(interaction) ??
           endedBeforeConfirming(interaction));
 };
-const huddleConnected = slackHuddle.start((event) => {
-  if (companions) return handleHuddleEvent(event);
-  background(
-    "pending_huddle_event",
-    started.promise.then(() => handleHuddleEvent(event)),
-  );
-});
+const initialRestore = Promise.withResolvers<void>();
+const huddleConnected = slackHuddle.start(
+  afterHuddleStartup(
+    handleHuddleEvent,
+    started.promise,
+    initialRestore.promise,
+  ),
+);
 const huddleReady = startupStep("slack_huddle_connect", huddleConnected);
 [botUserId] = await startupStep(
   "connect",
@@ -3395,6 +3410,8 @@ for (const session of saved.sessions) {
   pendingRestores.set(session.id, session);
 }
 await retryRestores();
+// An early invite must not reserve a huddle ahead of its saved session.
+initialRestore.resolve();
 if (pendingRestores.size)
   restoreTimer ??= setInterval(
     () => background("retry_restores", retryRestores()),

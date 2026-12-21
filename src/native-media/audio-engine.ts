@@ -100,6 +100,16 @@ class Deck {
     return fade.direction === "in" ? Math.sin(angle) : Math.cos(angle);
   }
 
+  /** At unity the first deck can decode straight into the cleared mix. */
+  unscaled(at: number) {
+    return (
+      !this.fade &&
+      this.level === 1 &&
+      this.trim.to === 1 &&
+      at >= this.trim.start + this.trim.length
+    );
+  }
+
   setLevel(level: number) {
     this.fade = undefined;
     this.level = level;
@@ -624,9 +634,12 @@ export class AudioEngine {
       this.clock += frames;
       return out;
     }
-    if (this.scratch.length < frames * 2)
-      this.scratch = new Float32Array(frames * 2);
-    for (const deck of this.decks.values()) this.renderDeck(deck, out, frames);
+    let first = true;
+    for (const deck of this.decks.values()) {
+      if (!deck.playing) continue;
+      this.renderDeck(deck, out, frames, first);
+      first = false;
+    }
     for (const deck of this.decks.values()) this.reportLoad(deck);
     if (this.tone) {
       const step = (2 * Math.PI * this.tone.frequency) / sampleRate;
@@ -637,10 +650,16 @@ export class AudioEngine {
         out[index * 2 + 1] = out[index * 2 + 1]! + value;
       }
     }
-    for (let index = 0; index < frames; index++) {
-      const gain = this.master * this.duckAt(this.clock + index);
-      out[index * 2] = out[index * 2]! * gain;
-      out[index * 2 + 1] = out[index * 2 + 1]! * gain;
+    if (this.clock >= this.duck.start + this.duck.length) {
+      const gain = this.master * this.duck.to;
+      if (gain !== 1)
+        for (let i = 0; i < out.length; i++) out[i] = out[i]! * gain;
+    } else {
+      for (let index = 0; index < frames; index++) {
+        const gain = this.master * this.duckAt(this.clock + index);
+        out[index * 2] = out[index * 2]! * gain;
+        out[index * 2 + 1] = out[index * 2 + 1]! * gain;
+      }
     }
     this.compressor.process(out);
     this.clock += frames;
@@ -652,8 +671,12 @@ export class AudioEngine {
     return false;
   }
 
-  private renderDeck(deck: Deck, out: Float32Array, frames: number) {
-    if (!deck.playing) return;
+  private renderDeck(
+    deck: Deck,
+    out: Float32Array,
+    frames: number,
+    first: boolean,
+  ) {
     const isCurrent = deck.entryId === this.currentId;
     const decoder = deck.decoder;
     if (decoder.error) {
@@ -667,14 +690,18 @@ export class AudioEngine {
       }
       return;
     }
-    const read = decoder.read(this.scratch, frames);
-    for (let index = 0; index < read; index++) {
-      const sample = this.clock + index;
-      const gain = deck.gainAt(sample) * deck.trimAt(sample);
-      out[index * 2] = out[index * 2]! + this.scratch[index * 2]! * gain;
-      out[index * 2 + 1] =
-        out[index * 2 + 1]! + this.scratch[index * 2 + 1]! * gain;
-    }
+    const direct = first && deck.unscaled(this.clock);
+    if (!direct && this.scratch.length < frames * 2)
+      this.scratch = new Float32Array(frames * 2);
+    const read = decoder.read(direct ? out : this.scratch, frames);
+    if (!direct)
+      for (let index = 0; index < read; index++) {
+        const sample = this.clock + index;
+        const gain = deck.gainAt(sample) * deck.trimAt(sample);
+        out[index * 2] = out[index * 2]! + this.scratch[index * 2]! * gain;
+        out[index * 2 + 1] =
+          out[index * 2 + 1]! + this.scratch[index * 2 + 1]! * gain;
+      }
     if (read) {
       deck.position += read / sampleRate;
       this.reportPosition(deck);
