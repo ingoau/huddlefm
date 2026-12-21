@@ -70,6 +70,7 @@ import {
   type JoinSource,
 } from "./session-limits.ts";
 import { SlackAppAdapter, type Interaction } from "./slack-app.ts";
+import { slackAppTokens } from "./slack-setup.ts";
 import {
   SlackHuddleAdapter,
   huddleHasParticipant,
@@ -137,9 +138,15 @@ log.info(
   { event: "startup_started", bunVersion: Bun.version },
   "HuddleFM startup started",
 );
-const config = loadConfig();
-for (const warning of [...config.warnings, ...config.rolePermissions.warnings])
+const settings = loadConfig();
+for (const warning of [
+  ...settings.warnings,
+  ...settings.rolePermissions.warnings,
+])
   log.warn({ event: "config_warning" }, warning);
+const store = new Store();
+log.info({ event: "store_opened" }, "Store opened");
+const config = { ...settings, ...(await slackAppTokens(settings, store)) };
 await startAnalytics(
   config.posthogApiKey,
   config.posthogHost,
@@ -172,8 +179,6 @@ captureAnalytics("app.started", {
     lastFmConfigured: Boolean(config.lastFmApiKey && config.lastFmSharedSecret),
   },
 });
-const store = new Store();
-log.info({ event: "store_opened" }, "Store opened");
 // Listening memory past the window the mix looks at has decayed to nothing.
 store.pruneListeningMemory(
   Date.now() - playWindowMs,
