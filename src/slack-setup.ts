@@ -137,6 +137,8 @@ export type SlackAppSetupOptions = {
   // How often, and for how long, to check on an admin approval request.
   pollMs?: number;
   approvalWaitMs?: number;
+  // How long to wait when the app's current tokens can carry on meanwhile.
+  upgradeWaitMs?: number;
 };
 
 // Errors after which a saved app or token is no use any more.
@@ -167,6 +169,7 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     now = Date.now,
     pollMs = 5_000,
     approvalWaitMs = 5 * 60_000,
+    upgradeWaitMs = 30_000,
   } = options;
   const version = manifestVersion(manifest);
   const manifestJson = JSON.stringify(manifest);
@@ -232,14 +235,15 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
       },
       `Updated Slack app ${saved.appId} to the current manifest`,
     );
-    // Tokens keep working through a change that adds no permissions.
+    // Tokens keep working through a change that adds no permissions, unless
+    // they were still waiting on permissions an earlier change added.
+    const current =
+      updated.permissions_updated !== true &&
+      saved.installedManifest === saved.manifest;
     return save({
       ...saved,
       manifest: version,
-      installedManifest:
-        updated.permissions_updated === true
-          ? saved.installedManifest
-          : saved.installedManifest && version,
+      installedManifest: current ? version : saved.installedManifest,
     })!;
   };
 
@@ -267,42 +271,46 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     const result = await call("auth.test", {}, token);
     if (result.ok) return result.user_id === userId;
     if (tokenDead.has(String(result.error))) return false;
-    throw new Error(`auth.test failed: ${result.error ?? "unknown_error"}`);
+    // A passing hiccup is no reason to install again; the identity check
+    // later in startup catches a token that really is broken.
+    log.warn(
+      { event: "slack_app_token_check_failed", error: result.error },
+      "Could not check the Slack app's user token",
+    );
+    return true;
   };
 
-  // Where the app's latest approval request stands once it is settled, or
-  // "pending" if it is still open when the wait runs out.
-  const awaitApproval = async (saved: SavedSlackApp) => {
-    log.warn(
-      { event: "slack_app_approval_waiting", appId: saved.appId },
-      `Waiting for a Slack admin to approve HuddleFM's app ${saved.appId}`,
-    );
-    const deadline = now() + approvalWaitMs;
-    while (now() < deadline) {
-      await sleep(pollMs);
-      const listed = await call("apps.approvals.requests.list", {
-        app_id: saved.appId,
-      });
-      if (!listed.ok) {
-        log.warn(
-          {
-            event: "slack_app_approval_check_failed",
-            appId: saved.appId,
-            error: listed.error,
-          },
-          "Could not check the Slack app's approval request",
-        );
-        continue;
-      }
-      const requests = Array.isArray(listed.requests)
-        ? (listed.requests as { team_id?: string; status?: string }[])
-        : [];
-      const status = (
-        requests.find((request) => request.team_id === teamId) ?? requests[0]
-      )?.status;
-      if (status && status !== "pending") return status;
+  // The status of the app's newest approval request: pending, approved,
+  // denied or cancelled, "none" without one, or "unknown" if Slack didn't say.
+  const requestStatus = async (appId: string) => {
+    const listed = await call("apps.approvals.requests.list", {
+      app_id: appId,
+    });
+    if (!listed.ok) {
+      log.warn(
+        {
+          event: "slack_app_approval_check_failed",
+          appId,
+          error: listed.error,
+        },
+        "Could not check the Slack app's approval request",
+      );
+      return "unknown";
     }
-    return "pending";
+    const requests = (
+      Array.isArray(listed.requests) ? listed.requests : []
+    ) as { team_id?: string; status?: string; date_created?: number }[];
+    const ours = requests.filter((request) => request.team_id === teamId);
+    const newest = (ours.length ? ours : requests).reduce<
+      (typeof requests)[number] | undefined
+    >(
+      (latest, request) =>
+        !latest || (request.date_created ?? 0) > (latest.date_created ?? 0)
+          ? request
+          : latest,
+      undefined,
+    );
+    return newest?.status ?? "none";
   };
 
   if (app) app = await update(app);
@@ -317,7 +325,41 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
   // carry on while a change to the app waits for approval.
   if (previous && app.installedManifest === version) return previous;
 
+  // Gives up on an install that wasn't approved: carrying on with the
+  // tokens there are, or failing startup without any.
+  const notApproved = (installing: SavedSlackApp, pending: boolean) => {
+    const event = pending
+      ? "slack_app_approval_pending"
+      : "slack_app_approval_denied";
+    if (previous) {
+      log.warn(
+        { event, appId: installing.appId },
+        pending
+          ? `Slack app ${installing.appId} is still waiting for an admin's approval of its changes; carrying on with its current permissions`
+          : `Slack admins did not approve the changes to app ${installing.appId}; carrying on with its current permissions`,
+      );
+      return previous;
+    }
+    log.error(
+      { event, appId: installing.appId },
+      pending
+        ? `Slack app ${installing.appId} is still waiting for an admin's approval`
+        : `Slack admins did not approve app ${installing.appId}`,
+    );
+    throw new SlackAppSetupError(
+      pending
+        ? `HuddleFM's Slack app ${installing.appId} needs a Slack admin's approval before it can be installed. HuddleFM will check again when it next starts.`
+        : `Slack admins did not approve HuddleFM's Slack app ${installing.appId}. To ask again, delete it at ${appUrl(installing.appId)} and restart HuddleFM.`,
+    );
+  };
+
+  // One wait covers the whole install. With tokens to carry on with it is
+  // short, so a restart isn't held up while a change waits on an admin.
+  const deadline =
+    now() +
+    (previous ? Math.min(approvalWaitMs, upgradeWaitMs) : approvalWaitMs);
   let recreated = false;
+  let waiting = false;
   for (;;) {
     const installed = await call("apps.developerInstall", {
       app_id: app.appId,
@@ -349,71 +391,54 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
       continue;
     }
 
-    let status = error;
-    if (error === "app_approval_request_eligible") {
-      if (app.approvalRequested === version) {
-        // Asked already, and the request is no longer open.
-        status = "app_approval_request_denied";
-      } else {
-        const team =
-          typeof installed.team_id === "string" &&
-          installed.team_id.startsWith("T")
-            ? installed.team_id
-            : undefined;
-        const requested = await call("apps.approvals.requests.create", {
-          app: app.appId,
-          ...(team ? { team_id: team } : {}),
-        });
-        if (!requested.ok)
-          throw new Error(
-            `apps.approvals.requests.create failed: ${requested.error ?? "unknown_error"}`,
-          );
-        app = save({ ...app, approvalRequested: version })!;
-        log.info(
-          { event: "slack_app_approval_requested", appId: app.appId },
-          `Asked Slack admins to approve HuddleFM's app ${app.appId}`,
+    let status: string;
+    if (error === "app_approval_request_pending") status = "pending";
+    else if (error === "app_approval_request_denied") status = "denied";
+    else if (error !== "app_approval_request_eligible")
+      throw new Error(`apps.developerInstall failed: ${error}`);
+    else if (app.approvalRequested === version)
+      // Asked already: how that request stands says what comes next.
+      status = await requestStatus(app.appId);
+    else {
+      const team =
+        typeof installed.team_id === "string" &&
+        installed.team_id.startsWith("T")
+          ? installed.team_id
+          : undefined;
+      const requested = await call("apps.approvals.requests.create", {
+        app: app.appId,
+        ...(team ? { team_id: team } : {}),
+      });
+      if (!requested.ok)
+        throw new Error(
+          `apps.approvals.requests.create failed: ${requested.error ?? "unknown_error"}`,
         );
-        status = "app_approval_request_pending";
-      }
-    }
-    if (status === "app_approval_request_pending") {
-      const outcome = await awaitApproval(app);
-      if (outcome === "approved") continue;
-      if (outcome === "pending") {
-        if (previous) {
-          log.warn(
-            { event: "slack_app_approval_pending", appId: app.appId },
-            `Slack app ${app.appId} is still waiting for an admin's approval of its changes; carrying on with its current permissions`,
-          );
-          return previous;
-        }
-        log.error(
-          { event: "slack_app_approval_pending", appId: app.appId },
-          `Slack app ${app.appId} is still waiting for an admin's approval`,
-        );
-        throw new SlackAppSetupError(
-          `HuddleFM's Slack app ${app.appId} needs a Slack admin's approval before it can be installed. HuddleFM will check again when it next starts.`,
-        );
-      }
-      status = "app_approval_request_denied";
-    }
-    if (status === "app_approval_request_denied") {
-      if (previous) {
-        log.warn(
-          { event: "slack_app_approval_denied", appId: app.appId },
-          `Slack admins did not approve the changes to app ${app.appId}; carrying on with its current permissions`,
-        );
-        return previous;
-      }
-      log.error(
-        { event: "slack_app_approval_denied", appId: app.appId },
-        `Slack admins did not approve app ${app.appId}`,
+      app = save({ ...app, approvalRequested: version })!;
+      log.info(
+        { event: "slack_app_approval_requested", appId: app.appId },
+        `Asked Slack admins to approve HuddleFM's app ${app.appId}`,
       );
-      throw new SlackAppSetupError(
-        `Slack admins did not approve HuddleFM's Slack app ${app.appId}. To ask again, delete it at ${appUrl(app.appId)} and restart HuddleFM.`,
+      status = "pending";
+    }
+
+    if (!waiting) {
+      waiting = true;
+      log.warn(
+        { event: "slack_app_approval_waiting", appId: app.appId },
+        `Waiting for a Slack admin to approve HuddleFM's app ${app.appId}`,
       );
     }
-    throw new Error(`apps.developerInstall failed: ${error}`);
+    // An approval the install hasn't caught up with yet gets a moment.
+    if (status === "approved") {
+      if (now() >= deadline) return notApproved(app, true);
+      await sleep(pollMs);
+    }
+    while (status === "pending" || status === "unknown") {
+      if (now() >= deadline) return notApproved(app, true);
+      await sleep(pollMs);
+      status = await requestStatus(app.appId);
+    }
+    if (status !== "approved") return notApproved(app, false);
   }
 }
 

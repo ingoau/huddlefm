@@ -421,3 +421,105 @@ test("the store keeps one Slack app", () => {
   expect(store.slackApp()).toBeUndefined();
   store.close();
 });
+
+test("a later change keeps waiting on permissions an earlier one added", async () => {
+  const slack = approvalSlack();
+  const store = memoryStore({
+    ...installed,
+    manifest: "v2",
+    installedManifest: "v1",
+    approvalRequested: "v2",
+  });
+  // The update adds nothing over v2, but the tokens only have v1's.
+  expect(await setUp(slack, store)).toEqual({
+    xoxp: "xoxp-saved",
+    xapp: "xapp-saved",
+  });
+  expect(store.saved?.installedManifest).toBe("v1");
+  expect(slack.methods()).toContain("apps.developerInstall");
+});
+
+test("the newest request decides, and an old approval can't loop", async () => {
+  const slack = fakeSlack({
+    "apps.developerInstall": () => ({
+      ok: false,
+      error: "app_approval_request_pending",
+    }),
+    "apps.approvals.requests.list": () => ({
+      ok: true,
+      requests: [
+        { id: "Ar1", team_id: "T1", status: "approved", date_created: 1 },
+        { id: "Ar2", team_id: "T1", status: "pending", date_created: 2 },
+      ],
+    }),
+  });
+  const store = memoryStore();
+  await expect(setUp(slack, store)).rejects.toThrow("needs a Slack admin");
+  expect(
+    slack.methods().filter((m) => m === "apps.developerInstall"),
+  ).toHaveLength(1);
+});
+
+test("an approval the install hasn't caught up with is retried, within the wait", async () => {
+  const slack = fakeSlack({
+    "apps.developerInstall": () => ({
+      ok: false,
+      error: "app_approval_request_eligible",
+    }),
+    "apps.approvals.requests.list": () => ({
+      ok: true,
+      requests: [{ id: "Ar1", team_id: "T1", status: "approved" }],
+    }),
+  });
+  const store = memoryStore({
+    appId: "A9",
+    teamId: "T1",
+    userId: "U1",
+    manifest: version,
+    approvalRequested: version,
+    iconSet: true,
+  });
+  await expect(setUp(slack, store)).rejects.toThrow("needs a Slack admin");
+  // Every 5 seconds over the 20 second wait, then no more.
+  expect(
+    slack.methods().filter((m) => m === "apps.developerInstall").length,
+  ).toBeLessThanOrEqual(5);
+  expect(slack.methods()).not.toContain("apps.approvals.requests.create");
+});
+
+test("a pending change holds a restart up only briefly", async () => {
+  const slack = approvalSlack(undefined, "approved", {
+    "apps.manifest.update": () => ({ ok: true, permissions_updated: true }),
+  });
+  const store = memoryStore({
+    ...installed,
+    manifest: "old",
+    installedManifest: "old",
+  });
+  let clock = 0;
+  await setUpSlackApp({
+    call: slack.call,
+    store,
+    icon: async () => new Blob([]),
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+  });
+  expect(clock).toBeLessThanOrEqual(30_000);
+});
+
+test("a token check Slack can't answer doesn't install again", async () => {
+  const slack = fakeSlack({
+    "auth.test": (_fields, token) =>
+      token
+        ? { ok: false, error: "ratelimited" }
+        : { ok: true, user_id: "U1", team_id: "T1" },
+  });
+  const store = memoryStore(installed);
+  expect(await setUp(slack, store)).toEqual({
+    xoxp: "xoxp-saved",
+    xapp: "xapp-saved",
+  });
+  expect(slack.methods()).not.toContain("apps.developerInstall");
+});
