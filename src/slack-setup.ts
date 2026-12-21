@@ -285,12 +285,22 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     token: string,
     method: "auth.test" | "apps.connections.open",
   ) => {
-    const result = await call(method, {}, token);
+    let result: SlackResponse;
+    try {
+      result = await call(method, {}, token);
+    } catch (error) {
+      result = { ok: false, error: "request_failed", err: error };
+    }
     if (result.ok) return method !== "auth.test" || result.user_id === userId;
-    if (!tokenUnsure.has(String(result.error))) return false;
+    if (result.error !== "request_failed" && !tokenUnsure.has(result.error!))
+      return false;
     // A passing hiccup is no reason to install again.
     log.warn(
-      { event: "slack_app_token_check_failed", error: result.error },
+      {
+        event: "slack_app_token_check_failed",
+        error: result.error,
+        err: result.err,
+      },
       "Could not check a Slack app token",
     );
     return true;
@@ -379,91 +389,112 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     (previous ? Math.min(approvalWaitMs, upgradeWaitMs) : approvalWaitMs);
   let recreated = false;
   let waiting = false;
-  for (;;) {
-    const installed = await call("apps.developerInstall", {
-      app_id: app.appId,
-    });
-    const tokens = installed.api_access_tokens as
-      { user?: string; app_level?: string } | undefined;
-    if (installed.ok && tokens?.user && tokens.app_level) {
-      save({
-        ...app,
-        userToken: tokens.user,
-        appToken: tokens.app_level,
-        installedManifest: version,
-        approvalRequested: undefined,
+  const install = async (
+    app: SavedSlackApp,
+  ): Promise<{ xoxp: string; xapp: string }> => {
+    for (;;) {
+      const installed = await call("apps.developerInstall", {
+        app_id: app.appId,
       });
-      log.info(
-        { event: "slack_app_installed", appId: app.appId },
-        `Installed Slack app ${app.appId}`,
-      );
-      return { xoxp: tokens.user, xapp: tokens.app_level };
-    }
-    const error = String(installed.error ?? "unknown_error");
-    if (appGone.has(error) && !recreated) {
-      log.warn(
-        { event: "slack_app_missing", appId: app.appId },
-        `Slack app ${app.appId} no longer exists; setting up a new one`,
-      );
-      recreated = true;
-      previous = undefined;
-      app = await setIcon(await create());
-      // A new app has no tokens to carry on with, so it gets the full wait.
-      deadline = now() + approvalWaitMs;
-      continue;
-    }
-
-    let status: string;
-    if (error === "app_approval_request_pending") status = "pending";
-    else if (error === "app_approval_request_denied") status = "denied";
-    else if (error !== "app_approval_request_eligible")
-      throw new Error(`apps.developerInstall failed: ${error}`);
-    else if (app.approvalRequested === version) {
-      // Asked already: how that request stands says what comes next, and
-      // one that has gone was withdrawn.
-      status = await requestStatus(app.appId);
-      if (status === "none") status = "cancelled";
-    } else {
-      const team =
-        typeof installed.team_id === "string" &&
-        installed.team_id.startsWith("T")
-          ? installed.team_id
-          : undefined;
-      const requested = await call("apps.approvals.requests.create", {
-        app: app.appId,
-        ...(team ? { team_id: team } : {}),
-      });
-      if (!requested.ok)
-        throw new Error(
-          `apps.approvals.requests.create failed: ${requested.error ?? "unknown_error"}`,
+      const tokens = installed.api_access_tokens as
+        { user?: string; app_level?: string } | undefined;
+      if (installed.ok && tokens?.user && tokens.app_level) {
+        save({
+          ...app,
+          userToken: tokens.user,
+          appToken: tokens.app_level,
+          installedManifest: version,
+          approvalRequested: undefined,
+        });
+        log.info(
+          { event: "slack_app_installed", appId: app.appId },
+          `Installed Slack app ${app.appId}`,
         );
-      app = save({ ...app, approvalRequested: version })!;
-      log.info(
-        { event: "slack_app_approval_requested", appId: app.appId },
-        `Asked Slack admins to approve HuddleFM's app ${app.appId}`,
-      );
-      status = "pending";
-    }
+        return { xoxp: tokens.user, xapp: tokens.app_level };
+      }
+      const error = String(installed.error ?? "unknown_error");
+      if (appGone.has(error) && !recreated) {
+        log.warn(
+          { event: "slack_app_missing", appId: app.appId },
+          `Slack app ${app.appId} no longer exists; setting up a new one`,
+        );
+        recreated = true;
+        previous = undefined;
+        app = await setIcon(await create());
+        // A new app has no tokens to carry on with, so it gets the full wait.
+        deadline = now() + approvalWaitMs;
+        continue;
+      }
 
-    if (!waiting) {
-      waiting = true;
-      log.warn(
-        { event: "slack_app_approval_waiting", appId: app.appId },
-        `Waiting for a Slack admin to approve HuddleFM's app ${app.appId}`,
-      );
+      let status: string;
+      if (error === "app_approval_request_pending") status = "pending";
+      else if (error === "app_approval_request_denied") status = "denied";
+      else if (error !== "app_approval_request_eligible")
+        throw new Error(`apps.developerInstall failed: ${error}`);
+      else if (app.approvalRequested === version) {
+        // Asked already: how that request stands says what comes next, and
+        // one that has gone was withdrawn.
+        status = await requestStatus(app.appId);
+        if (status === "none") status = "cancelled";
+      } else {
+        const team =
+          typeof installed.team_id === "string" &&
+          installed.team_id.startsWith("T")
+            ? installed.team_id
+            : undefined;
+        const requested = await call("apps.approvals.requests.create", {
+          app: app.appId,
+          ...(team ? { team_id: team } : {}),
+        });
+        if (!requested.ok)
+          throw new Error(
+            `apps.approvals.requests.create failed: ${requested.error ?? "unknown_error"}`,
+          );
+        app = save({ ...app, approvalRequested: version })!;
+        log.info(
+          { event: "slack_app_approval_requested", appId: app.appId },
+          `Asked Slack admins to approve HuddleFM's app ${app.appId}`,
+        );
+        status = "pending";
+      }
+
+      if (!waiting) {
+        waiting = true;
+        log.warn(
+          { event: "slack_app_approval_waiting", appId: app.appId },
+          `Waiting for a Slack admin to approve HuddleFM's app ${app.appId}`,
+        );
+      }
+      // An approval the install hasn't caught up with yet gets a moment.
+      if (status === "approved") {
+        if (now() >= deadline) return notApproved(app, true);
+        await sleep(pollMs);
+      }
+      // A request Slack doesn't list yet is still open.
+      while (
+        status === "pending" ||
+        status === "unknown" ||
+        status === "none"
+      ) {
+        if (now() >= deadline) return notApproved(app, true);
+        await sleep(pollMs);
+        status = await requestStatus(app.appId);
+      }
+      if (status !== "approved") return notApproved(app, false);
     }
-    // An approval the install hasn't caught up with yet gets a moment.
-    if (status === "approved") {
-      if (now() >= deadline) return notApproved(app, true);
-      await sleep(pollMs);
-    }
-    // A request Slack doesn't list yet is still open.
-    while (status === "pending" || status === "unknown" || status === "none") {
-      if (now() >= deadline) return notApproved(app, true);
-      await sleep(pollMs);
-      status = await requestStatus(app.appId);
-    }
-    if (status !== "approved") return notApproved(app, false);
+  };
+
+  try {
+    return await install(app);
+  } catch (error) {
+    // Working tokens carry on through anything but a settled answer, such
+    // as a request to Slack that failed or timed out mid-upgrade.
+    if (!previous || error instanceof SlackAppSetupError) throw error;
+    log.warn(
+      { event: "slack_app_upgrade_failed", appId: app.appId, err: error },
+      `Could not update Slack app ${app.appId}'s permissions; carrying on with its current ones`,
+    );
+    return previous;
   }
 }
 

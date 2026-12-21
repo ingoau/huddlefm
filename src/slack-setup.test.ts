@@ -647,3 +647,42 @@ test("an app recreated during an upgrade gets the full approval wait", async () 
   ).rejects.toThrow("needs a Slack admin");
   expect(clock).toBeGreaterThanOrEqual(5 * 60_000);
 });
+
+test("a failed request mid-upgrade carries on with working tokens", async () => {
+  const slack = fakeSlack({
+    "apps.manifest.update": () => ({ ok: true, permissions_updated: true }),
+    "apps.developerInstall": () => {
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    },
+  });
+  const store = memoryStore({
+    ...installed,
+    manifest: "old",
+    installedManifest: "old",
+  });
+  expect(await setUp(slack, store)).toEqual({
+    xoxp: "xoxp-saved",
+    xapp: "xapp-saved",
+  });
+});
+
+test("a failed request on a first install still fails startup", async () => {
+  const slack = fakeSlack({
+    "apps.developerInstall": () => {
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    },
+  });
+  await expect(setUp(slack, memoryStore())).rejects.toThrow("timed out");
+});
+
+test("a token check that times out doesn't fail startup", async () => {
+  const slack = fakeSlack({
+    "apps.connections.open": () => {
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    },
+  });
+  expect(await setUp(slack, memoryStore(installed))).toEqual({
+    xoxp: "xoxp-saved",
+    xapp: "xapp-saved",
+  });
+});
