@@ -984,10 +984,20 @@ export class SlackHuddleAdapter {
     return joined;
   }
 
+  // The channel check may grant access, or decline the invitation altogether.
+  // Retry a speculative miss after it succeeds, and never record a call here.
+  async prefetchInvitedRoom(callId: string) {
+    try {
+      const info = await this.roomInfo(callId);
+      if (info.ok === true) return info;
+    } catch {}
+  }
+
   async joinInvited(
     channelId: string,
     callId: string,
     freeWilly: Record<string, unknown>,
+    prefetched?: Promise<Record<string, unknown> | undefined>,
   ) {
     const startedAt = Date.now();
     log.info(
@@ -995,7 +1005,7 @@ export class SlackHuddleAdapter {
       "Joining invited Slack huddle",
     );
     const joined = normalizeInvitedJoinResponse(
-      await this.roomInfo(callId),
+      (await prefetched) ?? (await this.roomInfo(callId)),
       channelId,
       freeWilly,
     );

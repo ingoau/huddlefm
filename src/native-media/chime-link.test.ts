@@ -15,6 +15,7 @@ type Subscribe = { duplex: string; videoDirection: string | undefined };
 function fakeChime(
   afterJoin: Uint8Array[] = [],
   subscribeAck: Promise<void> = Promise.resolve(),
+  sendIndex = true,
 ) {
   const received = { audio: 0, video: 0 };
   const joins: number[] = [];
@@ -83,7 +84,10 @@ function fakeChime(
               },
             }),
           );
-          socket.send(encodeFrame("INDEX", { index: { num_participants: 2 } }));
+          if (sendIndex)
+            socket.send(
+              encodeFrame("INDEX", { index: { num_participants: 2 } }),
+            );
           for (const frame of afterJoin) socket.send(frame);
         }
         if (frame.type === "SUBSCRIBE") {
@@ -212,16 +216,20 @@ test("a display toggle renegotiates video on the live connection", async () => {
   ]);
 }, 30_000);
 
-test("frames sent before media connects still reach the listener", async () => {
+test("joins without a video index and receives the initial attendee list", async () => {
   // Chime lists the attendees already in the meeting once, right after JOIN;
   // missing it leaves their volumes unattributed, so nobody ever ducks.
-  const chime = fakeChime([
-    encodeFrame("AUDIO_STREAM_ID_INFO", {
-      audio_stream_id_info: {
-        streams: [{ audio_stream_id: 2, attendee_id: "person" }],
-      },
-    }),
-  ]);
+  const chime = fakeChime(
+    [
+      encodeFrame("AUDIO_STREAM_ID_INFO", {
+        audio_stream_id_info: {
+          streams: [{ audio_stream_id: 2, attendee_id: "person" }],
+        },
+      }),
+    ],
+    undefined,
+    false,
+  );
   cleanup.push(() => chime.stop());
   const events: string[] = [];
   const link = new ChimeLink(
@@ -247,7 +255,10 @@ test("frames sent before media connects still reach the listener", async () => {
     false,
   );
   cleanup.push(() => link.leave());
-  await link.start();
+  const started = link.start();
+  // Chime need not publish an index before it receives the first offer.
+  await until(() => chime.subscribes.length > 0, 3_000);
+  await started;
   expect(events).toEqual(["signaling", "streams person", "connected"]);
 }, 30_000);
 

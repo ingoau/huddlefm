@@ -77,6 +77,7 @@ import {
   roomOwnsThread,
   verifySlackIdentity,
   type ChimeBootstrap,
+  type HuddleEvent,
   type JoinedHuddle,
 } from "./slack-huddle.ts";
 import {
@@ -1449,6 +1450,12 @@ async function joinHuddle(
         restored: Boolean(restored),
       },
     });
+    // An invitation already identifies the meeting. Fetch its thread and
+    // participant list while checking access, without joining either room.
+    const invitedRoom =
+      callId && inviteFreeWilly && !reattach
+        ? slackHuddle.prefetchInvitedRoom(callId)
+        : undefined;
     try {
       companionChannelId = await companions.prepare(
         channelId,
@@ -1516,7 +1523,12 @@ async function joinHuddle(
     } else {
       joined =
         callId && inviteFreeWilly
-          ? await slackHuddle.joinInvited(channelId, callId, inviteFreeWilly)
+          ? await slackHuddle.joinInvited(
+              channelId,
+              callId,
+              inviteFreeWilly,
+              invitedRoom,
+            )
           : await slackHuddle.join(channelId);
       // Joining by channel takes whatever huddle is there now, which may not
       // be the one asked for if it ended in the meantime.
@@ -2974,9 +2986,8 @@ function selectedRuntime(request: Request) {
   );
 }
 
-// Slack's identity, the track catalog and the Slack app's socket need
-// nothing of one another, so they start together. An action that comes in
-// before the rest is ready waits for it; no session runs until then.
+// Both Slack sockets can connect while we verify the identity and start the
+// catalog. Early interactions and invitations must wait for those checks.
 const started = Promise.withResolvers<void>();
 slackApp.onSuggestion = (interaction) =>
   coordinatorFor(interaction)?.suggestions(interaction) ?? Promise.resolve([]);
@@ -3018,6 +3029,14 @@ slackApp.onAction = async (interaction) => {
         : (coordinatorFor(interaction)?.action(interaction) ??
           endedBeforeConfirming(interaction));
 };
+const huddleConnected = slackHuddle.start((event) => {
+  if (companions) return handleHuddleEvent(event);
+  background(
+    "pending_huddle_event",
+    started.promise.then(() => handleHuddleEvent(event)),
+  );
+});
+const huddleReady = startupStep("slack_huddle_connect", huddleConnected);
 [botUserId] = await startupStep(
   "connect",
   Promise.all([
@@ -3047,7 +3066,7 @@ heartbeatTimer = setInterval(
     ),
   sessionHeartbeatMs,
 );
-const huddleConnected = slackHuddle.start((event) => {
+function handleHuddleEvent(event: HuddleEvent) {
   if (event.type === "DirectMessage") {
     void handleIntegrationDm(event).catch((error) =>
       log.warn(
@@ -3354,8 +3373,8 @@ const huddleConnected = slackHuddle.start((event) => {
     verifyLeave(runtime);
   }
   if (event.type === "HuddleEnded") void runtime.coordinator.endFromSlack();
-});
-await startupStep("slack_huddle_connect", huddleConnected);
+}
+await huddleReady;
 if (config.canvasId) {
   void updateCanvas();
   canvasTimer = setInterval(() => void updateCanvas(), 15 * 60_000);

@@ -314,6 +314,7 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
       ]);
       expect(encoded.exitCode).toBe(0);
       expect(await probeEmbeddedMetadata(filePath)).toMatchObject({
+        hasVideo: false,
         title: "Fixture Title",
         artist: "Fixture Artist",
         album: "Fixture Album",
@@ -581,6 +582,43 @@ test("uses search metadata without extracting it again", async () => {
     throw new Error("unexpected extraction");
   };
   expect(await catalog.resolve("reference")).toBe(track);
+});
+
+test("coalesces searches but keeps selections and metadata independent", async () => {
+  const catalog = testCatalog();
+  let searches = 0;
+  Reflect.set(catalog, "music", {
+    searchSongs: async () => {
+      if (++searches === 1) throw new Error("offline");
+      return [
+        {
+          videoId: "abcdefghijk",
+          name: "Song",
+          artist: { name: "Artist" },
+          thumbnails: [],
+        },
+      ];
+    },
+  });
+  await expect(catalog.suggestions("Song")).rejects.toThrow("offline");
+  const [[a], [b]] = await Promise.all([
+    catalog.suggestions("Song"),
+    catalog.suggestions("Song"),
+  ]);
+  expect(searches).toBe(2);
+  expect(a!.value).not.toBe(b!.value);
+  const first = (await catalog.resolve(a!.value)) as TrackMetadata;
+  first.title = "Changed";
+  await expect(catalog.resolve(a!.value)).rejects.toThrow("expired");
+  expect(((await catalog.resolve(b!.value)) as TrackMetadata).title).toBe(
+    "Song",
+  );
+  expect(
+    await catalog.suggestions("Song", { songs: false, bulk: false }),
+  ).toEqual([]);
+  const [again] = await catalog.suggestions("  SONG ");
+  expect(again!.value).not.toBe(a!.value);
+  expect(searches).toBe(2);
 });
 
 test("checks an autoplay pick before it is queued, extracting it only once", async () => {
@@ -980,6 +1018,47 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
       expect(catalog.transition(second)).toEqual(catalog.transition(first));
       expect(repeat.duration).toBeCloseTo(3, 0);
     } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(!Bun.which("ffmpeg"))(
+  "simultaneous audio requests share one download and can cancel separately",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-concurrent-"));
+    try {
+      const catalog = new TrackCatalog({
+        durationSeconds: 1_200,
+        downloadBytes: 100_000_000,
+        mediaCacheBytes: 100_000_000,
+        mediaCacheDirectory: join(directory, "cache"),
+      });
+      await Reflect.get(catalog, "cache").initialize();
+      const extractor = await fakeExtractor(
+        directory,
+        await audioFixture(directory),
+      );
+      Reflect.set(catalog, "extractor", extractor.command);
+      const song = () =>
+        youtubeTrack("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+      const first = catalog.prepare(song(), join(directory, "one"), "a");
+      const cancel = new AbortController();
+      const removed = catalog.prepare(
+        song(),
+        join(directory, "two"),
+        "b",
+        cancel.signal,
+      );
+      const second = catalog.prepare(song(), join(directory, "three"), "c");
+      cancel.abort();
+      await expect(removed).rejects.toThrow("cancelled");
+      const [a, c] = await Promise.all([first, second]);
+      expect(await extractor.calls()).toHaveLength(1);
+      expect(a).not.toBe(c);
+      expect(await readFile(a)).toEqual(await readFile(c));
+    } finally {
+      forgetPreparedMedia(directory);
       await rm(directory, { recursive: true, force: true });
     }
   },
@@ -2984,14 +3063,18 @@ test("cuts titles, artists and albums from pages and tags to a sane length", asy
 
 /** A stand-in for the public network proxy that answers every request. */
 async function fakeProxy(
-  answer: (url: string) => { status: number; body?: string | Uint8Array },
+  answer: (url: string) => {
+    status: number;
+    body?: string | Uint8Array;
+    headers?: Record<string, string>;
+  },
 ) {
   const requested: string[] = [];
   const server = createServer((request, response) => {
     // As a URL writes it, whether or not the client names the default port.
     requested.push(URL.parse(request.url ?? "")?.href ?? "");
-    const { status, body } = answer(request.url ?? "");
-    response.writeHead(status);
+    const { status, body, headers } = answer(request.url ?? "");
+    response.writeHead(status, headers);
     response.end(body);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -3006,6 +3089,102 @@ async function fakeProxy(
       }),
   };
 }
+
+test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
+  "a direct audio file uses the proxy once per reader, then replays from the cache",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-direct-"));
+    const body = await readFile(await audioFixture(directory));
+    const proxy = await fakeProxy(() => ({
+      status: 200,
+      body,
+      headers: {
+        "content-type": "audio/ogg",
+        "content-length": String(body.length),
+      },
+    }));
+    const catalog = new TrackCatalog({
+      durationSeconds: 1200,
+      downloadBytes: 100_000_000,
+      mediaCacheBytes: 100_000_000,
+      mediaCacheDirectory: join(directory, "cache"),
+    });
+    try {
+      await Reflect.get(catalog, "cache").initialize();
+      Reflect.set(catalog, "proxy", proxy);
+      const url = "http://93.184.216.34/song.opus";
+      let extractions = 0;
+      Reflect.set(catalog, "extractJson", async () => {
+        extractions++;
+        return {
+          url,
+          id: "song",
+          title: "song",
+          extractor: "generic",
+          ext: "opus",
+          vcodec: "none",
+        };
+      });
+      Reflect.set(catalog, "extract", async () => {
+        throw new Error("unexpected second extractor");
+      });
+      const track = await catalog.resolveUrl(url);
+      const file = await catalog.prepare(track, directory, "one");
+      track.title = "Changed";
+      const repeat = await catalog.resolveUrl(url);
+      expect(repeat.title).not.toBe("Changed");
+      const second = await catalog.prepare(repeat, directory, "two");
+      expect(await readFile(second)).toEqual(await readFile(file));
+      expect(extractions).toBe(1);
+      expect(proxy.requested).toEqual([url, url]);
+    } finally {
+      await proxy.close();
+      forgetPreparedMedia(directory);
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test("direct audio honors size limits, declines redirects and cleans up cancelled downloads", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "huddlefm-limit-"));
+  const catalog = testCatalog();
+  const direct = Reflect.get(catalog, "downloadDirect").bind(catalog);
+  const limit = {
+    directory,
+    prefix: "song.source.",
+    bytes: 10,
+    message: "too big",
+  };
+  const realFetch = globalThis.fetch;
+  let mode = "oversize";
+  Reflect.set(catalog, "proxy", { url: "http://127.0.0.1:1" });
+  const url = new URL("https://93.184.216.34/song.mp3");
+  const cancel = new AbortController();
+  globalThis.fetch = (async (_url, init) => {
+    expect(init?.redirect).toBe("manual");
+    if (mode === "redirect") return Response.redirect("http://localhost/");
+    if (mode === "cancel") {
+      cancel.abort();
+      throw new Error("cancelled");
+    }
+    return new Response("oversize file", {
+      headers: { "content-length": "13", "content-type": "audio/mpeg" },
+    });
+  }) as typeof fetch;
+  try {
+    await expect(direct(url, "mp3", limit)).rejects.toThrow("too big");
+    mode = "redirect";
+    expect(await direct(url, "mp3", limit)).toBeUndefined();
+    mode = "cancel";
+    await expect(direct(url, "mp3", limit, cancel.signal)).rejects.toThrow(
+      "cancelled",
+    );
+    expect(await readdir(directory)).toEqual([]);
+  } finally {
+    globalThis.fetch = realFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!Bun.which("ffprobe"))(
   "what a remote input goes on to open is fetched through the proxy too",

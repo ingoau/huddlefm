@@ -335,6 +335,40 @@ test("normalizes an invited huddle from room metadata", () => {
   });
 });
 
+test("prefetches an invitation without recording a join and retries after access changes", async () => {
+  const adapter = createTestAdapter();
+  const room = {
+    id: "R123",
+    created_by: "U1",
+    participants: ["U1"],
+    thread_root_ts: "123.456",
+  };
+  const credentials = { meeting: {}, attendee: {} };
+  let lookups = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    Response.json(
+      ++lookups === 2
+        ? { ok: false, error: "not_in_channel" }
+        : { ok: true, room },
+    )) as unknown as typeof fetch;
+  try {
+    const first = adapter.prefetchInvitedRoom("R123");
+    await first;
+    expect(Reflect.get(adapter, "activeCallsByThread").size).toBe(0);
+    await adapter.joinInvited("C123", "R123", credentials, first);
+    expect(lookups).toBe(1);
+    const second = adapter.prefetchInvitedRoom("R123");
+    await adapter.joinInvited("C123", "R123", credentials, second);
+    expect(lookups).toBe(3);
+    await expect(
+      adapter.joinInvited("C123", "R_OTHER", credentials, first),
+    ).rejects.toThrow("wrong huddle");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("normalizes a huddle invitation with its actor", () => {
   expect(
     normalizeRealtimeEvent({

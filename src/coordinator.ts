@@ -724,8 +724,8 @@ async function holdFirstPlayable(
       let metadata = candidate.metadata;
       let cached = false;
       try {
-        if (!metadata) metadata = await tracks.resolveVideoId(id);
-        else await tracks.checkPlayable(metadata);
+        if (!metadata) metadata = await tracks.resolveVideoId(id, signal);
+        else await tracks.checkPlayable(metadata, signal);
         if (excluded.has(metadata.sourceId) || !options.allowed(metadata))
           continue;
         cached = await tracks.warm(metadata, signal, options.priority);

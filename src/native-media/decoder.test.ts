@@ -76,9 +76,21 @@ test("reads where the input starts and the last error from ffmpeg's log", async 
   );
   await log.done;
   expect(log.start).toBe(1001.376778);
+  expect(log.duration).toBeUndefined();
   expect(log.lastError).toBe(
     "Error opening input: Server returned 403 Forbidden",
   );
+});
+
+test("reads the input's duration from the decoder without probing it again", async () => {
+  const log = new FfmpegLog(
+    new Response(
+      "[info]   Duration: 01:02:03.45, start: -0.007000, bitrate: 129 kb/s\n",
+    ).body!,
+  );
+  await log.done;
+  expect(log.duration).toBeCloseTo(3723.45);
+  expect(log.start).toBe(-0.007);
 });
 
 test.skipIf(!Bun.which("ffmpeg"))(
@@ -99,6 +111,7 @@ test.skipIf(!Bun.which("ffmpeg"))(
         await Bun.sleep(10);
       }
       expect(decoder.bufferedFrames).toBeGreaterThanOrEqual(sampleRate * 10);
+      expect(decoder.duration).toBeCloseTo(600, 1);
       await Bun.sleep(200);
       decoder.close();
       const exited = await Promise.race([
