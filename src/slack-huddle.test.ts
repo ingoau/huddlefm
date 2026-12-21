@@ -374,6 +374,56 @@ test("early invitations wait for restores while membership events can reach the 
   ]);
 });
 
+test("ending a huddle during recovery cancels its pending joins only", async () => {
+  const restored = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const dispatch = afterHuddleStartup(
+    (event) => seen.push(event.type),
+    Promise.resolve(),
+    restored.promise,
+  );
+  const invite = {
+    type: "HuddleInvited" as const,
+    callId: "R1",
+    channelId: "C1",
+    inviterUserId: "U1",
+  };
+  dispatch(invite);
+  dispatch({
+    type: "HuddleStarted",
+    callId: "R1",
+    channelId: "C1",
+    threadTs: "1.2",
+    participantIds: [],
+  });
+  dispatch({ ...invite, callId: "R2" });
+  dispatch({ type: "HuddleEnded", callId: "R1" });
+  restored.resolve();
+  await restored.promise;
+  expect(seen).toEqual(["HuddleEnded", "HuddleInvited"]);
+});
+
+test("a successful prefetch without a thread retries once Slack has created it", async () => {
+  const adapter = createTestAdapter();
+  const room = { id: "R1", created_by: "U1", participants: ["U1"] };
+  const deadlines: (number | undefined)[] = [];
+  Reflect.set(adapter, "roomInfo", async (_id: string, deadline?: number) => {
+    deadlines.push(deadline);
+    return {
+      ok: true,
+      room: deadline ? room : { ...room, canvas_thread_ts: "1.2" },
+    };
+  });
+  const joined = await adapter.joinInvited(
+    "C1",
+    "R1",
+    { meeting: {}, attendee: {} },
+    adapter.prefetchInvitedRoom("R1"),
+  );
+  expect(deadlines).toEqual([1500, undefined]);
+  expect(joined.uiThreadTs).toBe("1.2");
+});
+
 test("a slow access check refreshes the invited room's membership", async () => {
   const adapter = createTestAdapter();
   const old = {

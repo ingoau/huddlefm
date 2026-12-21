@@ -725,6 +725,29 @@ test("doesn't extract an autoplay pick that is already cached", async () => {
   expect(keys).toHaveLength(1);
 });
 
+test("the duplicate wait starts with demand and resets when the last waiter leaves", async () => {
+  const catalog = new TrackCatalog({
+    durationSeconds: 1200,
+    downloadBytes: 100_000_000,
+    mediaCacheBytes: 100_000_000,
+  });
+  const gate = Promise.withResolvers<string>();
+  Reflect.set(catalog, "download", () => gate.promise);
+  const first = catalog.prepare(queuedTrack, "one", "a");
+  const owner = Reflect.get(catalog, "preparingAudio").values().next().value;
+  expect(owner.duplicateTimer).toBeUndefined();
+  const abort = new AbortController();
+  const second = catalog.prepare(queuedTrack, "two", "b", abort.signal);
+  expect(owner.duplicateTimer).toBeDefined();
+  abort.abort();
+  await expect(second).rejects.toThrow("cancelled");
+  expect(owner.duplicateTimer).toBeUndefined();
+  const third = catalog.prepare(queuedTrack, "three", "c");
+  expect(owner.duplicateTimer).toBeDefined();
+  gate.resolve("ready");
+  await Promise.all([first, third]);
+});
+
 test("a failed download releases the next huddle waiting for the same audio", async () => {
   const catalog = new TrackCatalog({
     durationSeconds: 1200,
@@ -3218,6 +3241,66 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
     }
   },
 );
+
+test("a direct probe leaves the last preparation slot available for playback", async () => {
+  const catalog = testCatalog();
+  const gate = Promise.withResolvers<string>();
+  Reflect.set(catalog, "download", () => gate.promise);
+  const playback = catalog.prepare(queuedTrack, "one", "a");
+  const probe = Reflect.get(catalog, "probeDirect").bind(catalog);
+  let requests = 0;
+  Reflect.set(catalog, "downloadDirect", async () => {
+    requests++;
+  });
+  try {
+    expect(
+      await probe(new URL("https://example.com/file.mp3"), "mp3"),
+    ).toBeUndefined();
+    expect(requests).toBe(0);
+  } finally {
+    gate.resolve("ready");
+    await playback;
+  }
+});
+
+test("a slow probe falls back while caller cancellation stops resolution", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "huddlefm-probe-"));
+  const catalog = testCatalog();
+  Reflect.set(catalog, "warmingDirectory", directory);
+  const probe = Reflect.get(catalog, "probeDirect").bind(catalog);
+  const url = new URL("https://example.com/file.mp3");
+  const deadline = new AbortController();
+  const caller = new AbortController();
+  const timeout = AbortSignal.timeout;
+  let budget: number | undefined;
+  try {
+    Reflect.set(catalog, "downloadDirect", async () => {
+      deadline.abort();
+      throw new TrackError("Track preparation cancelled");
+    });
+    // Trigger only the probe's deadline, without sleeping for ten seconds.
+    AbortSignal.timeout = (ms) => {
+      budget = ms;
+      return deadline.signal;
+    };
+    const pending = probe(url, "mp3");
+    AbortSignal.timeout = timeout;
+    expect(await pending).toBeUndefined();
+    expect(budget).toBe(10_000);
+    Reflect.set(catalog, "downloadDirect", async () => {
+      caller.abort();
+      throw caller.signal.reason;
+    });
+    await expect(probe(url, "mp3", caller.signal)).rejects.toThrow(
+      "Track preparation cancelled",
+    );
+    expect(Reflect.get(catalog, "activePreparations")).toBe(0);
+    expect(await readdir(directory)).toEqual([]);
+  } finally {
+    AbortSignal.timeout = timeout;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("direct audio honors size limits, declines redirects and cleans up cancelled downloads", async () => {
   const directory = await mkdtemp(join(tmpdir(), "huddlefm-limit-"));

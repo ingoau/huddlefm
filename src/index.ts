@@ -1695,7 +1695,7 @@ async function joinHuddle(
       );
       // Events during the handshake have no coordinator to receive them.
       // Reconcile in the background as soon as the player is available.
-      if (invitedRoom) void reconcileParticipants(runtime);
+      if (!reattached) void reconcileParticipants(runtime);
       // A restored player that moved out of its companion channel leaves it,
       // and its members and messages are cleared up as at an end.
       if (

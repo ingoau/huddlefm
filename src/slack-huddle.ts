@@ -342,6 +342,9 @@ export function afterHuddleStartup(
 ) {
   let started = false;
   let recovered = false;
+  const pending = new Set<
+    Extract<HuddleEvent, { type: "HuddleInvited" | "HuddleStarted" }>
+  >();
   void ready.then(() => {
     started = true;
   });
@@ -351,9 +354,18 @@ export function afterHuddleStartup(
   return (event: HuddleEvent) => {
     const join =
       event.type === "HuddleInvited" || event.type === "HuddleStarted";
+    // An end can arrive while the first restore pass is still joining
+    // other calls. Keep forwarding it to any already restored session.
+    if (event.type === "HuddleEnded") {
+      for (const queued of pending)
+        if (queued.callId === event.callId) pending.delete(queued);
+    }
     if (join ? recovered : started) return handle(event);
+    if (join) pending.add(event);
     void (join ? restored : ready)
-      .then(() => handle(event))
+      .then(() => {
+        if (!join || pending.delete(event)) return handle(event);
+      })
       .catch((err) =>
         log.warn(
           { event: "pending_huddle_event_failed", err },
@@ -1020,7 +1032,16 @@ export class SlackHuddleAdapter {
     const startedAt = Date.now();
     try {
       const info = await this.roomInfo(callId, 1_500);
-      if (info.ok === true) return { info, startedAt };
+      // Slack can report success before the thread has been created.
+      // Retry after the access check if any required room field is missing.
+      const room = record(info.room);
+      if (
+        info.ok === true &&
+        room?.id === callId &&
+        nonEmptyString(room.created_by) &&
+        nonEmptyString(room.thread_root_ts ?? room.canvas_thread_ts)
+      )
+        return { info, startedAt };
       log.debug(
         { event: "room_prefetch_missed", callId, error: info.error },
         "Room unavailable before access check",

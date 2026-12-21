@@ -233,6 +233,14 @@ export class NativeMediaSession {
     this.waiting = undefined;
     if (waiting.child.exitCode === null && waiting.child.signalCode === null)
       return waiting.child;
+    log.debug(
+      {
+        event: "media_warmup_exited",
+        exitCode: waiting.child.exitCode,
+        signal: waiting.child.signalCode,
+      },
+      "Media process exited before the join",
+    );
   }
 
   async start(bootstrap: ChimeBootstrap) {

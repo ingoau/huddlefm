@@ -768,6 +768,8 @@ export type PreparationPriority = number | (() => number);
 type Preparation = {
   priority: PreparationPriority;
   cacheKey?: string;
+  /** Starts only when another request is waiting for this download. */
+  duplicateTimer?: ReturnType<typeof setTimeout>;
   /** The session's media directory, which takes turns with the others. */
   group: string;
   order: number;
@@ -829,7 +831,7 @@ export class TrackCatalog {
     }
   >();
   private probingFiles = 0;
-  private preparingAudio = new Map<string, ReturnType<typeof setTimeout>>();
+  private preparingAudio = new Map<string, Preparation>();
   private extractions = new Map<
     string,
     { info?: string; expiresAt: number; video: boolean; track?: TrackMetadata }
@@ -2359,6 +2361,15 @@ export class TrackCatalog {
           const index = this.preparationQueue.indexOf(preparation);
           if (index < 0) return;
           this.preparationQueue.splice(index, 1);
+          const owner = cacheKey && this.preparingAudio.get(cacheKey);
+          if (
+            owner &&
+            owner.duplicateTimer &&
+            !this.preparationQueue.some((p) => p.cacheKey === cacheKey)
+          ) {
+            clearTimeout(owner.duplicateTimer);
+            owner.duplicateTimer = undefined;
+          }
           log.debug(
             { event: "preparation_cancelled", entryId },
             "Queued track preparation cancelled",
@@ -2401,16 +2412,23 @@ export class TrackCatalog {
     let next:
       { preparation: Preparation; urgency: number; served: number } | undefined;
     for (const preparation of this.preparationQueue) {
-      // Leave duplicates queued (and cancellable) without occupying a slot
-      // until the first download finishes or fails.
-      if (preparation.cacheKey && this.preparingAudio.has(preparation.cacheKey))
-        continue;
       const candidate = {
         preparation,
         urgency: urgency(preparation.priority),
         served: this.served.get(preparation.group) ?? -1,
       };
       if (!warming && candidate.urgency <= warmingPriority) continue;
+      // A warm download may already have run for a while. Only count
+      // time a duplicate could otherwise have used a free slot.
+      const key = preparation.cacheKey;
+      const owner = key && this.preparingAudio.get(key);
+      if (key && owner) {
+        owner.duplicateTimer ??= setTimeout(() => {
+          this.preparingAudio.delete(key);
+          this.startPreparations();
+        }, 5_000);
+        continue;
+      }
       if (
         !next ||
         candidate.urgency > next.urgency ||
@@ -2834,20 +2852,25 @@ export class TrackCatalog {
   }
 
   private async probeDirect(url: URL, extension: string, signal?: AbortSignal) {
-    // Including in-flight downloads, retain at most 32 MiB on disk.
+    // Leave a slot for playback. Including in-flight downloads, retain
+    // at most 32 MiB on disk.
     if (
       this.probingFiles + this.directFiles.size >= 4 ||
-      this.activePreparations >= (this.limits.preparationConcurrency ?? 2)
+      this.activePreparations + 1 >= (this.limits.preparationConcurrency ?? 2)
     )
       return;
+    const cancelled = signal
+      ? AbortSignal.any([signal, this.closing.signal])
+      : this.closing.signal;
+    // This is an optional shortcut during resolution. A slow server
+    // should fall back to the extractor well before the download limit.
+    const abort = timeoutSignal("audio.probe", 10_000, cancelled);
     this.probingFiles++;
     this.activePreparations++;
     let path: string | undefined;
     try {
+      abort.throwIfAborted();
       await mkdir(this.warmingDirectory, { recursive: true });
-      const abort = signal
-        ? AbortSignal.any([signal, this.closing.signal])
-        : this.closing.signal;
       path = await this.downloadDirect(
         url,
         extension,
@@ -2860,8 +2883,10 @@ export class TrackCatalog {
         abort,
         8 * 1024 * 1024,
       );
+      abort.throwIfAborted();
       if (!path) return;
       const probe = await probeAudioFile(path, abort, undefined, true);
+      abort.throwIfAborted();
       if (
         !probe?.tags.duration ||
         !probe.audioOnly ||
@@ -2890,7 +2915,6 @@ export class TrackCatalog {
       };
       this.validate(track);
 
-      abort.throwIfAborted();
       if (!this.directFiles.has(url.href)) {
         const timer = setTimeout(
           () => void this.discardDirect(url.href).catch(() => {}),
@@ -2901,6 +2925,10 @@ export class TrackCatalog {
         path = undefined;
       }
       return track;
+    } catch (error) {
+      if (cancelled.aborted)
+        throw new TrackError("Track preparation cancelled");
+      if (!abort.aborted) throw error;
     } finally {
       this.probingFiles--;
       this.activePreparations--;
@@ -3341,16 +3369,8 @@ export class TrackCatalog {
       const preparation = this.nextPreparation();
       if (!preparation) return;
       preparation.started?.();
-      // Let a duplicate use its own slot if the first download stalls or
-      // cannot fill the cache. Later duplicates can share that attempt too.
       const key = preparation.cacheKey;
-      const timer = key
-        ? setTimeout(() => {
-            this.preparingAudio.delete(key);
-            this.startPreparations();
-          }, 5_000)
-        : undefined;
-      if (key && timer) this.preparingAudio.set(key, timer);
+      if (key) this.preparingAudio.set(key, preparation);
       this.activePreparations++;
       log.debug(
         {
@@ -3364,8 +3384,8 @@ export class TrackCatalog {
         .run()
         .then(preparation.resolve, preparation.reject)
         .finally(() => {
-          if (key && this.preparingAudio.get(key) === timer) {
-            clearTimeout(timer);
+          if (key && this.preparingAudio.get(key) === preparation) {
+            clearTimeout(preparation.duplicateTimer);
             this.preparingAudio.delete(key);
           }
           this.activePreparations--;
