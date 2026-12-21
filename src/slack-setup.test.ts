@@ -523,3 +523,77 @@ test("a token check Slack can't answer doesn't install again", async () => {
   });
   expect(slack.methods()).not.toContain("apps.developerInstall");
 });
+
+test("a new request Slack doesn't list yet is still waited on", async () => {
+  let checks = 0;
+  let approved = false;
+  const slack = fakeSlack({
+    "apps.developerInstall": () =>
+      approved
+        ? {
+            ok: true,
+            api_access_tokens: { user: "xoxp-ok", app_level: "xapp-ok" },
+          }
+        : { ok: false, error: "app_approval_request_eligible", team_id: "T1" },
+    "apps.approvals.requests.create": () => ({ ok: true }),
+    "apps.approvals.requests.list": () => {
+      approved = ++checks >= 2;
+      return {
+        ok: true,
+        requests: approved ? [{ team_id: "T1", status: "approved" }] : [],
+      };
+    },
+  });
+  expect(await setUp(slack, memoryStore())).toEqual({
+    xoxp: "xoxp-ok",
+    xapp: "xapp-ok",
+  });
+});
+
+test("a request that has gone since a restart counts as withdrawn", async () => {
+  const slack = fakeSlack({
+    "apps.developerInstall": () => ({
+      ok: false,
+      error: "app_approval_request_eligible",
+    }),
+    "apps.approvals.requests.list": () => ({ ok: true, requests: [] }),
+  });
+  const store = memoryStore({
+    appId: "A9",
+    teamId: "T1",
+    userId: "U1",
+    manifest: version,
+    approvalRequested: version,
+    iconSet: true,
+  });
+  await expect(setUp(slack, store)).rejects.toThrow("did not approve");
+  expect(slack.methods()).not.toContain("apps.approvals.requests.create");
+});
+
+test("a change with no new permissions keeps the standing request", async () => {
+  const slack = approvalSlack();
+  const store = memoryStore({
+    appId: "A9",
+    teamId: "T1",
+    userId: "U1",
+    manifest: "old",
+    approvalRequested: "old",
+    iconSet: true,
+  });
+  await setUp(slack, store).catch(() => {});
+  expect(store.saved?.approvalRequested).toBe(version);
+  expect(slack.methods()).not.toContain("apps.approvals.requests.create");
+});
+
+test("a token Slack says is gone for another reason is replaced", async () => {
+  const slack = fakeSlack({
+    "auth.test": (_fields, token) =>
+      token
+        ? { ok: false, error: "user_removed_from_team" }
+        : { ok: true, user_id: "U1", team_id: "T1" },
+  });
+  expect(await setUp(slack, memoryStore(installed))).toEqual({
+    xoxp: "xoxp-1",
+    xapp: "xapp-1",
+  });
+});

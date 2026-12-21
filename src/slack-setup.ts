@@ -141,14 +141,15 @@ export type SlackAppSetupOptions = {
   upgradeWaitMs?: number;
 };
 
-// Errors after which a saved app or token is no use any more.
+// Errors after which a saved app is no use any more.
 const appGone = new Set(["app_not_found", "invalid_app_id", "app_deleted"]);
-const tokenDead = new Set([
-  "invalid_auth",
-  "not_authed",
-  "token_revoked",
-  "token_expired",
-  "account_inactive",
+// Errors that say nothing about whether a token still works.
+const tokenUnsure = new Set([
+  "ratelimited",
+  "internal_error",
+  "fatal_error",
+  "service_unavailable",
+  "request_timeout",
 ]);
 
 const appUrl = (appId: string) => `https://api.slack.com/apps/${appId}`;
@@ -240,10 +241,16 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     const current =
       updated.permissions_updated !== true &&
       saved.installedManifest === saved.manifest;
+    const nothingNew = updated.permissions_updated !== true;
     return save({
       ...saved,
       manifest: version,
       installedManifest: current ? version : saved.installedManifest,
+      // A request for the same permissions still stands for this version.
+      approvalRequested:
+        nothingNew && saved.approvalRequested === saved.manifest
+          ? version
+          : saved.approvalRequested,
     })!;
   };
 
@@ -270,9 +277,8 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
   const tokenWorks = async (token: string) => {
     const result = await call("auth.test", {}, token);
     if (result.ok) return result.user_id === userId;
-    if (tokenDead.has(String(result.error))) return false;
-    // A passing hiccup is no reason to install again; the identity check
-    // later in startup catches a token that really is broken.
+    if (!tokenUnsure.has(String(result.error))) return false;
+    // A passing hiccup is no reason to install again.
     log.warn(
       { event: "slack_app_token_check_failed", error: result.error },
       "Could not check the Slack app's user token",
@@ -317,7 +323,7 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
   if (!app) app = await create();
   if (!app.iconSet) app = await setIcon(app);
 
-  const previous =
+  let previous =
     app.userToken && app.appToken && (await tokenWorks(app.userToken))
       ? { xoxp: app.userToken, xapp: app.appToken }
       : undefined;
@@ -387,6 +393,7 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
         `Slack app ${app.appId} no longer exists; setting up a new one`,
       );
       recreated = true;
+      previous = undefined;
       app = await setIcon(await create());
       continue;
     }
@@ -396,10 +403,12 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
     else if (error === "app_approval_request_denied") status = "denied";
     else if (error !== "app_approval_request_eligible")
       throw new Error(`apps.developerInstall failed: ${error}`);
-    else if (app.approvalRequested === version)
-      // Asked already: how that request stands says what comes next.
+    else if (app.approvalRequested === version) {
+      // Asked already: how that request stands says what comes next, and
+      // one that has gone was withdrawn.
       status = await requestStatus(app.appId);
-    else {
+      if (status === "none") status = "cancelled";
+    } else {
       const team =
         typeof installed.team_id === "string" &&
         installed.team_id.startsWith("T")
@@ -433,7 +442,8 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
       if (now() >= deadline) return notApproved(app, true);
       await sleep(pollMs);
     }
-    while (status === "pending" || status === "unknown") {
+    // A request Slack doesn't list yet is still open.
+    while (status === "pending" || status === "unknown" || status === "none") {
       if (now() >= deadline) return notApproved(app, true);
       await sleep(pollMs);
       status = await requestStatus(app.appId);
