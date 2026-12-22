@@ -1777,7 +1777,12 @@ async function joinHuddle(
     return { sessionId: coordinator.id, huddleId: joined.huddleId };
   } catch (err) {
     if (earlyPlayer)
-      background("remove_failed_player", earlyPlayer.discardInitialPlayer());
+      background(
+        "remove_failed_player",
+        earlyPlayer.discardInitialPlayer(
+          source === "invite" && !shuttingDown ? inviterUserId : undefined,
+        ),
+      );
     opening?.abort();
     if (companionChannelId)
       companions.abortSetup(companionChannelId, preparedParticipantIds);

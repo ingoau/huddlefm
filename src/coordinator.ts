@@ -1279,11 +1279,19 @@ export class Coordinator {
     return this.initialPlayer;
   }
 
-  async discardInitialPlayer() {
+  async discardInitialPlayer(notifyInviter?: string) {
     const pending = this.initialPlayer;
     this.initialPlayer = undefined;
     const ts = await pending?.catch(() => undefined);
-    if (ts) await this.slack.delete(this.room.uiChannelId, ts);
+    if (!ts) return;
+    await Promise.all([
+      this.slack.delete(this.room.uiChannelId, ts),
+      notifyInviter &&
+        this.notice(
+          notifyInviter,
+          "I couldn't finish joining the huddle. If it's still active, invite me again.",
+        ),
+    ]);
   }
 
   async start() {
@@ -1322,9 +1330,9 @@ export class Coordinator {
     this.uiTs = await this.postInitialPlayer();
     this.store.setUi(this.id, this.uiTs, this.revision);
     if (this.config.aprilFools) void this.queueOpener();
-    await Promise.all(
-      [...this.participants].map((userId) => this.promptScrobbling(userId)),
-    );
+    // As for someone joining later, sending a listener's optional prompt
+    // must not hold up everyone else's controls.
+    for (const userId of this.participants) void this.promptScrobbling(userId);
     this.prefetchRecommendations();
     void this.announceOpenControls();
     this.audit.record("session.started", this.hostId, {
@@ -11168,13 +11176,13 @@ export class Coordinator {
   }
 
   private async promptScrobbling(userId: string) {
-    if (
-      userId === this.botUserId ||
-      !this.scrobbling?.shouldPrompt(this.id, userId)
-    )
-      return;
-    await this.slack
-      .ephemeral(
+    try {
+      if (
+        userId === this.botUserId ||
+        !this.scrobbling?.shouldPrompt(this.id, userId)
+      )
+        return;
+      await this.slack.ephemeral(
         this.room.uiChannelId,
         userId,
         "Do you want to scrobble your listening in this huddle?",
@@ -11189,13 +11197,13 @@ export class Coordinator {
             ),
           ]),
         ],
-      )
-      .catch((error) =>
-        this.log.warn(
-          { event: "scrobbling_prompt_failed", userId, err: error },
-          "Could not send scrobbling prompt",
-        ),
       );
+    } catch (error) {
+      this.log.warn(
+        { event: "scrobbling_prompt_failed", userId, err: error },
+        "Could not send scrobbling prompt",
+      );
+    }
   }
 
   // The track a "Scrobble this track" button from this session names.
