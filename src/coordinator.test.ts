@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { Analytics } from "./analytics.ts";
 import { AuditLog } from "./audit-log.ts";
 import { RejoinCancelled, RejoinGiveUp } from "./auto-rejoin.ts";
-import { Coordinator, pickOpening } from "./coordinator.ts";
+import {
+  Coordinator,
+  PendingPlayerRemovals,
+  pickOpening,
+} from "./coordinator.ts";
 import type { LyricsCatalog } from "./lyrics.ts";
 import type { SlackAppAdapter } from "./slack-app.ts";
 import {
@@ -322,6 +326,39 @@ test("a failed join removes even a player that arrives after the failure", async
     ["channel", "host", expect.stringContaining("invite me again"), "1.0"],
   ]);
   expect(created).toHaveLength(0);
+});
+
+test("shutdown waits for a failed join's late post and deletion even if another deletion fails", async () => {
+  const removals = new PendingPlayerRemovals();
+  const { coordinator } = setup();
+  const posted = Promise.withResolvers<string>();
+  const deleting = Promise.withResolvers<void>();
+  const deleted = Promise.withResolvers<void>();
+  Reflect.get(coordinator, "slack").post = () => posted.promise;
+  Reflect.get(coordinator, "slack").delete = () => {
+    deleting.resolve();
+    return deleted.promise;
+  };
+  coordinator.postInitialPlayer();
+  const removal = removals.discard(coordinator);
+
+  const other = setup().coordinator;
+  await other.postInitialPlayer();
+  Reflect.get(other, "slack").delete = async () => {
+    throw new Error("delete failed");
+  };
+  const failed = removals.discard(other);
+  let drained = false;
+  const shutdown = removals.drain().then(() => (drained = true));
+  await expect(failed).rejects.toThrow("delete failed");
+  expect(drained).toBe(false);
+  posted.resolve("late");
+  await deleting.promise;
+  expect(drained).toBe(false);
+  deleted.resolve();
+  await shutdown;
+  expect(drained).toBe(true);
+  await removal;
 });
 
 test("an early Slack failure reaches startup without posting a second player", async () => {

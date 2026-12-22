@@ -395,6 +395,9 @@ export class SlackHuddleAdapter {
   // `${channelId}:${threadTs}`, used as hints to verify with
   // screenhero.rooms.info without scanning thread history.
   private activeCallsByThread = new Map<string, string>();
+  // A membership event can overtake a speculative room lookup before a
+  // coordinator exists to receive the event.
+  private readonly inviteLookups = new Map<string, symbol>();
   // Fired after every successful (re)connect, so consumers can resync state
   // for events the previous socket may have dropped.
   onConnected?: () => void;
@@ -540,6 +543,7 @@ export class SlackHuddleAdapter {
           );
       });
       socket.addEventListener("close", (event) => {
+        if (this.socket === socket) this.inviteLookups.clear();
         if (!this.stopping)
           log.warn(
             {
@@ -895,6 +899,12 @@ export class SlackHuddleAdapter {
   }
 
   private trackRealtimeRoom(raw: unknown, normalized?: HuddleEvent) {
+    if (
+      normalized?.type === "MemberJoined" ||
+      normalized?.type === "MemberLeft" ||
+      normalized?.type === "HuddleEnded"
+    )
+      this.inviteLookups.delete(normalized.callId);
     if (normalized?.type === "HuddleStarted") {
       this.rememberActiveCall(
         normalized.channelId,
@@ -1030,6 +1040,12 @@ export class SlackHuddleAdapter {
   // Retry a speculative miss after it succeeds, and never record a call here.
   async prefetchInvitedRoom(callId: string) {
     const startedAt = Date.now();
+    // Declined invitations never reach joinInvited. Bound their markers,
+    // and use a fresh lookup if an invitation was superseded or evicted.
+    if (this.inviteLookups.size >= maxCachedActiveCalls)
+      this.inviteLookups.clear();
+    const lookup = Symbol();
+    this.inviteLookups.set(callId, lookup);
     try {
       const info = await this.roomInfo(callId, 1_500);
       // Slack can report success before the thread has been created.
@@ -1041,7 +1057,7 @@ export class SlackHuddleAdapter {
         nonEmptyString(room.created_by) &&
         nonEmptyString(room.thread_root_ts ?? room.canvas_thread_ts)
       )
-        return { info, startedAt };
+        return { info, startedAt, lookup };
       log.debug(
         { event: "room_prefetch_missed", callId, error: info.error },
         "Room unavailable before access check",
@@ -1066,8 +1082,11 @@ export class SlackHuddleAdapter {
       "Joining invited Slack huddle",
     );
     const snapshot = await prefetched;
+    const current =
+      snapshot && this.inviteLookups.get(callId) === snapshot.lookup;
+    if (current) this.inviteLookups.delete(callId);
     const joined = normalizeInvitedJoinResponse(
-      snapshot && Date.now() - snapshot.startedAt < 2_000
+      current && Date.now() - snapshot.startedAt < 2_000
         ? snapshot.info
         : await this.roomInfo(callId),
       channelId,

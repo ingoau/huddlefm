@@ -877,6 +877,26 @@ export function pickOpening(
   };
 }
 
+/** A failed join can lose its runtime while Slack is still posting the player
+ * or deleting it. Keep those removals reachable until shutdown has waited. */
+export class PendingPlayerRemovals {
+  private readonly pending = new Set<Promise<void>>();
+
+  async discard(player: Coordinator, notifyInviter?: string) {
+    const removal = player.discardInitialPlayer(notifyInviter);
+    this.pending.add(removal);
+    try {
+      await removal;
+    } finally {
+      this.pending.delete(removal);
+    }
+  }
+
+  async drain() {
+    while (this.pending.size) await Promise.allSettled(this.pending);
+  }
+}
+
 export class Coordinator {
   readonly id: string;
   readonly participants = new Set<string>();

@@ -3320,6 +3320,63 @@ for (const [format, extension, type, options] of [
   );
 }
 
+test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
+  "overlapping probes of a changing URL both describe the audio kept for playback",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-changing-audio-"));
+    const catalog = new TrackCatalog({
+      durationSeconds: 1200,
+      downloadBytes: 100_000_000,
+      preparationConcurrency: 3,
+    });
+    try {
+      const bodies = ["First", "Second"].map((title) => {
+        const result = Bun.spawnSync([
+          "ffmpeg",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=duration=3",
+          "-metadata",
+          `title=${title}`,
+          "-f",
+          "mp3",
+          "pipe:1",
+        ]);
+        expect(result.exitCode).toBe(0);
+        return result.stdout;
+      });
+      let requests = 0;
+      const proxy = await fakeProxy(() => {
+        const body = bodies[requests++ % 2]!;
+        return {
+          status: 200,
+          body,
+          headers: {
+            "content-type": "audio/mpeg",
+            "content-length": String(body.length),
+          },
+        };
+      });
+      Reflect.set(catalog, "proxy", proxy);
+      Reflect.set(catalog, "warmingDirectory", join(directory, "warming"));
+      const url = "http://93.184.216.34/changing.mp3";
+      const tracks = await Promise.all([
+        catalog.resolveUrl(url),
+        catalog.resolveUrl(url),
+      ]);
+      expect(requests).toBe(2);
+      const staged = Reflect.get(catalog, "directFiles").get(url);
+      const { title = "" } = await probeEmbeddedMetadata(staged.path);
+      expect(["First", "Second"]).toContain(title);
+      expect(tracks.map((track) => track.title)).toEqual([title, title]);
+    } finally {
+      await catalog.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
 test.skipIf(!Bun.which("ffprobe"))(
   "invalid audio falls back without leaving a partial file or a running inspector",
   async () => {

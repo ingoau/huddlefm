@@ -424,6 +424,38 @@ test("a successful prefetch without a thread retries once Slack has created it",
   expect(joined.uiThreadTs).toBe("1.2");
 });
 
+test("a membership event during the access check invalidates only that invitation", async () => {
+  const adapter = createTestAdapter();
+  const lookups: string[] = [];
+  let participants = ["U1", "U2"];
+  Reflect.set(adapter, "roomInfo", async (id: string) => {
+    lookups.push(id);
+    return {
+      ok: true,
+      room: { id, created_by: "U1", thread_root_ts: "1.2", participants },
+    };
+  });
+  const first = adapter.prefetchInvitedRoom("R1");
+  const second = adapter.prefetchInvitedRoom("R2");
+  await Promise.all([first, second]);
+  participants = ["U1"];
+  Reflect.get(adapter, "trackRealtimeRoom").call(
+    adapter,
+    {},
+    {
+      type: "MemberLeft",
+      callId: "R1",
+      userId: "U2",
+    },
+  );
+  const credentials = { meeting: {}, attendee: {} };
+  const refreshed = await adapter.joinInvited("C1", "R1", credentials, first);
+  const unchanged = await adapter.joinInvited("C2", "R2", credentials, second);
+  expect(refreshed.participantIds).toEqual(["U1"]);
+  expect(unchanged.participantIds).toEqual(["U1", "U2"]);
+  expect(lookups).toEqual(["R1", "R2", "R1"]);
+});
+
 test("a slow access check refreshes the invited room's membership", async () => {
   const adapter = createTestAdapter();
   const old = {
@@ -433,11 +465,10 @@ test("a slow access check refreshes the invited room's membership", async () => 
     participants: ["U1"],
   };
   const current = { ...old, participants: ["U2"] };
+  Reflect.set(adapter, "roomInfo", async () => ({ ok: true, room: old }));
+  const stale = adapter.prefetchInvitedRoom("R1");
+  (await stale)!.startedAt -= 5000;
   Reflect.set(adapter, "roomInfo", async () => ({ ok: true, room: current }));
-  const stale = Promise.resolve({
-    startedAt: Date.now() - 5000,
-    info: { ok: true, room: old },
-  });
   const joined = await adapter.joinInvited(
     "C1",
     "R1",

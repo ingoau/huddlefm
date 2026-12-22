@@ -2915,25 +2915,29 @@ export class TrackCatalog {
       } catch {
         // A literal percent sign in a filename is legal on some servers.
       }
+      // Concurrent probes can get different responses for the same URL.
+      // Describe the file that won the slot and will supply the audio.
+      const staged = this.directFiles.get(url.href);
+      const tags = staged?.tags ?? probe.tags;
       const track: TrackMetadata = {
         canonicalUrl: url.href,
         sourceInput: url.href,
         sourceId: title || url.href,
-        title: probe.tags.title || clampName(title || "Untitled"),
-        artist: probe.tags.artist || "Unknown artist",
-        album: probe.tags.album,
-        duration: probe.tags.duration,
+        title: tags.title || clampName(title || "Untitled"),
+        artist: tags.artist || "Unknown artist",
+        album: tags.album,
+        duration: tags.duration,
         kind: "song",
       };
       this.validate(track);
 
-      if (!this.directFiles.has(url.href)) {
+      if (!staged) {
         const timer = setTimeout(
           () => void this.discardDirect(url.href).catch(() => {}),
           60_000,
         );
         timer.unref();
-        this.directFiles.set(url.href, { path, tags: probe.tags, timer });
+        this.directFiles.set(url.href, { path, tags, timer });
         path = undefined;
       }
       return track;

@@ -31,7 +31,12 @@ import {
 } from "./agent.ts";
 import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
 import { loadConfig } from "./config.ts";
-import { Coordinator, type OpeningPick, pickOpening } from "./coordinator.ts";
+import {
+  Coordinator,
+  type OpeningPick,
+  PendingPlayerRemovals,
+  pickOpening,
+} from "./coordinator.ts";
 import { parseLikeValue, settingsMessageView } from "./coordinator-ui.ts";
 import { safeError } from "./error-message.ts";
 import { fileResponse } from "./file-response.ts";
@@ -566,6 +571,7 @@ type Runtime = {
 // The idle player's buttons all carry the session ID. Slack can deliver
 // a click as soon as the post lands, before the audio connection is ready.
 const startingPlayers = new Map<string, Promise<boolean>>();
+const playerRemovals = new PendingPlayerRemovals();
 
 function coordinatorFor(interaction: Interaction) {
   return [...runtimes.values()].find((runtime) =>
@@ -1779,7 +1785,8 @@ async function joinHuddle(
     if (earlyPlayer)
       background(
         "remove_failed_player",
-        earlyPlayer.discardInitialPlayer(
+        playerRemovals.discard(
+          earlyPlayer,
           source === "invite" && !shuttingDown ? inviterUserId : undefined,
         ),
       );
@@ -3568,7 +3575,7 @@ async function shutdownSteps() {
     [...runtimes.values()].map(async (runtime) => {
       const coordinator = runtime.coordinator;
       if (!coordinator) {
-        await Promise.all([
+        await Promise.allSettled([
           runtime.joiningPlayer?.discardInitialPlayer(),
           runtime.media.close(),
         ]);
@@ -3599,6 +3606,9 @@ async function shutdownSteps() {
   log.debug({ event: "shutdown_server" }, "Stopping server");
   server.stop();
   mediaServer?.stop();
+  // Include failed joins already removed from runtimes. Leave time for the
+  // rest of shutdown if Slack is unresponsive.
+  await Promise.race([playerRemovals.drain(), Bun.sleep(5_000)]);
   log.debug({ event: "shutdown_slack_app" }, "Stopping Slack app");
   await slackApp.stop();
   log.debug(
