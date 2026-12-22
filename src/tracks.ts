@@ -2855,8 +2855,8 @@ export class TrackCatalog {
   }
 
   private async probeDirect(url: URL, extension: string, signal?: AbortSignal) {
-    // Leave a slot for playback. Including in-flight downloads, retain
-    // at most 32 MiB on disk.
+    // Leave a slot for playback. Four 8 MiB sources can be staged at once.
+    // Each active ffprobe can also spool one copy to temporary storage.
     if (
       this.probingFiles + this.directFiles.size >= 4 ||
       this.activePreparations + 1 >= (this.limits.preparationConcurrency ?? 2)
@@ -2894,8 +2894,10 @@ export class TrackCatalog {
       );
       abort.throwIfAborted();
       if (!path) return;
-      // Older FFmpeg builds may lack the cache protocol.
-      probe ??= await probeAudioFile(path, abort, undefined, true);
+      // A successful pipe probe can still miss the length or stream
+      // details. Retry from the completed file before using the extractor.
+      if (!probe?.tags.duration || !probe.audioOnly)
+        probe = await probeAudioFile(path, abort, undefined, true);
       abort.throwIfAborted();
       if (
         !probe?.tags.duration ||

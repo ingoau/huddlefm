@@ -3251,48 +3251,100 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
   },
 );
 
-test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
-  "probing a direct MP3 during transfer keeps tags, duration and seekable source bytes",
+for (const [format, extension, type, options] of [
+  ["MP3", "mp3", "audio/mpeg", ["-c:a", "libmp3lame"]],
+  [
+    "CBR MP3 without Xing",
+    "mp3",
+    "audio/mpeg",
+    ["-b:a", "128k", "-write_xing", "0"],
+  ],
+  ["Ogg Opus", "opus", "audio/ogg", ["-c:a", "libopus"]],
+  ["FLAC", "flac", "audio/flac", []],
+  ["WAV", "wav", "audio/wav", []],
+  ["ADTS AAC", "aac", "audio/aac", ["-f", "adts"]],
+  [
+    "M4A with trailing metadata",
+    "m4a",
+    "audio/mp4",
+    ["-movflags", "-faststart"],
+  ],
+] as const) {
+  test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
+    `probing a direct ${format} during transfer keeps duration and seekable source bytes`,
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "huddlefm-probe-format-"));
+      const original = join(directory, `fixture.${extension}`);
+      const source = Bun.spawnSync([
+        "ffmpeg",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=3.275",
+        "-metadata",
+        "title=Embedded title",
+        "-metadata",
+        "artist=An artist",
+        ...options,
+        original,
+      ]);
+      expect(source.exitCode).toBe(0);
+      const body = await readFile(original);
+      const proxy = await fakeProxy(() => ({
+        status: 200,
+        body,
+        headers: {
+          "content-type": type,
+          "content-length": String(body.length),
+        },
+      }));
+      const catalog = testCatalog();
+      const url = `http://93.184.216.34/song.${extension}`;
+      Reflect.set(catalog, "proxy", proxy);
+      Reflect.set(catalog, "warmingDirectory", join(directory, "warming"));
+      try {
+        const metadata = await probeEmbeddedMetadata(original);
+        const track = await catalog.resolveUrl(url);
+        if (metadata.title) expect(track.title).toBe("Embedded title");
+        if (metadata.artist) expect(track.artist).toBe("An artist");
+        expect(metadata.duration).toBeGreaterThan(0);
+        expect(track.duration).toBe(metadata.duration);
+        const staged = Reflect.get(catalog, "directFiles").get(url);
+        expect(await readFile(staged.path)).toEqual(body);
+        expect(proxy.requested).toEqual([url]);
+      } finally {
+        await catalog.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+}
+
+test.skipIf(!Bun.which("ffprobe"))(
+  "invalid audio falls back without leaving a partial file or a running inspector",
   async () => {
-    const directory = await mkdtemp(join(tmpdir(), "huddlefm-mp3-"));
-    const original = join(directory, "fixture.mp3");
-    const source = Bun.spawnSync([
-      "ffmpeg",
-      "-f",
-      "lavfi",
-      "-i",
-      "sine=frequency=440:duration=3.275",
-      "-metadata",
-      "title=Embedded title",
-      "-metadata",
-      "artist=An artist",
-      "-c:a",
-      "libmp3lame",
-      original,
-    ]);
-    expect(source.exitCode).toBe(0);
-    const body = await readFile(original);
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-bad-audio-"));
+    const body = Buffer.alloc(256 * 1024, 0);
     const proxy = await fakeProxy(() => ({
       status: 200,
       body,
       headers: {
-        "content-type": "audio/mpeg",
         "content-length": String(body.length),
+        "content-type": "audio/mpeg",
       },
     }));
     const catalog = testCatalog();
-    const url = "http://93.184.216.34/song.mp3";
     Reflect.set(catalog, "proxy", proxy);
-    Reflect.set(catalog, "warmingDirectory", join(directory, "warming"));
+    Reflect.set(catalog, "warmingDirectory", directory);
+    Reflect.set(catalog, "extractJson", async () => {
+      throw new Error("normal extractor");
+    });
     try {
-      const metadata = await probeEmbeddedMetadata(original);
-      const track = await catalog.resolveUrl(url);
-      expect(track.title).toBe("Embedded title");
-      expect(track.artist).toBe("An artist");
-      expect(track.duration).toBe(metadata.duration);
-      const staged = Reflect.get(catalog, "directFiles").get(url);
-      expect(await readFile(staged.path)).toEqual(body);
-      expect(proxy.requested).toEqual([url]);
+      await expect(
+        catalog.resolveUrl("http://93.184.216.34/broken.mp3"),
+      ).rejects.toThrow("normal extractor");
+      expect(Reflect.get(catalog, "activePreparations")).toBe(0);
+      expect(await readdir(directory)).toEqual([]);
     } finally {
       await catalog.close();
       await rm(directory, { recursive: true, force: true });
