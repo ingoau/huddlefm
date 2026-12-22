@@ -1711,6 +1711,10 @@ async function joinHuddle(
     }
     // Companion member invites started before joinMedia; finish them now.
     if (activating) await activating;
+    // Media that died while companion activation was pending has nothing
+    // for the coordinator to work with.
+    if (!runtime.media.connected)
+      throw new Error("Media ended while companion activation was pending");
     const coordinator = (runtime.coordinator =
       earlyPlayer ?? createCoordinator());
     inFlightJoins.delete(inFlight);

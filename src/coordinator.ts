@@ -1321,6 +1321,7 @@ export class Coordinator {
 
   async start() {
     const startedAt = Date.now();
+    const earlyPosted = Boolean(this.initialPlayer);
     this.log.info({ event: "start_started" }, "Starting session");
     this.store.createSession({
       id: this.id,
@@ -1354,6 +1355,11 @@ export class Coordinator {
     }
     this.uiTs = await this.postInitialPlayer();
     this.store.setUi(this.id, this.uiTs, this.revision);
+    // The early player may have posted before createSession above, so the
+    // companion message record it tried to write had no session row yet.
+    // Record it now that the row exists.
+    if (earlyPosted)
+      this.messagePosted(this.id, this.room.uiChannelId, this.uiTs);
     if (this.config.aprilFools) void this.queueOpener();
     // As for someone joining later, sending a listener's optional prompt
     // must not hold up everyone else's controls.
