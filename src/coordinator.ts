@@ -1040,6 +1040,7 @@ export class Coordinator {
   // plays it back without a fresh decode. After that, the decoder and its
   // buffer are released — by then, Previous restarts the current track.
   private preloadPreviousTimer?: ReturnType<typeof setTimeout>;
+  private preloadPreviousExpired = false;
   // The app is restarting while the media plays on; see suspendForRestart.
   private updating = false;
   // A status was asked of media that played on through a restart.
@@ -7009,11 +7010,11 @@ export class Coordinator {
         } else this.sendMedia({ type: "lyrics_unavailable", entryId: next.id });
       });
     clearTimeout(this.preloadPreviousTimer);
-    this.preloadPreviousTimer = undefined;
+    this.preloadPreviousExpired = false;
     this.syncPreloads();
     if (this.history.at(-1)?.filePath)
       this.preloadPreviousTimer = setTimeout(() => {
-        this.preloadPreviousTimer = undefined;
+        this.preloadPreviousExpired = true;
         this.syncPreloads();
       }, 30_000);
     await this.render();
@@ -7130,7 +7131,7 @@ export class Coordinator {
     // Keep the previous track's decoder warm only while Previous would
     // go back to it.  After 30 s the decoder and its buffer are released,
     // saving one ffmpeg process and ~1.8 MB.
-    const previous = this.preloadPreviousTimer
+    const previous = this.preloadPreviousExpired
       ? undefined
       : this.history.at(-1);
     const entries = [next, previous].filter(
