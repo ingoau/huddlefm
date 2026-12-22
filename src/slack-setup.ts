@@ -346,8 +346,12 @@ export async function setUpSlackApp(options: SlackAppSetupOptions) {
   let previous =
     app.userToken &&
     app.appToken &&
-    (await tokenWorks(app.userToken, "auth.test")) &&
-    (await tokenWorks(app.appToken, "apps.connections.open"))
+    (
+      await Promise.all([
+        tokenWorks(app.userToken, "auth.test"),
+        tokenWorks(app.appToken, "apps.connections.open"),
+      ])
+    ).every(Boolean)
       ? { xoxp: app.userToken, xapp: app.appToken }
       : undefined;
   // Tokens granted for an older manifest still do what they did, so they
