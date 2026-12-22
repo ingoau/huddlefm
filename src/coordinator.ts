@@ -998,6 +998,7 @@ export class Coordinator {
   private channelDefaultsApplied = false;
   private revision = 0;
   private uiTs = "";
+  private initialPlayer?: Promise<string>;
   private hostId: string | undefined;
   private allowed = new Set<string>(permissionPresets.default);
   // Who has voted to skip the playing track, by its entry id: a new track
@@ -1263,6 +1264,28 @@ export class Coordinator {
     );
   }
 
+  /** Slack can post the controls while the media transport connects. The
+   * session is only persisted and made interactive when start succeeds. */
+  postInitialPlayer() {
+    if (this.initialPlayer) return this.initialPlayer;
+    this.initialPlayer = this.post(
+      this.room.uiChannelId,
+      this.room.uiThreadTs,
+      "HuddleFM player",
+      this.blocks(),
+    );
+    // A rejection can precede the join. start() still observes it.
+    void this.initialPlayer.catch(() => {});
+    return this.initialPlayer;
+  }
+
+  async discardInitialPlayer() {
+    const pending = this.initialPlayer;
+    this.initialPlayer = undefined;
+    const ts = await pending?.catch(() => undefined);
+    if (ts) await this.slack.delete(this.room.uiChannelId, ts);
+  }
+
   async start() {
     const startedAt = Date.now();
     this.log.info({ event: "start_started" }, "Starting session");
@@ -1296,12 +1319,7 @@ export class Coordinator {
       // display and transition modes, before the defaults were known.
       this.sendMediaSettings();
     }
-    this.uiTs = await this.post(
-      this.room.uiChannelId,
-      this.room.uiThreadTs,
-      "HuddleFM player",
-      this.blocks(),
-    );
+    this.uiTs = await this.postInitialPlayer();
     this.store.setUi(this.id, this.uiTs, this.revision);
     if (this.config.aprilFools) void this.queueOpener();
     await Promise.all(
@@ -1316,6 +1334,7 @@ export class Coordinator {
     });
     this.refreshIdle();
     this.sessionChanged();
+    this.initialPlayer = undefined;
     this.log.info(
       { event: "started", durationMs: Date.now() - startedAt },
       "Session started",
@@ -5707,6 +5726,10 @@ export class Coordinator {
     const jellyfinLink = link ? parseJellyfinLink(link) : undefined;
     if (jellyfinLink && this.jellyfinUi)
       return this.jellyfinUi.openLink(interaction, jellyfinLink);
+    // playMessage needs the requester label even on a cache hit. Share
+    // the profile lookup with staging while resolving the selection.
+    if (interaction.userId !== this.botUserId)
+      void this.slack.displayName(interaction.userId);
     let selection: TrackMetadata | TrackMetadata[];
     try {
       selection = recommendId

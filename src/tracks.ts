@@ -1267,23 +1267,15 @@ export class TrackCatalog {
       throw new TrackError(
         "Paste Jellyfin links into Add to queue, which links your server",
       );
-    await assertPublicUrl(url);
-    if (navidromeShare(url)) {
-      const tracks = await this.resolveNavidromeShare(url.href);
-      if (!tracks.length)
-        throw new TrackError("That album or playlist has no playable songs");
-      if (tracks.length > 1)
-        throw new TrackError("Playlists are not supported");
-      this.validate(tracks[0]!, video);
-      return urlResolved(tracks[0]!, startedAt);
-    }
-    // A repeat of the same link can play straight from the media cache.
-    // Only reuse the matching non-live extraction, while its file still exists.
+    // An exact replay of an already checked local file needs no network
+    // lookup. A miss at preparation time still goes through the public proxy.
     const previous = this.extractions.get(url.href);
     if (
       !video &&
       previous?.track &&
       !previous.video &&
+      previous.track.canonicalUrl === url.href &&
+      !navidromeShare(url) &&
       previous.expiresAt > Date.now() &&
       (this.cache.has(this.cacheKey(previous.track)) ||
         this.directFiles.has(url.href))
@@ -1293,10 +1285,21 @@ export class TrackCatalog {
         startedAt,
       );
     }
-    // Plain audio files can identify themselves. Keep the bytes we probed
-    // so the player doesn't have to fetch the same file a second time.
     const extension =
       !video && !youtubeUrl(url.href) && directAudioExtension(url);
+    if (extension && this.proxy) await this.proxy.checkAudioLink(url);
+    else await assertPublicUrl(url);
+    if (navidromeShare(url)) {
+      const tracks = await this.resolveNavidromeShare(url.href);
+      if (!tracks.length)
+        throw new TrackError("That album or playlist has no playable songs");
+      if (tracks.length > 1)
+        throw new TrackError("Playlists are not supported");
+      this.validate(tracks[0]!, video);
+      return urlResolved(tracks[0]!, startedAt);
+    }
+    // Plain audio files can identify themselves. Keep the bytes we probed
+    // so the player doesn't have to fetch the same file a second time.
     if (extension && this.proxy) {
       const file = await this.probeDirect(url, extension, signal);
       if (file) {
@@ -2871,6 +2874,7 @@ export class TrackCatalog {
     try {
       abort.throwIfAborted();
       await mkdir(this.warmingDirectory, { recursive: true });
+      let probe: Awaited<ReturnType<typeof probeAudioFile>>;
       path = await this.downloadDirect(
         url,
         extension,
@@ -2882,10 +2886,16 @@ export class TrackCatalog {
         },
         abort,
         8 * 1024 * 1024,
+        async (copy) => {
+          // Start ffprobe while the bytes arrive. Keep the original file
+          // seekable for analysis and playback, including MP3 gapless trim.
+          probe = await probeAudioFile(copy, abort, undefined, true);
+        },
       );
       abort.throwIfAborted();
       if (!path) return;
-      const probe = await probeAudioFile(path, abort, undefined, true);
+      // Older FFmpeg builds may lack the cache protocol.
+      probe ??= await probeAudioFile(path, abort, undefined, true);
       abort.throwIfAborted();
       if (
         !probe?.tags.duration ||
@@ -2943,6 +2953,7 @@ export class TrackCatalog {
     limit: DownloadLimit,
     signal?: AbortSignal,
     probeLimit?: number,
+    inspect?: (copy: Response) => Promise<void>,
   ) {
     // resolveUrl already checked a probe's address. A reused extraction
     // needs a fresh check. In both cases the proxy validates the actual peer.
@@ -2980,7 +2991,15 @@ export class TrackCatalog {
         return;
       if (bytes > limit.bytes) throw new DownloadLimitError(limit.message);
       if (probeLimit && bytes > probeLimit) return;
-      const written = await Bun.write(path, response);
+      // Wait for both readers even on failure, before releasing the slot
+      // and deleting a partial download.
+      const [inspection, write] = await Promise.allSettled([
+        inspect?.(response.clone()),
+        Bun.write(path, response),
+      ]);
+      if (inspection.status === "rejected") throw inspection.reason;
+      if (write.status === "rejected") throw write.reason;
+      const written = write.value;
       if (written === bytes) {
         complete = true;
         return path;
@@ -3965,12 +3984,13 @@ export async function probeEmbeddedMetadata(
 }
 
 async function probeAudioFile(
-  input: string,
+  input: string | Response,
   signal?: AbortSignal,
   proxyUrl?: string,
   plainAudio = false,
 ) {
   try {
+    const streaming = typeof input !== "string";
     const result = await run(
       [
         "ffprobe",
@@ -3986,19 +4006,23 @@ async function probeAudioFile(
               "-format_whitelist",
               "mp3,flac,wav,ogg,aac,mov",
               "-protocol_whitelist",
-              "file",
+              streaming ? "cache,pipe" : "file",
             ]
           : []),
         "-analyzeduration",
         "10000000",
         "-probesize",
         "10000000",
-        ...(await proxyArguments(input, proxyUrl, "metadata probes")),
-        input,
+        ...(streaming
+          ? ["-read_ahead_limit", "-1", "cache:pipe:0"]
+          : [
+              ...(await proxyArguments(input, proxyUrl, "metadata probes")),
+              input,
+            ]),
       ],
       30_000,
       signal,
-      proxyEnvironment(input, proxyUrl),
+      streaming ? { stdin: input } : proxyEnvironment(input, proxyUrl),
     );
     const data = JSON.parse(result.stdout) as {
       format?: {
@@ -4042,7 +4066,11 @@ async function probeAudioFile(
   } catch (error) {
     if (signal?.aborted) throw error;
     log.debug(
-      { event: "embedded_metadata_probe_failed", input, err: error },
+      {
+        event: "embedded_metadata_probe_failed",
+        input: typeof input === "string" ? input : "direct audio",
+        err: error,
+      },
       "Could not read embedded media metadata",
     );
     return undefined;
@@ -4260,6 +4288,8 @@ const botCheckPause = 1_500;
 
 /** What a command is run with, beyond its arguments. */
 type RunOptions = {
+  /** A size-limited copy of a direct audio response for ffprobe. */
+  stdin?: Response;
   /** The whole environment, in place of this process's. */
   env?: Record<string, string | undefined>;
   /** The size the files it downloads may reach before it is stopped. */
@@ -4379,13 +4409,14 @@ async function runOnce(
   command: string[],
   timeout: number,
   signal?: AbortSignal,
-  { env, limit }: RunOptions = {},
+  { env, limit, stdin }: RunOptions = {},
 ) {
   if (signal?.aborted) throw new TrackError("Track preparation cancelled");
   // In a process group of its own, so that stopping it stops what it started
   // as well: yt-dlp hands some downloads to an ffmpeg that would otherwise
   // outlive it, writing to disk and holding these pipes open.
   const child = Bun.spawn(command, {
+    stdin: stdin ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
     detached: true,

@@ -139,6 +139,11 @@ async function start(bootstrap: ChimeBootstrap) {
         audioPresence?.reset();
       },
       onFrame: (frame) => {
+        if (
+          frame.type === "JOIN_ACK" &&
+          frame.joinack?.turn_credentials?.uris?.length
+        )
+          emit("join_accepted");
         speech?.handle(frame);
         contentShares?.handle(frame);
         audioPresence?.handle(frame);

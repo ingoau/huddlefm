@@ -3133,6 +3133,7 @@ async function fakeProxy(
   const { port } = server.address() as { port: number };
   return {
     url: `http://127.0.0.1:${port}`,
+    checkAudioLink: assertPublicUrl,
     requested,
     close: () =>
       new Promise<void>((resolve) => {
@@ -3184,7 +3185,15 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
       const track = await catalog.resolveUrl(url);
       const file = await catalog.prepare(track, directory, "one");
       track.title = "Changed";
+      const check = proxy.checkAudioLink;
+      proxy.checkAudioLink = async () => {
+        throw new Error("unexpected DNS lookup");
+      };
       const repeat = await catalog.resolveUrl(url);
+      await expect(catalog.resolveUrl(url + "?other")).rejects.toThrow(
+        "unexpected DNS lookup",
+      );
+      proxy.checkAudioLink = check;
       expect(repeat.title).not.toBe("Changed");
       const second = await catalog.prepare(repeat, directory, "two");
       expect(await readFile(second)).toEqual(await readFile(file));
@@ -3237,6 +3246,99 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
       expect(Reflect.get(catalog, "activePreparations")).toBe(0);
     } finally {
       await catalog.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
+  "probing a direct MP3 during transfer keeps tags, duration and seekable source bytes",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-mp3-"));
+    const original = join(directory, "fixture.mp3");
+    const source = Bun.spawnSync([
+      "ffmpeg",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=3.275",
+      "-metadata",
+      "title=Embedded title",
+      "-metadata",
+      "artist=An artist",
+      "-c:a",
+      "libmp3lame",
+      original,
+    ]);
+    expect(source.exitCode).toBe(0);
+    const body = await readFile(original);
+    const proxy = await fakeProxy(() => ({
+      status: 200,
+      body,
+      headers: {
+        "content-type": "audio/mpeg",
+        "content-length": String(body.length),
+      },
+    }));
+    const catalog = testCatalog();
+    const url = "http://93.184.216.34/song.mp3";
+    Reflect.set(catalog, "proxy", proxy);
+    Reflect.set(catalog, "warmingDirectory", join(directory, "warming"));
+    try {
+      const metadata = await probeEmbeddedMetadata(original);
+      const track = await catalog.resolveUrl(url);
+      expect(track.title).toBe("Embedded title");
+      expect(track.artist).toBe("An artist");
+      expect(track.duration).toBe(metadata.duration);
+      const staged = Reflect.get(catalog, "directFiles").get(url);
+      expect(await readFile(staged.path)).toEqual(body);
+      expect(proxy.requested).toEqual([url]);
+    } finally {
+      await catalog.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(!Bun.which("ffprobe"))(
+  "cancelling during a direct transfer stops both the inspector and file writer",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "huddlefm-direct-cancel-"));
+    const sent = Promise.withResolvers<void>();
+    const server = createServer((_request, response) => {
+      response.writeHead(200, {
+        "content-type": "audio/mpeg",
+        "content-length": "1000000",
+      });
+      response.write(Buffer.alloc(32_768), () => sent.resolve());
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as { port: number };
+    const catalog = testCatalog();
+    Reflect.set(catalog, "warmingDirectory", directory);
+    Reflect.set(catalog, "proxy", {
+      url: `http://127.0.0.1:${port}`,
+      checkAudioLink: assertPublicUrl,
+    });
+    const cancel = new AbortController();
+    try {
+      const resolving = catalog.resolveUrl(
+        "http://93.184.216.34/song.mp3",
+        false,
+        cancel.signal,
+      );
+      await sent.promise;
+      await Bun.sleep(30);
+      cancel.abort();
+      await expect(resolving).rejects.toThrow("Track preparation cancelled");
+      expect(Reflect.get(catalog, "activePreparations")).toBe(0);
+      expect(await readdir(directory)).toEqual([]);
+    } finally {
+      cancel.abort();
+      server.closeAllConnections();
+      server.close();
       await rm(directory, { recursive: true, force: true });
     }
   },

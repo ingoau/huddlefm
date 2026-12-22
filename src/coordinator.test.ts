@@ -292,6 +292,50 @@ function setup(
   };
 }
 
+test("posting during a join creates one player and no session until start", async () => {
+  const { coordinator, posted, created, deleted, sessionChanges } = setup();
+  coordinator.autoJoined = true;
+  coordinator.postInitialPlayer();
+  await coordinator.postInitialPlayer();
+  expect(created).toHaveLength(0);
+  expect(sessionChanges).toHaveLength(0);
+  expect(JSON.stringify(posted[0])).toContain("auto_joined_");
+  await coordinator.start();
+  expect(created).toHaveLength(1);
+  expect(posted).toHaveLength(1);
+  await coordinator.discardInitialPlayer();
+  expect(deleted).toHaveLength(0);
+  await coordinator.endFromSlack();
+});
+
+test("a failed join removes even a player that arrives after the failure", async () => {
+  const { coordinator, created, deleted } = setup();
+  const late = Promise.withResolvers<string>();
+  Reflect.get(coordinator, "slack").post = () => late.promise;
+  coordinator.postInitialPlayer();
+  const discard = coordinator.discardInitialPlayer();
+  expect(deleted).toHaveLength(0);
+  late.resolve("late");
+  await discard;
+  expect(deleted).toEqual([["channel", "late"]]);
+  expect(created).toHaveLength(0);
+});
+
+test("an early Slack failure reaches startup without posting a second player", async () => {
+  const { coordinator, deleted } = setup();
+  let attempts = 0;
+  Reflect.get(coordinator, "slack").post = async () => {
+    attempts++;
+    throw new Error("post failed");
+  };
+  coordinator.postInitialPlayer();
+  await Bun.sleep(0);
+  await expect(coordinator.start()).rejects.toThrow("post failed");
+  await coordinator.discardInitialPlayer();
+  expect(attempts).toBe(1);
+  expect(deleted).toHaveLength(0);
+});
+
 test("announces session lifecycle changes without waiting", async () => {
   const result = setup();
   await result.coordinator.start();

@@ -558,9 +558,14 @@ type Runtime = {
   hostLost?: boolean;
   /** Its coordinator is still starting or resuming. */
   starting?: boolean;
+  joiningPlayer?: Coordinator;
   joinGate?: Gate;
   leaveGate?: Gate;
 };
+
+// The idle player's buttons all carry the session ID. Slack can deliver
+// a click as soon as the post lands, before the audio connection is ready.
+const startingPlayers = new Map<string, Promise<boolean>>();
 
 function coordinatorFor(interaction: Interaction) {
   return [...runtimes.values()].find((runtime) =>
@@ -1401,6 +1406,8 @@ async function joinHuddle(
   const startedAt = Date.now();
   let runtime: Runtime | undefined;
   let waitingMedia: NativeMediaSession | undefined;
+  let earlyPlayer: Coordinator | undefined;
+  const playerReady = Promise.withResolvers<boolean>();
   let companionChannelId: string | undefined;
   let preparedParticipantIds = [inviterUserId];
   // What Play something will start with is picked and downloaded while the
@@ -1592,8 +1599,72 @@ async function joinHuddle(
         },
         "Media runtime created",
       );
+    }
+    const bootstrap = runtime.bootstrap;
+    const createCoordinator = () =>
+      new Coordinator(
+        joined,
+        inviterUserId,
+        botUserId,
+        slackApp,
+        store,
+        catalog,
+        lyrics,
+        audit,
+        config,
+        bootstrap.bridgeToken,
+        (message) => void runtime?.media.send(message),
+        async () => {
+          // Media that is gone has nothing to say on its way out.
+          if (!runtime!.media.connected) return discardRuntime(runtime!);
+          const gate = (runtime!.leaveGate = Promise.withResolvers<void>());
+          const timer = setTimeout(gate.resolve, 5_000);
+          try {
+            await gate.promise;
+          } finally {
+            clearTimeout(timer);
+            runtime!.leaveGate = undefined;
+          }
+          await discardRuntime(runtime!);
+        },
+        restored,
+        scrobbling,
+        scheduleCanvasUpdate,
+        (sessionId, participantIds) => {
+          scheduleEndCleanup(sessionId);
+          if (joined.companionChannelId)
+            companions.endSession(
+              sessionId,
+              joined.companionChannelId,
+              participantIds,
+            );
+        },
+        (sessionId, postedChannelId, messageTs) => {
+          if (joined.companionChannelId === postedChannelId)
+            companions.recordMessage(sessionId, postedChannelId, messageTs);
+        },
+        recommendations,
+        workspaceAdmins,
+        channelManagers,
+        () =>
+          [...runtimes.values()].filter((other) => other.coordinator?.videoMode)
+            .length,
+        jellyfin,
+        wrappedCleanup,
+      );
+    if (!reattached) {
       try {
+        // Only post after channel checks and Chime admission. Keep the
+        // coordinator out of the active session list until media is ready.
+        if (!restored && !companionChannelId && !mediaHost) {
+          earlyPlayer = createCoordinator();
+          earlyPlayer.autoJoined = autoJoined;
+          runtime.joiningPlayer = earlyPlayer;
+          startingPlayers.set(earlyPlayer.id, playerReady.promise);
+        }
         await joinMedia(runtime);
+        if (earlyPlayer && shuttingDown)
+          throw new Error("HuddleFM is shutting down");
         log.info(
           {
             event: "media_joined",
@@ -1605,59 +1676,12 @@ async function joinHuddle(
       } catch (error) {
         await discardRuntime(runtime);
         throw error;
+      } finally {
+        runtime.joiningPlayer = undefined;
       }
     }
-    const bootstrap = runtime.bootstrap;
-    const coordinator = (runtime.coordinator = new Coordinator(
-      joined,
-      inviterUserId,
-      botUserId,
-      slackApp,
-      store,
-      catalog,
-      lyrics,
-      audit,
-      config,
-      bootstrap.bridgeToken,
-      (message) => void runtime?.media.send(message),
-      async () => {
-        // Media that is gone has nothing to say on its way out.
-        if (!runtime!.media.connected) return discardRuntime(runtime!);
-        const gate = (runtime!.leaveGate = Promise.withResolvers<void>());
-        const timer = setTimeout(gate.resolve, 5_000);
-        try {
-          await gate.promise;
-        } finally {
-          clearTimeout(timer);
-          runtime!.leaveGate = undefined;
-        }
-        await discardRuntime(runtime!);
-      },
-      restored,
-      scrobbling,
-      scheduleCanvasUpdate,
-      (sessionId, participantIds) => {
-        scheduleEndCleanup(sessionId);
-        if (joined.companionChannelId)
-          companions.endSession(
-            sessionId,
-            joined.companionChannelId,
-            participantIds,
-          );
-      },
-      (sessionId, postedChannelId, messageTs) => {
-        if (joined.companionChannelId === postedChannelId)
-          companions.recordMessage(sessionId, postedChannelId, messageTs);
-      },
-      recommendations,
-      workspaceAdmins,
-      channelManagers,
-      () =>
-        [...runtimes.values()].filter((other) => other.coordinator?.videoMode)
-          .length,
-      jellyfin,
-      wrappedCleanup,
-    ));
+    const coordinator = (runtime.coordinator =
+      earlyPlayer ?? createCoordinator());
     inFlightJoins.delete(inFlight);
     if (opening) coordinator.holdOpening(opening);
     coordinator.autoJoined = autoJoined;
@@ -1749,8 +1773,11 @@ async function joinHuddle(
     // this by the block itself.
     const blocked = store.channelBlock(channelId);
     if (blocked) await coordinator.channelBlocked(blocked.blockedBy);
+    playerReady.resolve(!blocked);
     return { sessionId: coordinator.id, huddleId: joined.huddleId };
   } catch (err) {
+    if (earlyPlayer)
+      background("remove_failed_player", earlyPlayer.discardInitialPlayer());
     opening?.abort();
     if (companionChannelId)
       companions.abortSetup(companionChannelId, preparedParticipantIds);
@@ -1790,6 +1817,8 @@ async function joinHuddle(
     });
     throw err;
   } finally {
+    playerReady.resolve(false);
+    if (earlyPlayer) startingPlayers.delete(earlyPlayer.id);
     joiningChannels.delete(channelId);
     if (callId) joiningCalls.delete(callId);
     inFlightJoins.delete(inFlight);
@@ -2930,6 +2959,11 @@ function handleMediaMessage(runtime: Runtime, message: MediaMessage) {
     return;
   }
   const ownSession = message.sessionId === runtime.bootstrap.sessionId;
+  if (message.type === "join_accepted") {
+    if (ownSession && runtime.joinGate && !shuttingDown)
+      runtime.joiningPlayer?.postInitialPlayer();
+    return;
+  }
   // Client mods' messages say nothing about the media connection.
   if (message.type === "data_message") {
     if (ownSession) runtime.coordinator?.dataMessage(message.details);
@@ -3007,6 +3041,20 @@ slackApp.onSuggestion = (interaction) =>
   coordinatorFor(interaction)?.suggestions(interaction) ?? Promise.resolve([]);
 slackApp.onAction = async (interaction) => {
   await started.promise;
+  const ready = startingPlayers.get(interaction.value);
+  if (ready) {
+    // Modal trigger IDs expire in three seconds. Don't replay a click
+    // after a stalled connection, or dispatch it against a failed join.
+    const joined = await Promise.race([ready, Bun.sleep(1_500)]);
+    if (joined === undefined)
+      return slackApp.ephemeral(
+        interaction.channelId,
+        interaction.userId,
+        "I'm still joining the huddle. Try again in a moment.",
+        interaction.threadTs,
+      );
+    if (!joined) return;
+  }
   if (
     interaction.actionId === WRAPPED_ACTION_ID ||
     interaction.actionId === WRAPPED_OPEN_URL_ACTION_ID
@@ -3514,7 +3562,13 @@ async function shutdownSteps() {
   await Promise.allSettled(
     [...runtimes.values()].map(async (runtime) => {
       const coordinator = runtime.coordinator;
-      if (!coordinator) return runtime.media.close();
+      if (!coordinator) {
+        await Promise.all([
+          runtime.joiningPlayer?.discardInitialPlayer(),
+          runtime.media.close(),
+        ]);
+        return;
+      }
       // On a media host the music plays on, and this app attaches to it
       // again once it is back.
       // Media whose host went is restored by rejoining instead.
