@@ -166,6 +166,7 @@ import {
   videoAutoplaySelected,
   withoutUserForm,
   yourDataView,
+  type ActiveSessionView,
   type FormState,
   type SettingsTab,
 } from "./settings-view.ts";
@@ -4170,6 +4171,23 @@ export class Coordinator {
 
   isActive() {
     return !this.inactive();
+  }
+
+  /** The session as the Active sessions dialog lists it. */
+  activeView(): ActiveSessionView {
+    return {
+      sessionId: this.id,
+      channelId: this.roomId,
+      ...(this.hostId ? { hostId: this.hostId } : {}),
+      communism: this.communism,
+      people: this.listenerCount(),
+      startedAt: this.createdAt,
+      ...(this.current
+        ? {
+            track: { title: this.current.title, artist: this.current.artist },
+          }
+        : {}),
+    };
   }
 
   hostUserId() {
@@ -9670,6 +9688,18 @@ export class Coordinator {
    */
   channelBlocked(userId: string) {
     return this.enqueue(() => this.endForChannelBlock(userId));
+  }
+
+  /**
+   * Ends the session for someone allowed to by their role in its channel,
+   * from outside it; whether it was still running.
+   */
+  endFromChannel(userId: string, reason: string) {
+    return this.enqueue(async () => {
+      if (this.state === "ended") return false;
+      await this.end(userId, reason, { authorized: true });
+      return true;
+    });
   }
 
   private async endForChannelBlock(userId: string) {

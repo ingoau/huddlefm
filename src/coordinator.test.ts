@@ -3008,6 +3008,37 @@ test("turning HuddleFM off in the channel ends the session for good", async () =
   expect(JSON.stringify(blocks)).not.toContain("restore_session");
 });
 
+test("a session ended from its channel's settings can still be restored", async () => {
+  const result = channelManagerSetup(
+    ["guest"],
+    new Set(),
+    "end",
+    workspaceAdmins("end", []),
+    new Store(":memory:"),
+  );
+  await result.coordinator.start();
+  expect(result.coordinator.activeView()).toMatchObject({
+    sessionId: result.coordinator.id,
+    channelId: "channel",
+    hostId: "host",
+    communism: false,
+  });
+  // Whoever asks was checked before, so they needn't be in the huddle.
+  const end = () =>
+    result.coordinator.endFromChannel("outsider", "ended by a channel manager");
+  expect(await end()).toBe(true);
+  expect(result.coordinator.isActive()).toBe(false);
+  const [, , text, blocks] = result.posted.at(-1) as [
+    string,
+    string,
+    string,
+    unknown[],
+  ];
+  expect(text).toBe("Session ended: ended by a channel manager");
+  expect(JSON.stringify(blocks)).toContain("restore_session");
+  expect(await end()).toBe(false);
+});
+
 test("workspace admins granted ending may turn HuddleFM off in the channel", async () => {
   const store = new Store(":memory:");
   const lookups: string[] = [];

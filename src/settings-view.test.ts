@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  channelSessionsView,
   compactForm,
   defaultUserSettings,
   dialogMetadata,
@@ -53,7 +54,7 @@ function options(
 }
 
 type View = ReturnType<typeof settingsView>;
-const block = (view: View, id: string) =>
+const block = (view: { blocks: unknown[] }, id: string) =>
   view.blocks.find(
     (item) => (item as { block_id?: string }).block_id === id,
   ) as Record<string, any> | undefined;
@@ -387,6 +388,46 @@ test("the Channels tab is only on Settings opened from a DM", () => {
   });
   expect(block(blocked, "channel_auto_join")!.text.text).toContain("Paused");
   expect(parseSettingsMetadata(blocked.private_metadata).channelId).toBe("C1");
+});
+
+test("Active sessions says what each session is doing, within Slack's limit", () => {
+  const session = {
+    sessionId: "s",
+    channelId: "C1",
+    communism: false,
+    people: 1,
+    startedAt: Date.UTC(2026, 9, 1),
+  };
+  const view = channelSessionsView({
+    sessionId: "personal",
+    sessions: [
+      { ...session, hostId: "U1", track: { title: "A <b>", artist: "B" } },
+      { ...session, sessionId: "t", communism: true, people: 3 },
+    ],
+  });
+  const playing = block(view, "channel_session_s")!;
+  expect(playing.text.text).toContain("*<#C1>*\nA &lt;b&gt; — B\nHost: <@U1>");
+  expect(playing.text.text).toContain("1 person ·");
+  expect(playing.accessory).toMatchObject({
+    action_id: "end_channel_session",
+    value: "s",
+    style: "danger",
+  });
+  const idle = block(view, "channel_session_t")!;
+  expect(idle.text.text).toContain(
+    "Nothing playing\nCommunism mode · 3 people",
+  );
+
+  const many = channelSessionsView({
+    sessionId: "personal",
+    notice: "Ended.",
+    sessions: Array.from({ length: 150 }, (_, index) => ({
+      ...session,
+      sessionId: `s${index}`,
+    })),
+  });
+  expect(many.blocks.length).toBeLessThanOrEqual(100);
+  expect(JSON.stringify(block(many, "sessions_more"))).toContain("60 more");
 });
 
 test("volume is typed as a percent, keeping a volume between steps", () => {

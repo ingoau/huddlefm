@@ -10,6 +10,7 @@ import {
   songCount,
   staticSelect,
   toggle,
+  truncate,
   when,
 } from "./coordinator-ui.ts";
 import {
@@ -380,6 +381,19 @@ export type ChannelsView = {
   saves: ChannelSaveView[];
 };
 
+/** A running session, as Active sessions lists it. */
+export type ActiveSessionView = {
+  sessionId: string;
+  // The channel its huddle is in.
+  channelId: string;
+  hostId?: string;
+  communism: boolean;
+  // The people in the huddle, leaving out the bot.
+  people: number;
+  startedAt: number;
+  track?: { title: string; artist: string };
+};
+
 /** The tabs the viewer has something on, in order. */
 export function visibleSettingsTabs(
   options: Pick<SettingsViewOptions, "access" | "channel" | "channels">,
@@ -409,10 +423,10 @@ function activeTab(tabs: SettingsTab[], requested?: SettingsTab) {
 }
 
 // A Slack date, which each viewer sees in their own time zone.
-function slackDate(at: number) {
+function slackDate(at: number, format = "{date_short_pretty}") {
   const seconds = Math.floor(at / 1000);
   const fallback = new Date(at).toISOString().slice(0, 10);
-  return `<!date^${seconds}^{date_short_pretty}|${fallback}>`;
+  return `<!date^${seconds}^${format}|${fallback}>`;
 }
 
 export function settingsView(options: SettingsViewOptions) {
@@ -972,6 +986,12 @@ function channelBlocks(options: SettingsViewOptions) {
 /** The action of the Channels tab's channel picker. */
 export const pickChannelAction = "pick_settings_channel";
 
+/** The Channels tab's button that opens Active sessions. */
+export const openChannelSessionsAction = "open_channel_sessions";
+
+/** The button that ends one of the sessions Active sessions lists. */
+export const endChannelSessionAction = "end_channel_session";
+
 // The Channels tab of Settings opened from a DM: a channel the user picks,
 // and what they may change there. Changes apply at once, as the in-session
 // Channel tab's do; Save only saves the You tab.
@@ -997,9 +1017,20 @@ function channelsBlocks(channels: ChannelsView) {
       },
     },
   };
-  if (!channelId) return [picker];
+  // First, as it covers every channel rather than the one picked.
+  const sessions = {
+    type: "section",
+    block_id: "channel_sessions",
+    text: {
+      type: "mrkdwn",
+      text: "See and end the sessions running in channels you manage.",
+    },
+    accessory: button(openChannelSessionsAction, plain("Active sessions")),
+  };
+  if (!channelId) return [sessions, picker];
   if (!channels.manage && !channels.block)
     return [
+      sessions,
       picker,
       context(
         "settings_channel_denied",
@@ -1010,6 +1041,7 @@ function channelsBlocks(channels: ChannelsView) {
   const where = `<#${channelId}>`;
   const defaults = channels.defaults;
   return [
+    sessions,
     picker,
     ...when(
       channels.block,
@@ -1046,6 +1078,76 @@ function channelsBlocks(channels: ChannelsView) {
     ),
     ...channelSaveBlocks(channels.saves, where),
   ];
+}
+
+// Active sessions lists this many, at most, so the modal stays within Slack's
+// block limit.
+const channelSessionLimit = 90;
+
+/**
+ * The sessions running in channels the user manages, each with a way to end
+ * it, or a loading message until they are known.
+ */
+export function channelSessionsView(options: {
+  sessionId: string;
+  // The metadata of Settings under this dialog.
+  settings?: unknown;
+  notice?: string;
+  sessions?: ActiveSessionView[];
+}) {
+  const { sessions } = options;
+  const shown = sessions?.slice(0, channelSessionLimit) ?? [];
+  const hidden = (sessions?.length ?? 0) - shown.length;
+  return {
+    type: "modal",
+    callback_id: "channel_sessions",
+    private_metadata: dialogMetadata(options.sessionId, options.settings),
+    title: plain("Active sessions"),
+    close: plain("Done"),
+    blocks: [
+      ...when(options.notice, context("sessions_notice", options.notice ?? "")),
+      ...when(!sessions, section("Loading…")),
+      ...when(
+        sessions && !shown.length,
+        section("No sessions are running in channels you manage."),
+      ),
+      ...shown.map((session) => ({
+        type: "section",
+        block_id: `channel_session_${session.sessionId}`,
+        text: {
+          type: "mrkdwn",
+          text: [
+            `*<#${session.channelId}>*`,
+            session.track
+              ? `${escape(truncate(session.track.title, 200))} — ${escape(truncate(session.track.artist, 200))}`
+              : "Nothing playing",
+            [
+              session.communism
+                ? "Communism mode"
+                : session.hostId
+                  ? `Host: <@${session.hostId}>`
+                  : "No host",
+              `${session.people} ${session.people === 1 ? "person" : "people"}`,
+              `started ${slackDate(session.startedAt, "{date_short_pretty} at {time}")}`,
+            ].join(" · "),
+          ].join("\n"),
+        },
+        accessory: button(endChannelSessionAction, plain("End session"), {
+          style: "danger",
+          value: session.sessionId,
+          confirm: confirm(
+            "End session?",
+            `This stops playback and ends the session in <#${session.channelId}>. People there can start another unless you turn HuddleFM off in the channel.`,
+            "End",
+          ),
+        }),
+      })),
+      ...when(
+        hidden > 0,
+        context("sessions_more", `And ${hidden} more, not shown here.`),
+      ),
+    ],
+  };
 }
 
 // Whether the form ticks each scrobbling service it offered, or undefined

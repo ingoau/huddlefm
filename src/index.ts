@@ -414,8 +414,19 @@ const userSettings = new UserSettings({
           ),
       );
     },
+    active: () =>
+      [...runtimes.values()].flatMap((runtime) =>
+        runtime.coordinator?.isActive() && !runtime.starting
+          ? [runtime.coordinator.activeView()]
+          : [],
+      ),
+    end: async (sessionId, userId, reason) =>
+      (await activeCoordinators()
+        .find((coordinator) => coordinator.id === sessionId)
+        ?.endFromChannel(userId, reason)) ?? false,
   },
   channelAccess,
+  isPublicChannel: (channelId) => slackHuddle.isPublicChannel(channelId),
 });
 const runtimes = new Map<string, Runtime>();
 const joiningChannels = new Set<string>();
