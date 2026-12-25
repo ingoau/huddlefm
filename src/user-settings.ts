@@ -138,8 +138,7 @@ export async function deleteUserData(
     const save = (kind === "own_save" ? data.saves : data.channelSaves).find(
       (save) => save.id === saveId,
     );
-    if (!save)
-      return { count: 0, notice: "That saved session is no longer there." };
+    if (!save) return { count: 0, notice: "That save is unavailable." };
     store.deleteSessionSave(save.id);
     return { count: 1, notice: `Deleted “${escape(save.name)}”.` };
   }
@@ -154,8 +153,7 @@ export async function deleteUserData(
     await Promise.all([forgetJellyfin, forgetWrapped]);
     return {
       count: 0,
-      notice:
-        "Deleted everything kept about you, apart from sessions you saved to channels.",
+      notice: "Deleted your data except sessions you saved to channels.",
     };
   }
   const count =
@@ -206,7 +204,7 @@ export function lastFmLoginView(
     close: plain("Cancel"),
     blocks: [
       section(
-        "Authorize HuddleFM in Last.fm, return here, then press Continue.",
+        "Approve HuddleFM on Last.fm, then come back and press Continue.",
       ),
       actions("lastfm_login_actions", [
         button("open_lastfm_authorization", plain("Authorize Last.fm"), {
@@ -602,8 +600,8 @@ export class UserSettings {
       {
         notice:
           role === "manage"
-            ? `Only <#${channelId}>’s channel managers can change that.`
-            : `Only <#${channelId}>’s channel managers and workspace admins can end sessions or turn HuddleFM on or off there.`,
+            ? `Only channel managers for <#${channelId}> can change that.`
+            : `Only channel managers for <#${channelId}> and workspace admins can end sessions or turn HuddleFM on or off there.`,
       },
       unmoved,
     );
@@ -629,7 +627,7 @@ export class UserSettings {
       {
         notice: on
           ? `HuddleFM is off in <#${channelId}>.`
-          : `HuddleFM is on in <#${channelId}> again.`,
+          : `HuddleFM is back on in <#${channelId}>.`,
       },
       unmoved,
     );
@@ -660,7 +658,7 @@ export class UserSettings {
         // over.
         notice: ended
           ? `Ended the session in <#${channelId}>.`
-          : "That session isn’t running right now. If it’s reconnecting, open Settings again in a moment to end it.",
+          : "That session isn’t running. If it’s reconnecting, reopen Settings shortly to end it.",
       },
       unmoved,
     );
@@ -694,7 +692,7 @@ export class UserSettings {
       source: "personal_settings",
     });
     await this.redraw(interaction, interaction.viewId, {
-      notice: `Cleared. New sessions in <#${channelId}> will start with the usual settings.`,
+      notice: `Restored the default settings for new sessions in <#${channelId}>.`,
     });
   }
 
@@ -719,7 +717,7 @@ export class UserSettings {
     await this.redraw(interaction, interaction.viewId, {
       notice: save
         ? `Deleted “${escape(save.name)}”.`
-        : "That saved session is no longer there.",
+        : "That save is unavailable.",
     });
   }
 
@@ -731,8 +729,8 @@ export class UserSettings {
     if (!channelAccess || !/^[CG][A-Z0-9]+$/.test(channelId)) return;
     const roles = await channelAccess.roles(channelId, interaction.userId);
     const text = !roles.block
-      ? `Only <#${channelId}>’s channel managers and workspace admins can turn HuddleFM back on there.`
-      : `HuddleFM is on in <#${channelId}> again. Invite me to the huddle, or mention me in its thread.`;
+      ? `Only channel managers for <#${channelId}> and workspace admins can turn HuddleFM back on.`
+      : `HuddleFM is back on in <#${channelId}>. Invite me or mention me in the huddle thread.`;
     if (roles.block && store.channelBlock(channelId)) {
       store.setChannelBlock(channelId, undefined);
       audit.record("channel_block.disabled", interaction.userId, {
@@ -762,10 +760,10 @@ export class UserSettings {
       ? await channelAccess.roles(block.channelId, interaction.userId)
       : undefined;
     const text = !block
-      ? "HuddleFM isn’t blocked from that huddle anymore. Invite me to the huddle, or mention me in its thread."
+      ? "That huddle is already unblocked. Invite me or mention me in the huddle thread."
       : !roles?.block
-        ? `Only <#${block.channelId}>’s channel managers and workspace admins can remove the block.`
-        : "The block is removed. Invite me to the huddle, or mention me in its thread.";
+        ? `Only channel managers for <#${block.channelId}> and workspace admins can remove the block.`
+        : "Block removed. Invite me or mention me in the huddle thread.";
     if (block && roles?.block) {
       store.setHuddleBlock(callId, undefined);
       audit.record("huddle_block.removed", interaction.userId, {

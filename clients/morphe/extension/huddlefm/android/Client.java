@@ -408,7 +408,7 @@ final class Client {
               ? result(false, "ended", "The session ended.")
               : ended
                   ? result(true, null, null)
-                  : result(false, "unconfirmed", "HuddleFM left before it said the session had ended."));
+                  : result(false, "unconfirmed", "HuddleFM left before confirming the session ended."));
   }
 
   private void receiveChunk(String attendeeId, String userId, JSONObject payload) {

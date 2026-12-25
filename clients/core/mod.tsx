@@ -576,7 +576,7 @@ export class HuddleFMMod {
       this.host.log(
         channel
           ? "Can't start HuddleFM: none is chosen"
-          : "Can't start HuddleFM: couldn't find the huddle you're in",
+          : "Couldn’t find your huddle.",
       );
       return false;
     }

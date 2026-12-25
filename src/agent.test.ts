@@ -219,7 +219,7 @@ test("runAgentCommand turns away who can't use the player, and stops a user afte
       expect((await ask("U1")).text).not.toContain("asked me a lot");
     const limited = await ask("U1");
     expect(limited.ok).toBe(false);
-    expect(limited.text).toContain("You've asked me a lot just now.");
+    expect(limited.text).toContain("You’ve hit your request limit.");
     expect((await ask("U2")).text).not.toContain("asked me a lot");
   } finally {
     resetAgentRateLimits();
