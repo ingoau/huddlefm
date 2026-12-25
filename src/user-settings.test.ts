@@ -532,7 +532,27 @@ test("Active sessions lists and ends sessions in channels the user manages", asy
 
   await settings.action(end);
   expect(ended).toHaveLength(1);
-  expect(JSON.stringify(calls.at(-1)?.view)).toContain("already ended");
+  expect(JSON.stringify(calls.at(-1)?.view)).toContain("isn’t running");
+});
+
+test("a session that ends while the user's roles are looked up isn't claimed", async () => {
+  const active = [running("s1", "C1")];
+  const { settings, calls, ended } = setup({
+    roles: () => {
+      active.length = 0;
+      return { manage: true, block: true };
+    },
+    active,
+  });
+  await settings.action(
+    interaction("end_channel_session", {
+      value: "s1",
+      metadata: channelsMetadata(),
+      viewId: "dialog",
+    }),
+  );
+  expect(ended).toEqual([]);
+  expect(JSON.stringify(calls.at(-1)?.view)).toContain("isn’t running");
 });
 
 test("a session in a channel the user can't manage is not ended", async () => {

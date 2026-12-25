@@ -632,31 +632,44 @@ export class UserSettings {
   // opens first and is filled in after.
   private async openChannelSessions(interaction: Interaction) {
     if (!interaction.triggerId) return;
-    const { slack } = this.services;
-    const dialog = {
-      sessionId: personalSettingsId,
-      settings: this.metadata(interaction),
-    };
-    const opened = await slack.pushModal(
+    const opened = await this.services.slack.pushModal(
       interaction.triggerId,
-      channelSessionsView(dialog),
+      channelSessionsView({ sessionId: personalSettingsId }),
     );
-    if (!opened?.id) return;
-    const sessions = await this.channelSessions(interaction.userId);
-    await slack.updateModal(
-      opened.id,
-      undefined,
-      channelSessionsView({ ...dialog, sessions }),
-    );
+    if (opened?.id) await this.showChannelSessions(interaction, opened.id);
+  }
+
+  // The dialog may well be closed by the time there is something to show.
+  private async showChannelSessions(
+    { userId }: Interaction,
+    viewId: string,
+    notice?: string,
+  ) {
+    const { slack, log } = this.services;
+    const view = channelSessionsView({
+      sessionId: personalSettingsId,
+      ...(notice ? { notice } : {}),
+      sessions: await this.channelSessions(userId),
+    });
+    await slack
+      .updateModal(viewId, undefined, view)
+      .catch((error) =>
+        log.warn(
+          { event: "channel_sessions_update_failed", userId, err: error },
+          "Could not update Active sessions",
+        ),
+      );
   }
 
   private async endChannelSession(interaction: Interaction) {
-    const { sessions, channelAccess, slack } = this.services;
+    const { sessions, channelAccess } = this.services;
     const { userId, viewId } = interaction;
     const session = sessions
       ?.active?.()
       .find((session) => session.sessionId === interaction.value);
-    let notice = "That session has already ended.";
+    // One that lost its connection comes back, so it can't be said to be over.
+    let notice =
+      "That session isn’t running right now. If it’s reconnecting, try again in a moment.";
     if (session && channelAccess) {
       const where = `<#${session.channelId}>`;
       const roles = await channelAccess.roles(session.channelId, userId);
@@ -671,17 +684,7 @@ export class UserSettings {
       )
         notice = `Ended the session in ${where}.`;
     }
-    if (!viewId) return;
-    await slack.updateModal(
-      viewId,
-      interaction.viewHash,
-      channelSessionsView({
-        sessionId: personalSettingsId,
-        settings: this.metadata(interaction),
-        notice,
-        sessions: await this.channelSessions(userId),
-      }),
-    );
+    if (viewId) await this.showChannelSessions(interaction, viewId, notice);
   }
 
   private async setChannelAutoJoin(interaction: Interaction, on: boolean) {

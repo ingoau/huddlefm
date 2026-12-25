@@ -426,7 +426,12 @@ const userSettings = new UserSettings({
         ?.endFromChannel(userId, reason)) ?? false,
   },
   channelAccess,
-  isPublicChannel: (channelId) => slackHuddle.isPublicChannel(channelId),
+  // One Slack is too slow to describe counts as private.
+  isPublicChannel: (channelId) =>
+    Promise.race([
+      slackHuddle.isPublicChannel(channelId),
+      Bun.sleep(5_000).then(() => false),
+    ]),
 });
 const runtimes = new Map<string, Runtime>();
 const joiningChannels = new Set<string>();

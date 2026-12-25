@@ -1090,8 +1090,6 @@ const channelSessionLimit = 90;
  */
 export function channelSessionsView(options: {
   sessionId: string;
-  // The metadata of Settings under this dialog.
-  settings?: unknown;
   notice?: string;
   sessions?: ActiveSessionView[];
 }) {
@@ -1101,7 +1099,7 @@ export function channelSessionsView(options: {
   return {
     type: "modal",
     callback_id: "channel_sessions",
-    private_metadata: dialogMetadata(options.sessionId, options.settings),
+    private_metadata: JSON.stringify({ sessionId: options.sessionId }),
     title: plain("Active sessions"),
     close: plain("Done"),
     blocks: [
