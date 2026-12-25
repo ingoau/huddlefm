@@ -590,17 +590,23 @@ export class UserSettings {
   ) {
     const { channelId } = this.context(interaction);
     if (!channelId || !this.services.channelAccess) return undefined;
+    const unmoved = this.unmoved(interaction.viewId);
     const roles = await this.services.channelAccess.roles(
       channelId,
       interaction.userId,
     );
     if (roles[role]) return channelId;
-    await this.redraw(interaction, interaction.viewId, {
-      notice:
-        role === "manage"
-          ? `Only <#${channelId}>’s channel managers can change that.`
-          : `Only <#${channelId}>’s channel managers and workspace admins can end sessions or turn HuddleFM on or off there.`,
-    });
+    await this.redraw(
+      interaction,
+      interaction.viewId,
+      {
+        notice:
+          role === "manage"
+            ? `Only <#${channelId}>’s channel managers can change that.`
+            : `Only <#${channelId}>’s channel managers and workspace admins can end sessions or turn HuddleFM on or off there.`,
+      },
+      unmoved,
+    );
     return undefined;
   }
 

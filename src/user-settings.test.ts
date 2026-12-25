@@ -564,6 +564,29 @@ test("ending a session doesn't pull Settings back from where it moved to", async
     }
 });
 
+test("a refusal doesn't pull Settings back from a channel picked meanwhile", async () => {
+  let picked: Promise<void> | undefined;
+  const { settings, calls } = setup({
+    roles: (channelId) => {
+      // Picks C2 while C1's roles are looked up.
+      if (channelId === "C1")
+        picked ??= settings.action(
+          interaction("pick_settings_channel", {
+            value: "C2",
+            metadata: channelsMetadata("C1"),
+            viewId: "settings",
+          }),
+        );
+      return { manage: false, block: false };
+    },
+  });
+  await settings.action(endSession("s1"));
+  await picked;
+  const views = calls.filter((call) => call.method === "updateModal");
+  expect(views).toHaveLength(1);
+  expect(JSON.parse(views[0]!.view!.private_metadata!).channelId).toBe("C2");
+});
+
 test("Allow HuddleFM here turns a channel back on for whoever may", async () => {
   let allowed = false;
   const { store, settings, calls } = setup({
