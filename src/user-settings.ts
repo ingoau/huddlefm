@@ -22,14 +22,12 @@ import {
 } from "./settings-diff.ts";
 import type { SessionSettingsView } from "./settings-schema.ts";
 import {
-  channelSessionsView,
   checked,
   defaultUserSettings,
   dialogMetadata,
   endChannelSessionAction,
   listenBrainzTokenView,
   mergeForm,
-  openChannelSessionsAction,
   parseSettingsMetadata,
   pickChannelAction,
   selected,
@@ -288,8 +286,8 @@ export type SessionsHook = {
   addedForgotten?(userId: string): void;
   /** HuddleFM was turned off in a channel: its sessions end. */
   channelBlocked?(channelId: string, userId: string): Promise<void>;
-  /** The sessions running now, in every channel. */
-  active?(): ActiveSessionView[];
+  /** The session running now in a channel. */
+  active?(channelId: string): ActiveSessionView | undefined;
   /**
    * Ends a session for someone whose right to was checked; whether it was
    * still running.
@@ -299,9 +297,9 @@ export type SessionsHook = {
 
 export class UserSettings {
   private jellyfinUi?: JellyfinUi;
-  // The channel last picked on each Settings' Channels tab, so the redraw
-  // for a pick whose role lookup was slower can't replace a later one's.
-  private picks = new Map<string, string>();
+  // How many times each Settings has moved to another tab or channel, so a
+  // slower redraw for what it showed before can't pull it back.
+  private moves = new Map<string, number>();
 
   constructor(
     private services: {
@@ -317,8 +315,6 @@ export class UserSettings {
       sessions?: SessionsHook;
       /** What the user may change about the channels they pick. */
       channelAccess?: Pick<ChannelAccess, "roles">;
-      /** Whether anyone in the workspace could see a channel. */
-      isPublicChannel?(channelId: string): Promise<boolean>;
     },
   ) {
     const { slack, store, jellyfin, log, audit } = services;
@@ -369,7 +365,7 @@ export class UserSettings {
     if (this.jellyfinUi?.handles(interaction))
       return this.jellyfinUi.action(interaction);
     if (interaction.type === "view_closed") {
-      if (interaction.viewId) this.picks.delete(interaction.viewId);
+      if (interaction.viewId) this.moves.delete(interaction.viewId);
       return;
     }
     if (interaction.type === "view_submission") {
@@ -388,7 +384,6 @@ export class UserSettings {
       [allowChannelAction]: () => this.allowChannel(interaction),
       [allowHuddleAction]: () => this.allowHuddle(interaction),
       [pickChannelAction]: () => this.pickChannel(interaction),
-      [openChannelSessionsAction]: () => this.openChannelSessions(interaction),
       [endChannelSessionAction]: () => this.endChannelSession(interaction),
       block_channel: () => this.setChannelBlock(interaction, true),
       unblock_channel: () => this.setChannelBlock(interaction, false),
@@ -451,6 +446,9 @@ export class UserSettings {
       return { manage: false, block: false, saves: [] };
     const roles = await channelAccess.roles(channelId, userId);
     const blocked = roles.block ? store.channelBlock(channelId) : undefined;
+    const session = roles.block
+      ? this.services.sessions?.active?.(channelId)
+      : undefined;
     const autoJoin = roles.manage
       ? store.channelAutoJoin(channelId)
       : undefined;
@@ -462,6 +460,7 @@ export class UserSettings {
       channelId,
       ...roles,
       ...(blocked ? { blocked } : {}),
+      ...(session ? { session } : {}),
       ...(autoJoin ? { autoJoin } : {}),
       ...(defaults ? { defaults } : {}),
       // A manager may delete any of the channel's saves, as in a session.
@@ -548,25 +547,38 @@ export class UserSettings {
     );
   }
 
+  // Moves Settings to another tab or channel; whether it is still there.
+  private move(viewId: string) {
+    const moves = (this.moves.get(viewId) ?? 0) + 1;
+    this.moves.delete(viewId);
+    this.moves.set(viewId, moves);
+    // Settings closed without saying so leave theirs behind; the oldest go.
+    if (this.moves.size > 500)
+      this.moves.delete(this.moves.keys().next().value!);
+    return this.unmoved(viewId);
+  }
+
+  // Whether Settings is still where it is now, once something slow is done.
+  private unmoved(viewId = "") {
+    const moves = this.moves.get(viewId);
+    return () => this.moves.get(viewId) === moves;
+  }
+
   private async switchTab(interaction: Interaction, tab: SettingsTab) {
-    if (!personalTabs.includes(tab)) return;
-    await this.redraw(interaction, interaction.viewId, { tab });
+    const { viewId } = interaction;
+    if (!viewId || !personalTabs.includes(tab)) return;
+    await this.redraw(interaction, viewId, { tab }, this.move(viewId));
   }
 
   private async pickChannel(interaction: Interaction) {
     const channelId = interaction.value;
     const { viewId } = interaction;
     if (!viewId || !/^[CG][A-Z0-9]+$/.test(channelId)) return;
-    this.picks.delete(viewId);
-    this.picks.set(viewId, channelId);
-    // Settings closed without saying so leave theirs behind; the oldest go.
-    if (this.picks.size > 500)
-      this.picks.delete(this.picks.keys().next().value!);
     await this.redraw(
       interaction,
       viewId,
       { tab: "channels", channelId },
-      () => this.picks.get(viewId) === channelId,
+      this.move(viewId),
     );
   }
 
@@ -578,21 +590,29 @@ export class UserSettings {
   ) {
     const { channelId } = this.context(interaction);
     if (!channelId || !this.services.channelAccess) return undefined;
+    const unmoved = this.unmoved(interaction.viewId);
     const roles = await this.services.channelAccess.roles(
       channelId,
       interaction.userId,
     );
     if (roles[role]) return channelId;
-    await this.redraw(interaction, interaction.viewId, {
-      notice:
-        role === "manage"
-          ? `Only <#${channelId}>’s channel managers can change that.`
-          : `Only <#${channelId}>’s channel managers and workspace admins can turn HuddleFM on or off there.`,
-    });
+    await this.redraw(
+      interaction,
+      interaction.viewId,
+      {
+        notice:
+          role === "manage"
+            ? `Only <#${channelId}>’s channel managers can change that.`
+            : `Only <#${channelId}>’s channel managers and workspace admins can end sessions or turn HuddleFM on or off there.`,
+      },
+      unmoved,
+    );
     return undefined;
   }
 
   private async setChannelBlock(interaction: Interaction, on: boolean) {
+    // Turning it off ends the channel's session, which takes a while.
+    const unmoved = this.unmoved(interaction.viewId);
     const channelId = await this.pickedChannel(interaction, "block");
     if (!channelId) return;
     const { store, audit, sessions } = this.services;
@@ -603,88 +623,47 @@ export class UserSettings {
       { channelId, source: "personal_settings" },
     );
     if (on) await sessions?.channelBlocked?.(channelId, interaction.userId);
-    await this.redraw(interaction, interaction.viewId, {
-      notice: on
-        ? `HuddleFM is off in <#${channelId}>.`
-        : `HuddleFM is on in <#${channelId}> again.`,
-    });
-  }
-
-  // The sessions running in channels the user may turn HuddleFM off in,
-  // newest first. A workspace admin may do that everywhere, but isn't shown
-  // what goes on in private channels they don't manage.
-  private async channelSessions(userId: string) {
-    const { sessions, channelAccess, isPublicChannel } = this.services;
-    if (!channelAccess) return [];
-    const listed = await Promise.all(
-      (sessions?.active?.() ?? []).map(async (session) => {
-        const roles = await channelAccess.roles(session.channelId, userId);
-        return roles.manage ||
-          (roles.block && (await isPublicChannel?.(session.channelId)))
-          ? [session]
-          : [];
-      }),
+    await this.redraw(
+      interaction,
+      interaction.viewId,
+      {
+        notice: on
+          ? `HuddleFM is off in <#${channelId}>.`
+          : `HuddleFM is on in <#${channelId}> again.`,
+      },
+      unmoved,
     );
-    return listed.flat().sort((a, b) => b.startedAt - a.startedAt);
   }
 
-  // Looking up the user's roles can outlast the trigger ID, so the dialog
-  // opens first and is filled in after.
-  private async openChannelSessions(interaction: Interaction) {
-    if (!interaction.triggerId) return;
-    const opened = await this.services.slack.pushModal(
-      interaction.triggerId,
-      channelSessionsView({ sessionId: personalSettingsId }),
-    );
-    if (opened?.id) await this.showChannelSessions(interaction, opened.id);
-  }
-
-  // The dialog may well be closed by the time there is something to show.
-  private async showChannelSessions(
-    { userId }: Interaction,
-    viewId: string,
-    notice?: string,
-  ) {
-    const { slack, log } = this.services;
-    const view = channelSessionsView({
-      sessionId: personalSettingsId,
-      ...(notice ? { notice } : {}),
-      sessions: await this.channelSessions(userId),
-    });
-    await slack
-      .updateModal(viewId, undefined, view)
-      .catch((error) =>
-        log.warn(
-          { event: "channel_sessions_update_failed", userId, err: error },
-          "Could not update Active sessions",
-        ),
-      );
-  }
-
+  // Ends the session the Channels tab showed, and not one started since.
   private async endChannelSession(interaction: Interaction) {
+    const unmoved = this.unmoved(interaction.viewId);
+    const channelId = await this.pickedChannel(interaction, "block");
+    if (!channelId) return;
     const { sessions, channelAccess } = this.services;
-    const { userId, viewId } = interaction;
-    const session = sessions
-      ?.active?.()
-      .find((session) => session.sessionId === interaction.value);
-    // One that lost its connection comes back, so it can't be said to be over.
-    let notice =
-      "That session isn’t running right now. If it’s reconnecting, try again in a moment.";
-    if (session && channelAccess) {
-      const where = `<#${session.channelId}>`;
-      const roles = await channelAccess.roles(session.channelId, userId);
-      if (!roles.block)
-        notice = `Only ${where}’s channel managers and workspace admins can end its session from here.`;
-      else if (
-        await sessions?.end?.(
-          session.sessionId,
+    const { userId, viewId, value: sessionId } = interaction;
+    let ended = false;
+    if (sessions?.active?.(channelId)?.sessionId === sessionId) {
+      const manager = (await channelAccess?.roles(channelId, userId))?.manage;
+      ended =
+        (await sessions.end?.(
+          sessionId,
           userId,
-          `ended by a ${roles.manage ? "channel manager" : "workspace admin"}`,
-        )
-      )
-        notice = `Ended the session in ${where}.`;
+          `ended by a ${manager ? "channel manager" : "workspace admin"}`,
+        )) ?? false;
     }
-    if (viewId) await this.showChannelSessions(interaction, viewId, notice);
+    await this.redraw(
+      interaction,
+      viewId,
+      {
+        // One that lost its connection comes back, so it can't be said to be
+        // over.
+        notice: ended
+          ? `Ended the session in <#${channelId}>.`
+          : "That session isn’t running right now. If it’s reconnecting, open Settings again in a moment to end it.",
+      },
+      unmoved,
+    );
   }
 
   private async setChannelAutoJoin(interaction: Interaction, on: boolean) {

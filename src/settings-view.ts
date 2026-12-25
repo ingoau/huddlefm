@@ -376,16 +376,16 @@ export type ChannelsView = {
   block: boolean;
   // Who turned HuddleFM off in the channel, when it is off.
   blocked?: { blockedBy: string; blockedAt: number };
+  // The session running there, for whoever may turn HuddleFM off.
+  session?: ActiveSessionView;
   autoJoin?: { enabledBy: string; enabledAt: number };
   defaults?: { savedBy: string; savedAt: number };
   saves: ChannelSaveView[];
 };
 
-/** A running session, as Active sessions lists it. */
+/** A running session, as the Channels tab shows it. */
 export type ActiveSessionView = {
   sessionId: string;
-  // The channel its huddle is in.
-  channelId: string;
   hostId?: string;
   communism: boolean;
   // The people in the huddle, leaving out the bot.
@@ -986,11 +986,44 @@ function channelBlocks(options: SettingsViewOptions) {
 /** The action of the Channels tab's channel picker. */
 export const pickChannelAction = "pick_settings_channel";
 
-/** The Channels tab's button that opens Active sessions. */
-export const openChannelSessionsAction = "open_channel_sessions";
-
-/** The button that ends one of the sessions Active sessions lists. */
+/** The Channels tab's button that ends the picked channel's session. */
 export const endChannelSessionAction = "end_channel_session";
+
+// The session running in the picked channel, with a way to end it.
+function channelSessionBlock(
+  session: ActiveSessionView | undefined,
+  where: string,
+) {
+  if (!session)
+    return context(
+      "channel_session_none",
+      `No session is running in ${where} right now.`,
+    );
+  const { track, communism, hostId, people, startedAt } = session;
+  const text = [
+    "*Session running*",
+    track
+      ? `${escape(truncate(track.title, 200))} — ${escape(truncate(track.artist, 200))}`
+      : "Nothing playing",
+    [
+      communism ? "Communism mode" : hostId ? `Host: <@${hostId}>` : "No host",
+      `${people} ${people === 1 ? "person" : "people"}`,
+      `started ${slackDate(startedAt, "{date_short_pretty} at {time}")}`,
+    ].join(" · "),
+  ].join("\n");
+  return {
+    ...section(text, "channel_session"),
+    accessory: button(endChannelSessionAction, plain("End session"), {
+      style: "danger",
+      value: session.sessionId,
+      confirm: confirm(
+        "End session?",
+        `This stops playback and ends the session in ${where}. People there can start another unless you turn HuddleFM off in the channel.`,
+        "End",
+      ),
+    }),
+  };
+}
 
 // The Channels tab of Settings opened from a DM: a channel the user picks,
 // and what they may change there. Changes apply at once, as the in-session
@@ -1017,20 +1050,9 @@ function channelsBlocks(channels: ChannelsView) {
       },
     },
   };
-  // First, as it covers every channel rather than the one picked.
-  const sessions = {
-    type: "section",
-    block_id: "channel_sessions",
-    text: {
-      type: "mrkdwn",
-      text: "See and end the sessions running in channels you manage.",
-    },
-    accessory: button(openChannelSessionsAction, plain("Active sessions")),
-  };
-  if (!channelId) return [sessions, picker];
+  if (!channelId) return [picker];
   if (!channels.manage && !channels.block)
     return [
-      sessions,
       picker,
       context(
         "settings_channel_denied",
@@ -1041,11 +1063,14 @@ function channelsBlocks(channels: ChannelsView) {
   const where = `<#${channelId}>`;
   const defaults = channels.defaults;
   return [
-    sessions,
     picker,
     ...when(
       channels.block,
       ...channelBlockBlocks(value, channels.blocked, where),
+      ...when(
+        channels.session || !channels.blocked,
+        channelSessionBlock(channels.session, where),
+      ),
     ),
     ...when(
       channels.manage,
@@ -1078,74 +1103,6 @@ function channelsBlocks(channels: ChannelsView) {
     ),
     ...channelSaveBlocks(channels.saves, where),
   ];
-}
-
-// Active sessions lists this many, at most, so the modal stays within Slack's
-// block limit.
-const channelSessionLimit = 90;
-
-/**
- * The sessions running in channels the user manages, each with a way to end
- * it, or a loading message until they are known.
- */
-export function channelSessionsView(options: {
-  sessionId: string;
-  notice?: string;
-  sessions?: ActiveSessionView[];
-}) {
-  const { sessions } = options;
-  const shown = sessions?.slice(0, channelSessionLimit) ?? [];
-  const hidden = (sessions?.length ?? 0) - shown.length;
-  return {
-    type: "modal",
-    callback_id: "channel_sessions",
-    private_metadata: JSON.stringify({ sessionId: options.sessionId }),
-    title: plain("Active sessions"),
-    close: plain("Done"),
-    blocks: [
-      ...when(options.notice, context("sessions_notice", options.notice ?? "")),
-      ...when(!sessions, section("Loading…")),
-      ...when(
-        sessions && !shown.length,
-        section("No sessions are running in channels you manage."),
-      ),
-      ...shown.map((session) => ({
-        type: "section",
-        block_id: `channel_session_${session.sessionId}`,
-        text: {
-          type: "mrkdwn",
-          text: [
-            `*<#${session.channelId}>*`,
-            session.track
-              ? `${escape(truncate(session.track.title, 200))} — ${escape(truncate(session.track.artist, 200))}`
-              : "Nothing playing",
-            [
-              session.communism
-                ? "Communism mode"
-                : session.hostId
-                  ? `Host: <@${session.hostId}>`
-                  : "No host",
-              `${session.people} ${session.people === 1 ? "person" : "people"}`,
-              `started ${slackDate(session.startedAt, "{date_short_pretty} at {time}")}`,
-            ].join(" · "),
-          ].join("\n"),
-        },
-        accessory: button(endChannelSessionAction, plain("End session"), {
-          style: "danger",
-          value: session.sessionId,
-          confirm: confirm(
-            "End session?",
-            `This stops playback and ends the session in <#${session.channelId}>. People there can start another unless you turn HuddleFM off in the channel.`,
-            "End",
-          ),
-        }),
-      })),
-      ...when(
-        hidden > 0,
-        context("sessions_more", `And ${hidden} more, not shown here.`),
-      ),
-    ],
-  };
 }
 
 // Whether the form ticks each scrobbling service it offered, or undefined

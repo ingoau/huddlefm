@@ -3019,7 +3019,6 @@ test("a session ended from its channel's settings can still be restored", async 
   await result.coordinator.start();
   expect(result.coordinator.activeView()).toMatchObject({
     sessionId: result.coordinator.id,
-    channelId: "channel",
     hostId: "host",
     communism: false,
   });

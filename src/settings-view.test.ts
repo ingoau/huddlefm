@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import {
-  channelSessionsView,
   compactForm,
   defaultUserSettings,
   dialogMetadata,
@@ -10,6 +9,7 @@ import {
   settingsView,
   visibleSettingsTabs,
   yourDataView,
+  type ChannelsView,
   type SettingsViewOptions,
 } from "./settings-view.ts";
 import { settingFields } from "./settings-schema.ts";
@@ -54,7 +54,7 @@ function options(
 }
 
 type View = ReturnType<typeof settingsView>;
-const block = (view: { blocks: unknown[] }, id: string) =>
+const block = (view: View, id: string) =>
   view.blocks.find(
     (item) => (item as { block_id?: string }).block_id === id,
   ) as Record<string, any> | undefined;
@@ -390,44 +390,52 @@ test("the Channels tab is only on Settings opened from a DM", () => {
   expect(parseSettingsMetadata(blocked.private_metadata).channelId).toBe("C1");
 });
 
-test("Active sessions says what each session is doing, within Slack's limit", () => {
+test("the Channels tab shows the picked channel's session and ends it", () => {
   const session = {
     sessionId: "s",
-    channelId: "C1",
     communism: false,
     people: 1,
     startedAt: Date.UTC(2026, 9, 1),
   };
-  const view = channelSessionsView({
-    sessionId: "personal",
-    sessions: [
-      { ...session, hostId: "U1", track: { title: "A <b>", artist: "B" } },
-      { ...session, sessionId: "t", communism: true, people: 3 },
-    ],
-  });
-  const playing = block(view, "channel_session_s")!;
-  expect(playing.text.text).toContain("*<#C1>*\nA &lt;b&gt; — B\nHost: <@U1>");
+  const channels = { channelId: "C1", manage: false, block: true, saves: [] };
+  const draw = (change: Partial<ChannelsView>) =>
+    settingsView(
+      options({ tab: "channels", channels: { ...channels, ...change } }),
+    );
+  const playing = block(
+    draw({
+      session: {
+        ...session,
+        hostId: "U1",
+        track: { title: "A <b>", artist: "B" },
+      },
+    }),
+    "channel_session",
+  )!;
+  expect(playing.text.text).toContain("\nA &lt;b&gt; — B\nHost: <@U1>");
   expect(playing.text.text).toContain("1 person ·");
   expect(playing.accessory).toMatchObject({
     action_id: "end_channel_session",
     value: "s",
     style: "danger",
   });
-  const idle = block(view, "channel_session_t")!;
-  expect(idle.text.text).toContain(
+  const idle = draw({ session: { ...session, communism: true, people: 3 } });
+  expect(block(idle, "channel_session")!.text.text).toContain(
     "Nothing playing\nCommunism mode · 3 people",
   );
+  expect(block(idle, "channel_session_none")).toBeUndefined();
 
-  const many = channelSessionsView({
-    sessionId: "personal",
-    notice: "Ended.",
-    sessions: Array.from({ length: 150 }, (_, index) => ({
-      ...session,
-      sessionId: `s${index}`,
-    })),
+  expect(block(draw({}), "channel_session")).toBeUndefined();
+  expect(block(draw({}), "channel_session_none")).toBeDefined();
+  // Off says enough by itself.
+  const off = draw({ blocked: { blockedBy: "U1", blockedAt: 0 } });
+  expect(block(off, "channel_session_none")).toBeUndefined();
+  // One that outlived being turned off can still be ended.
+  const outlived = draw({
+    blocked: { blockedBy: "U1", blockedAt: 0 },
+    session,
   });
-  expect(many.blocks.length).toBeLessThanOrEqual(100);
-  expect(JSON.stringify(block(many, "sessions_more"))).toContain("60 more");
+  expect(block(outlived, "channel_session")).toBeDefined();
 });
 
 test("volume is typed as a percent, keeping a volume between steps", () => {
