@@ -530,7 +530,7 @@ test("workspace admins end sessions, and others neither see nor end them", async
   await other.settings.action(endSession("s1"));
   expect(other.ended).toEqual([]);
   const view = other.calls.at(-1)?.view;
-  expect(JSON.stringify(view)).toContain("Only <#C1>");
+  expect(JSON.stringify(view)).toContain("Only channel managers for <#C1>");
   expect(blockIds(view)).not.toContain("channel_session");
 });
 
@@ -606,7 +606,7 @@ test("Allow HuddleFM here turns a channel back on for whoever may", async () => 
   await settings.action(allow);
   expect(store.channelBlock("C1")).toBeUndefined();
   expect((calls.at(-1) as { text?: string }).text).toContain(
-    "HuddleFM is on in <#C1> again.",
+    "HuddleFM is back on in <#C1>.",
   );
 });
 
@@ -623,18 +623,18 @@ test("Remove block lets HuddleFM back into a huddle for whoever may", async () =
   expect(settings.handles(allow)).toBe(true);
   await settings.action(allow);
   expect(store.huddleBlock("R1")).toBeDefined();
-  expect((calls.at(-1) as { text?: string }).text).toContain("Only <#C1>");
+  expect((calls.at(-1) as { text?: string }).text).toContain(
+    "Only channel managers for <#C1>",
+  );
 
   allowed = true;
   await settings.action(allow);
   expect(store.huddleBlock("R1")).toBeUndefined();
-  expect((calls.at(-1) as { text?: string }).text).toContain(
-    "The block is removed.",
-  );
+  expect((calls.at(-1) as { text?: string }).text).toContain("Block removed.");
 
   await settings.action(allow);
   expect((calls.at(-1) as { text?: string }).text).toContain(
-    "isn’t blocked from that huddle anymore",
+    "That huddle is already unblocked.",
   );
 });
 

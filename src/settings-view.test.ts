@@ -117,7 +117,7 @@ test("communism mode's Host tab only says so", () => {
   const communism = { ...base, session: { ...base.session, communism: true } };
   const host = settingsView({ ...communism, tab: "host" });
   expect(block(host, "communism_active")?.text.text).toContain(
-    "Communism mode is active",
+    "Communism mode is on",
   );
   expect(block(host, "communism_actions")).toBeUndefined();
   expect(block(host, "host")).toBeUndefined();
@@ -294,6 +294,25 @@ test("the Channel tab says who saved the defaults and lists saves to delete", ()
   });
 });
 
+test("saving defaults warns when new sessions will start in Communism mode", () => {
+  const base = options({
+    access: { ...access, saveDefaults: true },
+    tab: "channel",
+  });
+  const confirmation = (communism: boolean) => {
+    const view = settingsView({
+      ...base,
+      session: { ...base.session, communism },
+    });
+    return block(view, "channel_defaults_actions")!.elements[0].confirm.text
+      .text;
+  };
+  expect(confirmation(true)).toContain(
+    "start in Communism mode, which can’t be turned off",
+  );
+  expect(confirmation(false)).not.toContain("Communism mode");
+});
+
 test("channel managers turn auto join on and off from the Channel tab", () => {
   const off = settingsView(
     options({ access: { ...access, autoJoin: true }, tab: "channel" }),
@@ -318,7 +337,7 @@ test("channel managers turn auto join on and off from the Channel tab", () => {
     }),
   );
   const onBlock = block(on, "channel_auto_join")!;
-  expect(onBlock.text.text).toContain("Turned on by <@U1>");
+  expect(onBlock.text.text).toContain("Enabled by <@U1>");
   expect(onBlock.accessory).toMatchObject({
     action_id: "disable_channel_auto_join",
   });
@@ -345,7 +364,7 @@ test("whoever may turns HuddleFM off from the Channel tab, after a warning", () 
     value: "session",
     style: "danger",
   });
-  expect(off.accessory.confirm.text.text).toContain("ends now");
+  expect(off.accessory.confirm.text.text).toContain("ends any session");
   expect(block(view, "channel_auto_join")).toBeUndefined();
   expect(
     block(settingsView(options({ tab: "channel" })), "channel_block"),
@@ -546,7 +565,7 @@ test("Your data stays within Slack's block limit however much was saved", () => 
     })),
   });
   expect(view.blocks.length).toBeLessThanOrEqual(100);
-  expect(JSON.stringify(view)).toContain("And 20 more saved to channels");
+  expect(JSON.stringify(view)).toContain("20 more saved to channels");
   // Nothing to delete has no Delete button.
   expect(
     view.blocks.find(
