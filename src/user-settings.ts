@@ -22,11 +22,14 @@ import {
 } from "./settings-diff.ts";
 import type { SessionSettingsView } from "./settings-schema.ts";
 import {
+  channelSessionsView,
   checked,
   defaultUserSettings,
   dialogMetadata,
+  endChannelSessionAction,
   listenBrainzTokenView,
   mergeForm,
+  openChannelSessionsAction,
   parseSettingsMetadata,
   pickChannelAction,
   selected,
@@ -36,6 +39,7 @@ import {
   submittedScrobbleServices,
   withoutUserForm,
   yourDataView,
+  type ActiveSessionView,
   type ChannelsView,
   type FormState,
   type SettingsTab,
@@ -284,6 +288,13 @@ export type SessionsHook = {
   addedForgotten?(userId: string): void;
   /** HuddleFM was turned off in a channel: its sessions end. */
   channelBlocked?(channelId: string, userId: string): Promise<void>;
+  /** The sessions running now, in every channel. */
+  active?(): ActiveSessionView[];
+  /**
+   * Ends a session for someone whose right to was checked; whether it was
+   * still running.
+   */
+  end?(sessionId: string, userId: string, reason: string): Promise<boolean>;
 };
 
 export class UserSettings {
@@ -306,6 +317,8 @@ export class UserSettings {
       sessions?: SessionsHook;
       /** What the user may change about the channels they pick. */
       channelAccess?: Pick<ChannelAccess, "roles">;
+      /** Whether anyone in the workspace could see a channel. */
+      isPublicChannel?(channelId: string): Promise<boolean>;
     },
   ) {
     const { slack, store, jellyfin, log, audit } = services;
@@ -375,6 +388,8 @@ export class UserSettings {
       [allowChannelAction]: () => this.allowChannel(interaction),
       [allowHuddleAction]: () => this.allowHuddle(interaction),
       [pickChannelAction]: () => this.pickChannel(interaction),
+      [openChannelSessionsAction]: () => this.openChannelSessions(interaction),
+      [endChannelSessionAction]: () => this.endChannelSession(interaction),
       block_channel: () => this.setChannelBlock(interaction, true),
       unblock_channel: () => this.setChannelBlock(interaction, false),
       enable_channel_auto_join: () =>
@@ -593,6 +608,83 @@ export class UserSettings {
         ? `HuddleFM is off in <#${channelId}>.`
         : `HuddleFM is on in <#${channelId}> again.`,
     });
+  }
+
+  // The sessions running in channels the user may turn HuddleFM off in,
+  // newest first. A workspace admin may do that everywhere, but isn't shown
+  // what goes on in private channels they don't manage.
+  private async channelSessions(userId: string) {
+    const { sessions, channelAccess, isPublicChannel } = this.services;
+    if (!channelAccess) return [];
+    const listed = await Promise.all(
+      (sessions?.active?.() ?? []).map(async (session) => {
+        const roles = await channelAccess.roles(session.channelId, userId);
+        return roles.manage ||
+          (roles.block && (await isPublicChannel?.(session.channelId)))
+          ? [session]
+          : [];
+      }),
+    );
+    return listed.flat().sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  // Looking up the user's roles can outlast the trigger ID, so the dialog
+  // opens first and is filled in after.
+  private async openChannelSessions(interaction: Interaction) {
+    if (!interaction.triggerId) return;
+    const opened = await this.services.slack.pushModal(
+      interaction.triggerId,
+      channelSessionsView({ sessionId: personalSettingsId }),
+    );
+    if (opened?.id) await this.showChannelSessions(interaction, opened.id);
+  }
+
+  // The dialog may well be closed by the time there is something to show.
+  private async showChannelSessions(
+    { userId }: Interaction,
+    viewId: string,
+    notice?: string,
+  ) {
+    const { slack, log } = this.services;
+    const view = channelSessionsView({
+      sessionId: personalSettingsId,
+      ...(notice ? { notice } : {}),
+      sessions: await this.channelSessions(userId),
+    });
+    await slack
+      .updateModal(viewId, undefined, view)
+      .catch((error) =>
+        log.warn(
+          { event: "channel_sessions_update_failed", userId, err: error },
+          "Could not update Active sessions",
+        ),
+      );
+  }
+
+  private async endChannelSession(interaction: Interaction) {
+    const { sessions, channelAccess } = this.services;
+    const { userId, viewId } = interaction;
+    const session = sessions
+      ?.active?.()
+      .find((session) => session.sessionId === interaction.value);
+    // One that lost its connection comes back, so it can't be said to be over.
+    let notice =
+      "That session isn’t running right now. If it’s reconnecting, try again in a moment.";
+    if (session && channelAccess) {
+      const where = `<#${session.channelId}>`;
+      const roles = await channelAccess.roles(session.channelId, userId);
+      if (!roles.block)
+        notice = `Only ${where}’s channel managers and workspace admins can end its session from here.`;
+      else if (
+        await sessions?.end?.(
+          session.sessionId,
+          userId,
+          `ended by a ${roles.manage ? "channel manager" : "workspace admin"}`,
+        )
+      )
+        notice = `Ended the session in ${where}.`;
+    }
+    if (viewId) await this.showChannelSessions(interaction, viewId, notice);
   }
 
   private async setChannelAutoJoin(interaction: Interaction, on: boolean) {
