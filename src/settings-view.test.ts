@@ -294,6 +294,25 @@ test("the Channel tab says who saved the defaults and lists saves to delete", ()
   });
 });
 
+test("saving defaults warns when new sessions will start in Communism mode", () => {
+  const base = options({
+    access: { ...access, saveDefaults: true },
+    tab: "channel",
+  });
+  const confirmation = (communism: boolean) => {
+    const view = settingsView({
+      ...base,
+      session: { ...base.session, communism },
+    });
+    return block(view, "channel_defaults_actions")!.elements[0].confirm.text
+      .text;
+  };
+  expect(confirmation(true)).toContain(
+    "start in Communism mode, which can’t be turned off",
+  );
+  expect(confirmation(false)).not.toContain("Communism mode");
+});
+
 test("channel managers turn auto join on and off from the Channel tab", () => {
   const off = settingsView(
     options({ access: { ...access, autoJoin: true }, tab: "channel" }),

@@ -458,7 +458,7 @@ const entries: Entry[] = [
     id: "scrobble_own_tracks",
     tab: "you",
     label: "Songs you add",
-    hint: "In either ask mode, skip the prompt for songs you queue.",
+    hint: "If you choose to be asked, songs you queue still scrobble automatically.",
     optional: true,
     requires: "self",
     kind: "toggle",

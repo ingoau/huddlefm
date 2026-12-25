@@ -89,7 +89,7 @@ final class Panel {
     ABILITIES.put("manage-queue", "reorder the queue");
     ABILITIES.put("clear", "clear the queue");
     ABILITIES.put("end-session", "end the session");
-    ABILITIES.put("configure-settings", "change the session's settings");
+    ABILITIES.put("configure-settings", "change the session’s settings");
   }
 
   private final Activity activity;
@@ -351,7 +351,7 @@ final class Panel {
     if (!dialog.isShowing()) return;
     String message = result.optString("message", "");
     if (!result.optBoolean("ok")) {
-      if (message.isEmpty()) message = "That didn't work.";
+      if (message.isEmpty()) message = "That didn’t work.";
       toast(message);
     } else if (!message.isEmpty()) toast(message);
   }
@@ -382,7 +382,7 @@ final class Panel {
     String hostId = session == null ? null : session.optString("hostId", null);
     if (hostId != null && !"null".equals(hostId) && !hostId.equals(self))
       return "Ask the host to let you " + ability + ".";
-    return "You can't " + ability + " in this session.";
+    return "You can’t " + ability + " in this session.";
   }
 
   /** How the vote to skip stands, lit once the user has voted; hidden while nobody has. */
@@ -766,7 +766,7 @@ final class Panel {
           if (count != searchCount || page != Page.MAIN) return;
           results.removeAllViews();
           if (!result.optBoolean("ok")) {
-            results.addView(note(result.optString("message", "That didn't work.")));
+            results.addView(note(result.optString("message", "That didn’t work.")));
             return;
           }
           List<JSONObject> found = Client.list(result.optJSONArray("results"));
@@ -900,7 +900,7 @@ final class Panel {
           invite.setVisibility(View.GONE);
           break;
         default:
-          awayTitle.setText("HuddleFM isn't in this huddle.");
+          awayTitle.setText("HuddleFM isn’t in this huddle.");
           boolean startable = Invite.possible();
           if (!"HuddleFM is on its way.".contentEquals(awayText.getText()))
             awayText.setText(
@@ -1098,7 +1098,7 @@ final class Panel {
     String title = track.optString("title");
     String status = track.optString("status", "");
     if ("failed".equals(status)) {
-      toast(title + " couldn't be downloaded.");
+      toast(title + " couldn’t be downloaded.");
       return;
     }
     Runnable then =
@@ -1212,7 +1212,7 @@ final class Panel {
           if (page != Page.SUGGESTIONS) return;
           box.removeAllViews();
           if (!result.optBoolean("ok")) {
-            box.addView(note(result.optString("message", "That didn't work.")));
+            box.addView(note(result.optString("message", "That didn’t work.")));
             return;
           }
           Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
@@ -1283,7 +1283,7 @@ final class Panel {
           if (page != Page.SAVES) return;
           box.removeAllViews();
           if (!result.optBoolean("ok")) {
-            box.addView(note(result.optString("message", "That didn't work.")));
+            box.addView(note(result.optString("message", "That didn’t work.")));
             return;
           }
           List<JSONObject> saves = Client.list(result.optJSONArray("saves"));
@@ -1644,7 +1644,7 @@ final class Panel {
 
   private void end() {
     if (!allowed("end-session")) return;
-    String[] choices = {"Don't save", "Save to this channel", "Save to my account"};
+    String[] choices = {"Don’t save", "Save to this channel", "Save to my account"};
     String[] saves = {"none", "channel", "user"};
     // under the choices, drawn in the dialog's dark theme, not the huddle's
     Context dark = new android.view.ContextThemeWrapper(activity, android.R.style.Theme_DeviceDefault);

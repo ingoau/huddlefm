@@ -953,7 +953,7 @@ function channelBlocks(options: SettingsViewOptions) {
           value,
           confirm: confirm(
             "Save channel defaults?",
-            `New sessions here will use these settings and permissions, including unsaved changes.${options.session.communism ? " Communism mode can’t be turned off during a session." : ""}`,
+            `New sessions here will use these settings and permissions, including unsaved changes.${options.session.communism ? " They’ll start in Communism mode, which can’t be turned off." : ""}`,
             "Save",
           ),
         }),
@@ -1251,7 +1251,7 @@ const userSongLabels: Record<UserSongKind, { title: string; effect: string }> =
     added: {
       title: "Songs you added",
       effect:
-        "Removes your name from finished songs and excludes them from your huddle mix. Playing and queued songs keep your name.",
+        "Removes your name from finished songs and excludes them from the huddle mix. Playing and queued songs keep your name.",
     },
     plays: {
       title: "Songs you heard",

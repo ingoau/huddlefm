@@ -227,7 +227,7 @@ final class Client {
   void seek(double seconds, Callback callback) {
     JSONObject before = state;
     if (before == null) {
-      callback.done(result(false, "idle", "HuddleFM isn't playing."));
+      callback.done(result(false, "idle", "HuddleFM isn’t playing."));
       return;
     }
     try {
@@ -479,7 +479,7 @@ final class Client {
     Runnable timeout =
         () -> {
           if (pending.remove(id) != null)
-            callback.done(result(false, "timeout", "HuddleFM didn't answer."));
+            callback.done(result(false, "timeout", "HuddleFM didn’t answer."));
         };
     pending.put(id, new Pending(callback, timeout, type));
     put(body, "id", id);

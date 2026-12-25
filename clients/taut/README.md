@@ -18,7 +18,7 @@ Click the player or music note to open the controls.
 - Hover over a disabled control to see who can use it. If the bot declines a request, the player tells you why.
 - Use media keys to play, pause, skip or go back.
 
-The bot applies your usual Slack permissions and records your actions in the audit log as data channel events.
+The bot applies the same HuddleFM permissions as the Slack player and records your actions in the audit log as data channel events.
 
 ### Options
 

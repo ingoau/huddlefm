@@ -97,7 +97,7 @@ const sha =
   (await $`git rev-parse HEAD`.cwd(root).text()).trim();
 const pluginSection = `<section id="plugins">
   <h2>Client plugins</h2>
-  <p>Control HuddleFM from the huddle toolbar. Desktop plugins built from <a href="${repo}/commit/${sha}"><code>${sha.slice(0, 7)}</code></a>. Morphe updates the Android patch automatically.</p>
+  <p>Control HuddleFM from the huddle. Desktop plugins are built from <a href="${repo}/commit/${sha}"><code>${sha.slice(0, 7)}</code></a>. Morphe updates the Android patch automatically.</p>
   ${plugins
     .map(
       (p) => `<div class="plugin">

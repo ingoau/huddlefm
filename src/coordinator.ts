@@ -9968,7 +9968,7 @@ export class Coordinator {
           },
           {
             optional: true,
-            hint: "Reusing a name replaces your previous save.",
+            hint: "Reusing a name replaces the existing save, even if someone else saved it.",
           },
         ),
         input(
@@ -10211,7 +10211,7 @@ export class Coordinator {
           ? ""
           : mayDelete
             ? " Kept the save because some songs didn’t fit."
-            : " Only the creator, channel managers and anyone who can end the session can delete this save.";
+            : " Save kept. Only its creator, channel managers and anyone who can end the session can delete it.";
       const note =
         skipped.length || kept
           ? `Loaded “${escape(save.name)}”${skipped.length ? `, but ${skipped.join(", and ")}` : ""}.${kept}`

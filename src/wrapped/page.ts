@@ -339,7 +339,7 @@ async function pages(d: UserStats, im: Images, st: Style): Promise<Page[]> {
         <div class="split" role="img" aria-label="${100 - algo}% picked by people, ${algo}% by autoplay">
           <span class="hum" style="--w:${100 - algo}%"></span><span class="alg" style="--w:${algo}%"></span></div>
         <div class="legend"><span><i class="hum"></i>People, ${n(hv.human)} songs</span><span><i class="alg"></i>Autoplay, ${n(hv.algorithm)} songs</span></div>
-        <p class="aside">You picked ${n(hv.yours)} songs.</p>`,
+        <p class="aside">You picked ${n(hv.yours)} of the songs you heard.</p>`,
     });
   }
 
@@ -362,7 +362,7 @@ async function pages(d: UserStats, im: Images, st: Style): Promise<Page[]> {
       ms: 8000,
       label: "Skipped",
       html: `<div class="stack">${fit(n(sk.count), "wide")}
-        <p class="lede">of your ${n(sk.ofPlayed)} songs got skipped by others (${Math.round((sk.count / sk.ofPlayed) * 100)}%).</p></div>
+        <p class="lede">of your ${n(sk.ofPlayed)} requests that played were skipped by others (${Math.round((sk.count / sk.ofPlayed) * 100)}%).</p></div>
         ${who}<div class="stack"><p class="aside">You skipped your own songs ${times(sk.self)}.</p>
         ${ms ? `<p class="aside">Most skipped: ${esc(ms.title)} by ${esc(ms.artist)}, ${times(ms.count)}.</p>` : ""}</div>`,
     });

@@ -3236,7 +3236,7 @@ test.skipIf(!Bun.which("ffprobe") || !Bun.which("ffmpeg"))(
     try {
       await expect(
         catalog.resolveUrl("http://93.184.216.34/song.opus"),
-      ).rejects.toThrow("more than");
+      ).rejects.toThrow("exceeds the server limit");
       await expect(
         catalog.resolveUrl("http://93.184.216.34/song.mp3"),
       ).rejects.toThrow("normal extractor");

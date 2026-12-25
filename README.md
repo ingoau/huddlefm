@@ -23,14 +23,14 @@ A self-hosted music bot for Slack huddles.
 
 [Taut](clients/taut/) and [Slick](clients/slick/) put the player, queue and settings in the huddle toolbar. [Download the plugins](https://ingoau.github.io/huddlefm/#plugins).
 
-On Android, the [Morphe patch](clients/morphe/) adds a now playing card and controls under **More Options**. It works with or without [Slick Android](https://github.com/3kh0/slick-morphe).
+On Android, the [Morphe patch](clients/morphe/) adds a now playing card above the huddle buttons and controls under **More Options**. It works with or without [Slick Android](https://github.com/3kh0/slick-morphe).
 
 ## Usage
 
 Invite HuddleFM to your huddle or mention it in the thread. You become the host and the bot posts the player there. Send `@HuddleFM` on its own to repost the player.
 
 - **Settings** controls permissions, autoplay and video mode. Channel managers can save defaults and have HuddleFM join every new huddle automatically.
-- **DM the bot** to manage scrobbling, your huddle mix and Jellyfin. Open **Your data** to see or delete your history and saves.
+- **DM the bot** to manage scrobbling, your contributions to the huddle mix and Jellyfin. Open **Your data** to see or delete your history and saves.
 - In DM settings, open **Channels** to manage sessions, auto join, defaults and saves for channels you manage. Channel managers and workspace admins can end a session or turn HuddleFM off for the channel. Turning it off ends the session and blocks new ones.
 - **Video mode** uses one of the huddle’s two screen shares.
 - **Jellyfin** requires a server reachable from the internet. Paste a link from its web app into **Add to queue** and approve the Quick Connect code. Only you can use your linked servers.
@@ -54,13 +54,13 @@ SLACK_XOXC=xoxc-...   # Browser session token
 SLACK_XOXD=xoxd-...   # Browser `d` cookie for that session
 ```
 
-On first start, HuddleFM creates and installs its Slack app as the bot user and stores the tokens in `data/`. If admin approval is required, it asks once and waits five minutes before exiting. Restart to check again. For new permissions, HuddleFM updates the app and keeps running with its existing permissions while it waits for approval.
+On first start, HuddleFM creates and installs its Slack app as the bot user and stores the tokens in `data/`. If admin approval is required, it asks once and waits up to five minutes. Without approval, it exits and checks again on each restart. For new permissions, HuddleFM updates the app and keeps running with its existing permissions while it waits for approval.
 
 On Enterprise Grid, set `SLACK_ENTERPRISE_XOXC` and `SLACK_TEAM_ID` too. Keep `SLACK_XOXC` for app setup.
 
 To use your own app, set both `SLACK_XOXP` (user token) and `SLACK_XAPP` (app-level token). Startup fails if either is missing or the app belongs to a different Slack user. With your own app on Enterprise Grid, you can omit `SLACK_XOXC`.
 
-3. Give the container user ownership of `data/`. Otherwise Docker creates it as root on Linux and HuddleFM can’t write to it.
+3. Create `data/` and give the container user ownership. Otherwise Docker creates it as root on Linux and HuddleFM can’t write to it.
 
 ```sh
 mkdir -p data && sudo chown 1000:1000 data

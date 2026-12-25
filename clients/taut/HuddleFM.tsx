@@ -17,7 +17,7 @@ export default class HuddleFM extends TautPlugin<typeof HuddleFM> {
       true,
       "Shrink the thread player while HuddleFM is in the huddle bar",
     ),
-    hideTile: opt(false, "Hide HuddleFM's tile from the huddle"),
+    hideTile: opt(false, "Hide HuddleFM’s tile from the huddle"),
     hideCaptions: opt(
       true,
       "Hide music captions in the huddle overlay and Captions tab",

@@ -648,7 +648,7 @@ async function welcomeDm(event: {
           type: "section",
           text: {
             type: "mrkdwn",
-            text: "Manage scrobbling, your huddle mix and your data.",
+            text: "Manage scrobbling, what goes into the huddle mix and your data.",
           },
           accessory: {
             type: "button",
@@ -3403,7 +3403,7 @@ function handleHuddleEvent(event: HuddleEvent) {
         void mentionEphemeral(
           event.channelId,
           event.userId,
-          "Unknown command. Try `@HuddleFM help` for commands or `@HuddleFM` to repost the player.",
+          "Unknown command. Mention me with `help` for commands or without a command to repost the player.",
           event.threadTs,
           coordinator.room.companionChannelId,
         ).catch(

@@ -15,7 +15,7 @@ Tap the rest of the card or open **⋮ → HuddleFM** to see all controls.
 - In **Up next**, shuffle or clear the queue. Each song’s menu lets you play it now, keep an autoplay pick, move it up, down, first or last, or remove it.
 - In music mode, **Lyrics** follows the current line. Tap a line to jump to it.
 - Choose **Take over** if there’s no host.
-- **Settings** shows the same **Session**, **Host** and **You** options as the Slack player. **End session** lets you save before leaving.
+- **Settings** covers most **Session**, **Host** and **You** options. Link accounts or transfer host in Slack. **End session** lets you save before leaving.
 
 Android’s quick settings and lock screen show the song, artwork and progress with playback and seek controls. Turn this off per device under **Settings → On this phone → Show in media controls**.
 
@@ -25,7 +25,7 @@ Use **Invite people** the first time. After that, **Start HuddleFM** invites the
 
 Tap a disabled control to see who can use it. If the bot declines a request, a message explains why.
 
-The bot applies your usual permissions and logs actions under your name as data channel events. It encrypts personal replies for you.
+The bot applies your HuddleFM session permissions and logs actions under your name as data channel events. It encrypts personal replies for you.
 
 ## Install
 

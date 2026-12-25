@@ -121,7 +121,7 @@ After a crash or power cut, `huddlefm` attempts to rejoin if it restarts within 
 
 Both services use the same image. After pulling an update, run `docker compose up -d` to restart both or name a service to restart just that one.
 
-`LOUDNESS_NORMALIZATION` re-encodes songs at -14 LUFS during download. Videos use playback gain instead, with a maximum boost of 6 dB. Saved measurements let repeat plays start at the right volume.
+With `LOUDNESS_NORMALIZATION=true`, HuddleFM re-encodes songs at -14 LUFS during download. Videos use playback gain instead, with a maximum boost of 6 dB. Saved measurements let repeat plays start at the right volume.
 
 ## YouTube
 

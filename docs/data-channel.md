@@ -186,7 +186,7 @@ Requests the session. The bot broadcasts `state` and replies to the sender with 
 
 ### `command`
 
-Runs a player action with the sender’s Slack permissions. Audit entries record `via: "data_channel"` and the `client` and `clientVersion` from `sync`. The `result` includes any ephemeral Slack notice as `message`. The client supplies an `id` of up to 64 characters. Invalid or missing IDs get no reply.
+Runs a player action with the sender’s Slack permissions. Audit entries record `via: "data_channel"` and the `client` and `clientVersion` from `sync`. The bot returns `message` in the `result` in place of an ephemeral Slack notice. The client supplies an `id` of up to 64 characters. Invalid or missing IDs get no reply.
 
 ```json
 { "v": 1, "type": "command", "id": "r7", "command": { "type": "skip" } }

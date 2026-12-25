@@ -9913,7 +9913,7 @@ test("only whoever saved a channel save, or can end the session, deletes it", as
     loadSave(result.coordinator, "guest", hosts, true),
   );
   expect(result.ephemeral.at(-1)).toContain(
-    "Only the creator, channel managers and anyone who can end the session can delete this save.",
+    "Save kept. Only its creator, channel managers and anyone who can end the session can delete it.",
   );
   await result.coordinator.action(
     loadSave(result.coordinator, "guest", guests, true),

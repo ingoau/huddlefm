@@ -8,14 +8,14 @@ import { Store } from "../core/store.ts";
 const settings = {
   collapsePlayer: {
     type: "boolean",
-    label: "Shrink HuddleFM's message",
+    label: "Shrink HuddleFM’s message",
     description: "Shrink the thread player while HuddleFM is in the huddle bar",
     default: true,
   },
   hideTile: {
     type: "boolean",
-    label: "Hide HuddleFM's tile",
-    description: "Hide the tile but keep the screen share in video mode.",
+    label: "Hide HuddleFM’s tile",
+    description: "Hide the tile but keep the screen share in video mode",
     default: false,
   },
   hideCaptions: {

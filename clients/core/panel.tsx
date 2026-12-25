@@ -38,7 +38,7 @@ const notice = new Store<string | undefined>(undefined);
 /** Shows what a request was told: why it failed, or how it went. */
 export function say(result: Result) {
   // a message on success says how it went, as "Added 3 of 10 songs"
-  if (!result.ok) notice.set(result.message ?? "That didn't work.");
+  if (!result.ok) notice.set(result.message ?? "That didn’t work.");
   else if (result.message) notice.set(result.message);
   return result.ok;
 }
@@ -108,7 +108,7 @@ function usePermission(platform: Platform, capability: string | string[]) {
       ? "HuddleFM hasn’t seen you join yet."
       : hostId && hostId !== self
         ? `Ask ${host} to let you ${ability}.`
-        : `You can't ${ability} in this session.`;
+        : `You can’t ${ability} in this session.`;
   return { allowed, why };
 }
 
@@ -524,7 +524,7 @@ function Start(props: { platform: Platform; presence: string }) {
       ? "Update the HuddleFM plugin to continue."
       : presence === "offline"
         ? "Join a huddle to play music."
-        : "HuddleFM isn't in this huddle.";
+        : "HuddleFM isn’t in this huddle.";
   // the chosen user, even when the search doesn't turn it up
   const options = [
     ...(users ?? []),
@@ -650,7 +650,7 @@ function NowPlaying(props: {
       </div>
       {state.session.communism ? (
         <div className="huddlefm-host">
-          <span>☭ Communism mode: everyone can do everything.</span>
+          <span>☭ Communism mode · Everyone has full control.</span>
         </div>
       ) : (
         !state.session.hostId && (
@@ -1274,7 +1274,7 @@ function Queue(props: {
   // another; it goes first instead, to play once it's ready.
   const playNow = async (track: Track, index: number) => {
     if (track.status === "failed") {
-      notice.set(`${track.title} couldn't be downloaded.`);
+      notice.set(`${track.title} couldn’t be downloaded.`);
       return;
     }
     if (
@@ -1680,7 +1680,7 @@ function EndSession(props: { platform: Platform; back: () => void }) {
   const [name, setName] = React.useState("");
   const [block, setBlock] = React.useState(false);
   const options = [
-    { value: "none", label: "Don't save" },
+    { value: "none", label: "Don’t save" },
     { value: "channel", label: "Save to this channel" },
     { value: "user", label: "Save to my account" },
   ];
@@ -1713,7 +1713,10 @@ function EndSession(props: { platform: Platform; back: () => void }) {
             onChange={setName}
             placeholder="Defaults to the first song"
           />
-          <kit.Hint>Reusing a name replaces your previous save.</kit.Hint>
+          <kit.Hint>
+            Reusing a name replaces the existing save, even if someone else
+            saved it.
+          </kit.Hint>
         </div>
       )}
       <div className="huddlefm-field">
