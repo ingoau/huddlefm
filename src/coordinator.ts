@@ -4173,11 +4173,10 @@ export class Coordinator {
     return !this.inactive();
   }
 
-  /** The session as the Active sessions dialog lists it. */
+  /** The session as the Channels tab of Settings shows it. */
   activeView(): ActiveSessionView {
     return {
       sessionId: this.id,
-      channelId: this.roomId,
       ...(this.hostId ? { hostId: this.hostId } : {}),
       communism: this.communism,
       people: this.listenerCount(),

@@ -414,24 +414,21 @@ const userSettings = new UserSettings({
           ),
       );
     },
-    active: () =>
-      [...runtimes.values()].flatMap((runtime) =>
-        runtime.coordinator?.isActive() && !runtime.starting
-          ? [runtime.coordinator.activeView()]
-          : [],
-      ),
+    active: (channelId) =>
+      [...runtimes.values()]
+        .find(
+          (runtime) =>
+            runtime.sourceChannelId === channelId &&
+            !runtime.starting &&
+            runtime.coordinator?.isActive(),
+        )
+        ?.coordinator?.activeView(),
     end: async (sessionId, userId, reason) =>
       (await activeCoordinators()
         .find((coordinator) => coordinator.id === sessionId)
         ?.endFromChannel(userId, reason)) ?? false,
   },
   channelAccess,
-  // One Slack is too slow to describe counts as private.
-  isPublicChannel: (channelId) =>
-    Promise.race([
-      slackHuddle.isPublicChannel(channelId),
-      Bun.sleep(5_000).then(() => false),
-    ]),
 });
 const runtimes = new Map<string, Runtime>();
 const joiningChannels = new Set<string>();
