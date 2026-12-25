@@ -297,9 +297,9 @@ export type SessionsHook = {
 
 export class UserSettings {
   private jellyfinUi?: JellyfinUi;
-  // The channel last picked on each Settings' Channels tab, so the redraw
-  // for a pick whose role lookup was slower can't replace a later one's.
-  private picks = new Map<string, string>();
+  // How many times each Settings has moved to another tab or channel, so a
+  // slower redraw for what it showed before can't pull it back.
+  private moves = new Map<string, number>();
 
   constructor(
     private services: {
@@ -365,7 +365,7 @@ export class UserSettings {
     if (this.jellyfinUi?.handles(interaction))
       return this.jellyfinUi.action(interaction);
     if (interaction.type === "view_closed") {
-      if (interaction.viewId) this.picks.delete(interaction.viewId);
+      if (interaction.viewId) this.moves.delete(interaction.viewId);
       return;
     }
     if (interaction.type === "view_submission") {
@@ -547,25 +547,38 @@ export class UserSettings {
     );
   }
 
+  // Moves Settings to another tab or channel; whether it is still there.
+  private move(viewId: string) {
+    const moves = (this.moves.get(viewId) ?? 0) + 1;
+    this.moves.delete(viewId);
+    this.moves.set(viewId, moves);
+    // Settings closed without saying so leave theirs behind; the oldest go.
+    if (this.moves.size > 500)
+      this.moves.delete(this.moves.keys().next().value!);
+    return this.unmoved(viewId);
+  }
+
+  // Whether Settings is still where it is now, once something slow is done.
+  private unmoved(viewId = "") {
+    const moves = this.moves.get(viewId);
+    return () => this.moves.get(viewId) === moves;
+  }
+
   private async switchTab(interaction: Interaction, tab: SettingsTab) {
-    if (!personalTabs.includes(tab)) return;
-    await this.redraw(interaction, interaction.viewId, { tab });
+    const { viewId } = interaction;
+    if (!viewId || !personalTabs.includes(tab)) return;
+    await this.redraw(interaction, viewId, { tab }, this.move(viewId));
   }
 
   private async pickChannel(interaction: Interaction) {
     const channelId = interaction.value;
     const { viewId } = interaction;
     if (!viewId || !/^[CG][A-Z0-9]+$/.test(channelId)) return;
-    this.picks.delete(viewId);
-    this.picks.set(viewId, channelId);
-    // Settings closed without saying so leave theirs behind; the oldest go.
-    if (this.picks.size > 500)
-      this.picks.delete(this.picks.keys().next().value!);
     await this.redraw(
       interaction,
       viewId,
       { tab: "channels", channelId },
-      () => this.picks.get(viewId) === channelId,
+      this.move(viewId),
     );
   }
 
@@ -592,6 +605,8 @@ export class UserSettings {
   }
 
   private async setChannelBlock(interaction: Interaction, on: boolean) {
+    // Turning it off ends the channel's session, which takes a while.
+    const unmoved = this.unmoved(interaction.viewId);
     const channelId = await this.pickedChannel(interaction, "block");
     if (!channelId) return;
     const { store, audit, sessions } = this.services;
@@ -602,15 +617,21 @@ export class UserSettings {
       { channelId, source: "personal_settings" },
     );
     if (on) await sessions?.channelBlocked?.(channelId, interaction.userId);
-    await this.redraw(interaction, interaction.viewId, {
-      notice: on
-        ? `HuddleFM is off in <#${channelId}>.`
-        : `HuddleFM is on in <#${channelId}> again.`,
-    });
+    await this.redraw(
+      interaction,
+      interaction.viewId,
+      {
+        notice: on
+          ? `HuddleFM is off in <#${channelId}>.`
+          : `HuddleFM is on in <#${channelId}> again.`,
+      },
+      unmoved,
+    );
   }
 
   // Ends the session the Channels tab showed, and not one started since.
   private async endChannelSession(interaction: Interaction) {
+    const unmoved = this.unmoved(interaction.viewId);
     const channelId = await this.pickedChannel(interaction, "block");
     if (!channelId) return;
     const { sessions, channelAccess } = this.services;
@@ -633,10 +654,9 @@ export class UserSettings {
         // over.
         notice: ended
           ? `Ended the session in <#${channelId}>.`
-          : "That session isn’t running right now. If it’s reconnecting, try again in a moment.",
+          : "That session isn’t running right now. If it’s reconnecting, open Settings again in a moment to end it.",
       },
-      // Ending takes a while, in which they may have picked another channel.
-      () => (this.picks.get(viewId ?? "") ?? channelId) === channelId,
+      unmoved,
     );
   }
 

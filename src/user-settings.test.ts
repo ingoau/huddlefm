@@ -73,6 +73,7 @@ function setup(
       keepScrobbling: () => {},
       channelBlocked: async (channelId, userId) => {
         blockedChannels.push([channelId, userId]);
+        await options.ending?.();
       },
       active: (channelId) => active[channelId],
       end: async (...args) => {
@@ -533,24 +534,34 @@ test("workspace admins end sessions, and others neither see nor end them", async
   expect(blockIds(view)).not.toContain("channel_session");
 });
 
-test("ending a session doesn't bring back a channel since switched from", async () => {
-  const { settings, calls, ended } = setup({
-    roles: () => ({ manage: true, block: true }),
-    active: { C1: running("s1") },
-    ending: () =>
-      settings.action(
-        interaction("pick_settings_channel", {
-          value: "C2",
-          metadata: channelsMetadata("C1"),
-          viewId: "settings",
-        }),
-      ),
-  });
-  await settings.action(endSession("s1"));
-  expect(ended).toHaveLength(1);
-  expect(JSON.parse(calls.at(-1)!.view!.private_metadata!).channelId).toBe(
-    "C2",
-  );
+test("ending a session doesn't pull Settings back from where it moved to", async () => {
+  const press = (actionId: string, value = "") =>
+    interaction(actionId, {
+      value,
+      metadata: channelsMetadata("C1"),
+      viewId: "settings",
+    });
+  for (const [move, shown] of [
+    [press("pick_settings_channel", "C2"), { channelId: "C2" }],
+    [press("settings_tab_you"), { tab: "you" }],
+  ] as const)
+    for (const ending of [
+      press("end_channel_session", "s1"),
+      press("block_channel", "C1"),
+    ]) {
+      const { settings, calls } = setup({
+        roles: () => ({ manage: true, block: true }),
+        active: { C1: running("s1") },
+        ending: () => settings.action(move),
+      });
+      await settings.action(press("pick_settings_channel", "C1"));
+      await settings.action(ending);
+      const views = calls.filter((call) => call.method === "updateModal");
+      expect(views).toHaveLength(2);
+      expect(JSON.parse(views[1]!.view!.private_metadata!)).toMatchObject(
+        shown,
+      );
+    }
 });
 
 test("Allow HuddleFM here turns a channel back on for whoever may", async () => {

@@ -430,6 +430,12 @@ test("the Channels tab shows the picked channel's session and ends it", () => {
   // Off says enough by itself.
   const off = draw({ blocked: { blockedBy: "U1", blockedAt: 0 } });
   expect(block(off, "channel_session_none")).toBeUndefined();
+  // One that outlived being turned off can still be ended.
+  const outlived = draw({
+    blocked: { blockedBy: "U1", blockedAt: 0 },
+    session,
+  });
+  expect(block(outlived, "channel_session")).toBeDefined();
 });
 
 test("volume is typed as a percent, keeping a volume between steps", () => {
