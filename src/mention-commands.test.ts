@@ -298,6 +298,8 @@ test("several songs, copies, genres and moods are the agent's", () => {
     "add two copies of Creep",
     "add 3 copies of Creep",
     "play creep ten times",
+    "play creep between five and ten times",
+    "play creep two or three times",
     "play jazz",
     "play some chill lofi",
     "play hip hop",
@@ -360,6 +362,34 @@ test("small talk, steering and nonsense get a fixed answer", () => {
   expect(parseMentionCommand("add potato by meme 150 times")).toMatchObject({
     type: "reply",
   });
+});
+
+test("the greeting names a request that works without the agent", () => {
+  expect(parseMentionCommand("hi")).toEqual({
+    type: "reply",
+    text: expect.stringContaining("`play`"),
+  });
+});
+
+test("a long run of dots after volume is read quickly", () => {
+  for (const tail of ["x", "", "!"]) {
+    const startedAt = performance.now();
+    parseMentionCommand(`volume ${".".repeat(50_000)}${tail}`);
+    expect(performance.now() - startedAt).toBeLessThan(100);
+  }
+  expect(parseMentionCommand("set volume to 25.")).toEqual({
+    type: "volume",
+    percent: 25,
+  });
+  expect(parseMentionCommand("volume 40%")).toEqual({
+    type: "volume",
+    percent: 40,
+  });
+  for (const text of ["volume 1.5e+300", "volume 12.5", "volume 1,000"])
+    expect(parseMentionCommand(text)).toEqual({
+      type: "reply",
+      text: "Volume goes from 0 to 100.",
+    });
 });
 
 test("a song by name is added when the search plainly found it", async () => {

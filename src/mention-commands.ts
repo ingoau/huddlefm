@@ -183,7 +183,7 @@ phrase(
 );
 
 const chatReply =
-  "Hi! Mention me with a song name to add it, or with `help` to see what I can do.";
+  "Hi! Mention me with `play` and a song name to add it, or with `help` to see what I can do.";
 const offTopicReply =
   "I only take requests for the music. Mention me with `help` to see what I can do.";
 const volumeRangeReply = "Volume goes from 0 to 100.";
@@ -300,10 +300,19 @@ function copyCount(text: string) {
   let end = 0;
   let group = 0;
   let total = 0;
+  // "and" only joins a count after a hundred or more ("one hundred and
+  // one"); between two counts it ends the first ("between five and ten").
+  let lastNumber = 0;
   for (const { 0: word, index } of lower.matchAll(/\b[a-z]+\b/g)) {
     if (!/^[\s-]+$/.test(lower.slice(end, index))) group = total = 0;
     end = index + word.length;
     const number = Object.hasOwn(countWords, word) ? countWords[word]! : 0;
+    const previous = lastNumber;
+    lastNumber = number;
+    if (word === "and") {
+      if (previous < 100) group = total = 0;
+      continue;
+    }
     if (number >= 1_000) {
       total += (group || 1) * number;
       group = 0;
@@ -311,7 +320,7 @@ function copyCount(text: string) {
       group = (group || 1) * number;
     } else if (number) {
       group += number;
-    } else if (word !== "and" && word !== "a") {
+    } else if (word !== "a") {
       if ((word === "times" || word === "copies") && total + group > 0)
         record(total + group);
       if (word === "twice" || word === "thrice")
@@ -456,7 +465,7 @@ function fixedReply(raw: string, normalized: string) {
   if (chat.has(normalized)) return chatReply;
   // Read before the punctuation goes, as it holds "1.5e+300" together.
   const volume =
-    /^(?:set )?(?:the )?(?:volume|vol)(?: to)?\s+([-+]?[\d.,]+(?:e[-+]?\d+)?)\s*%?[.!]*$/i.exec(
+    /^(?:set )?(?:the )?(?:volume|vol)(?: to)?\s+([-+]?\d[\d,]*(?:\.\d+)?(?:e[-+]?\d+)?)\s*%?[.!]*$/i.exec(
       raw.toLowerCase().trim(),
     )?.[1];
   if (volume !== undefined) {
