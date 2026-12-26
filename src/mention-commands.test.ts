@@ -304,6 +304,9 @@ test("several songs, copies, genres and moods are the agent's", () => {
     "play some chill lofi",
     "play hip hop",
     "play something sad",
+    "play any song",
+    "play any track by Radiohead",
+    "play Creep and Yellow",
   ])
     expect(parseMentionCommand(text)).toBeUndefined();
 });
@@ -327,15 +330,36 @@ test("too many copies get the fixed answer", () => {
 
 test("a song is plainly found by its name and artist", () => {
   const creep = { title: "Creep", artist: "Radiohead" };
+  expect(plainlyFound("creep", creep)).toBe(true);
+  expect(plainlyFound("creeep", creep)).toBe(true);
   expect(plainlyFound("creep by radiohead", creep)).toBe(true);
   expect(plainlyFound("creep by radiohed", creep)).toBe(true);
+  expect(plainlyFound("radiohead creep", creep)).toBe(true);
   expect(plainlyFound("creep by coldplay", creep)).toBe(false);
+  expect(plainlyFound("creep by radiohead", { title: "Creep" })).toBe(false);
+  expect(plainlyFound("dont stop", { title: "Don’t Stop" })).toBe(true);
+  expect(plainlyFound("deja vu", { title: "Déjà Vu" })).toBe(true);
   const one = { title: "One", artist: "U2" };
   expect(plainlyFound("one by u2", one)).toBe(true);
   expect(plainlyFound("one by u3", one)).toBe(false);
   const twentyTwo = { title: "22", artist: "Taylor Swift" };
   expect(plainlyFound("22 taylor swift", twentyTwo)).toBe(true);
   expect(plainlyFound("21 taylor swift", twentyTwo)).toBe(false);
+});
+
+test("artist names, fragments and other versions go to the agent", () => {
+  const song = { title: "Birds of a Feather", artist: "Billie Eilish" };
+  for (const query of [
+    "billie eilish",
+    "birds",
+    "feather by billie eilish",
+    "birds of a",
+    "feather of a birds",
+    "birds of a feather live",
+  ])
+    expect(plainlyFound(query, song)).toBe(false);
+  expect(plainlyFound("creep", { title: "Creep (Live)" })).toBe(false);
+  expect(plainlyFound("blueberry", { title: "Blueberry Faygo" })).toBe(false);
 });
 
 test("small talk, steering and nonsense get a fixed answer", () => {
@@ -433,11 +457,11 @@ test("a song by name is added when the search plainly found it", async () => {
     await runMentionCommand(
       coordinator,
       "U1",
-      { type: "play", query: "bluebrry" },
+      { type: "play", query: "bluebrry faygo" },
       agent,
     ),
   ).toEqual({ ok: true, text: "Added *Blueberry Faygo* by Lil Mosey." });
-  // a name the search can't place is the agent's
+  // The agent gets the actual results, including references it can queue.
   expect(
     await runMentionCommand(
       coordinator,
@@ -445,7 +469,20 @@ test("a song by name is added when the search plainly found it", async () => {
       { type: "play", query: "orange juice" },
       agent,
     ),
-  ).toMatchObject({ agent: true });
+  ).toEqual({
+    searchForAgent: {
+      query: "orange juice",
+      results: [
+        { kind: "album", title: "Albums first", reference: "album_1" },
+        {
+          kind: "song",
+          title: "Something Else",
+          artist: "Someone",
+          reference: "song_2",
+        },
+      ],
+    },
+  });
   // with no agent, the first song found is added
   expect(
     await runMentionCommand(coordinator, "U1", {
@@ -454,4 +491,24 @@ test("a song by name is added when the search plainly found it", async () => {
     }),
   ).toMatchObject({ ok: true });
   expect(added).toEqual(["song_1", "song_2"]);
+});
+
+test("an empty search goes to the agent but a denied search stops there", async () => {
+  const play = (search: unknown) =>
+    runMentionCommand(
+      {
+        primeManager: async () => {},
+        agentSearchTracks: async () => search,
+      } as unknown as Coordinator,
+      "U1",
+      { type: "play", query: "creep" },
+      { agentAvailable: true },
+    );
+  expect(await play({ ok: true, results: [] })).toEqual({
+    searchForAgent: { query: "creep", results: [] },
+  });
+  expect(await play({ ok: false, error: "Join the huddle." })).toEqual({
+    ok: false,
+    text: "Join the huddle.",
+  });
 });

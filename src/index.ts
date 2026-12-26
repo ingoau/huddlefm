@@ -29,7 +29,11 @@ import {
   runAgentCommand,
   stripMentions,
 } from "./agent.ts";
-import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
+import {
+  parseMentionCommand,
+  runMentionCommand,
+  type MentionSearch,
+} from "./mention-commands.ts";
 import { PrerenderCache } from "./prerender-cache.ts";
 import { loadConfig } from "./config.ts";
 import {
@@ -3414,13 +3418,14 @@ function handleHuddleEvent(event: HuddleEvent) {
           ok: false,
           text: "Unknown command. Mention me with `help` for commands or without a command to repost the player.",
         };
-        const askAgent = () =>
+        const askAgent = (initialSearch?: MentionSearch) =>
           agentConfigured()
             ? runAgentCommand({
                 coordinator,
                 userId: event.userId,
                 text: event.text,
                 botUserId,
+                initialSearch,
               })
             : Promise.resolve(unrecognised);
         if (command) {
@@ -3429,7 +3434,11 @@ function handleHuddleEvent(event: HuddleEvent) {
           void runMentionCommand(coordinator, event.userId, command, {
             agentAvailable: agentConfigured(),
           })
-            .then((reply) => (reply.agent ? askAgent() : reply))
+            .then((reply) =>
+              "searchForAgent" in reply
+                ? askAgent(reply.searchForAgent)
+                : reply,
+            )
             .then(answer)
             .catch(
               failed("mention_command_failed", "Could not run mention command"),

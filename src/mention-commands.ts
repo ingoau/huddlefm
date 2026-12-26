@@ -2,12 +2,13 @@ import type { Coordinator } from "./coordinator.ts";
 import { escape } from "./coordinator-ui.ts";
 import { logger } from "./logger.ts";
 import type { LoopMode, MediaMode } from "./store.ts";
+import { normalizeToken, type SearchResult } from "./tracks.ts";
 
 const log = logger.child({ component: "mention-commands" });
 
 // Mentions are read as commands first: a message that is exactly one of these
 // phrases runs straight away, with no AI call. So do a single song asked for
-// with "play" ("play blueberry", when the search plainly finds it), small talk,
+// with "play" ("play Creep", when the search plainly finds it), small talk,
 // attempts to steer the agent and out-of-range numbers, which get a short fixed
 // answer. Anything else goes to the agent, which searches for what's asked and
 // adds it, and is there for what these can't say, like adding several songs.
@@ -33,7 +34,7 @@ export type MentionCommand =
   | { type: "host" }
   | { type: "add"; url: string }
   /**
-   * One song by name ("play blueberry"), added as the agent would: the first
+   * One song by name ("play Creep"), added as the agent would: the first
    * song the search finds. With the agent set up, it only counts when that
    * song is plainly the one typed; otherwise the agent takes the message.
    */
@@ -346,7 +347,7 @@ const playPattern =
 const notOneSong = [
   /\b(and|then|also|plus)\b/,
   /\b(songs|tracks|albums?|playlists?|music|stuff|tunes|vibes?|mix)\b/,
-  /^(something|anything|some|more|a song|a track|another|random|the next)\b/,
+  /^(something|anything|some|more|(?:a|any) (?:song|track)|another|random|the next)\b/,
   /\b(similar|like this|like that|next|now|first|last|instead)\b/,
   /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|a few|a couple|several)\s+(songs?|tracks?|more|times|of)\b/,
   /https?:|</,
@@ -639,54 +640,40 @@ export function parseMentionCommand(
   return song && { type: "play", ...song };
 }
 
-// Words that join a song's name to its artist, which the title won't have.
-const joiners = new Set([
-  "by",
-  "from",
-  "the",
-  "a",
-  "an",
-  "of",
-  "ft",
-  "feat",
-  "featuring",
-  "with",
-  "song",
-  "track",
-]);
+// Match the way normalizeCommand reads apostrophes, then fold accents and
+// punctuation the same way the catalog does.
+const songName = (text: string) => normalizeToken(text.replace(/[‘’']/g, ""));
 
 /**
- * Whether `found` is plainly the song typed: every word of the query but the
- * joining ones ("by", "the") is in its title or artist. Long words may have a
- * typo; short ones, like "U2" or "22", have to be there exactly.
+ * Require the whole title in order, optionally with the artist. Allow one
+ * typo in a longer word. An artist alone or a fragment of a title is too
+ * little to choose a song on the user's behalf.
  */
 export function plainlyFound(
   query: string,
   found: { title: string; artist?: string },
 ) {
-  const words = normalizeCommand(`${found.title} ${found.artist ?? ""}`).split(
-    " ",
+  const request = songName(query);
+  const title = songName(found.title);
+  const artist = songName(found.artist ?? "");
+  if (!request || !title || request === artist) return false;
+  const words = request.split(" ");
+  const matches = (phrase: string) =>
+    (phraseTypos(words, phrase.split(" "), false) ?? Infinity) <= 1;
+  if (matches(title)) return true;
+  if (!artist) return false;
+  return (
+    matches(`${title} by ${artist}`) ||
+    matches(`${title} from ${artist}`) ||
+    matches(`${title} ${artist}`) ||
+    matches(`${artist} ${title}`)
   );
-  const asked = query.split(" ").filter((word) => word && !joiners.has(word));
-  if (!asked.length) return false;
-  return asked.every((word) => {
-    if (word.length < 4) return words.includes(word);
-    const limit = Math.max(1, typosAllowed(word.length));
-    return words.some(
-      (candidate) =>
-        candidate === word ||
-        candidate.startsWith(word) ||
-        typoDistance(word, candidate, limit) <= limit,
-    );
-  });
 }
 
-type Outcome = {
-  ok: boolean;
-  text: string;
-  /** Not handled here after all: the agent should take the message. */
-  agent?: boolean;
-};
+export type MentionSearch = { query: string; results: SearchResult[] };
+
+type Outcome =
+  { ok: boolean; text: string } | { searchForAgent: MentionSearch };
 
 const failure = (result: { ok: false; error?: unknown }): Outcome => ({
   ok: false,
@@ -745,7 +732,7 @@ export async function runMentionCommand(
     );
     return { ok: false, text: "I couldn't do that. Try again in a moment." };
   }
-  if (outcome.agent) return outcome;
+  if ("searchForAgent" in outcome) return outcome;
   // Say what a typo was taken for, so a wrong guess is plain to see.
   return command.readAs
     ? { ...outcome, text: `${outcome.text} (Read as \`${command.readAs}\`.)` }
@@ -933,7 +920,9 @@ async function runCommand(
         options.agentAvailable &&
         (!song || !plainlyFound(command.query, song))
       )
-        return { ok: false, text: "", agent: true };
+        return {
+          searchForAgent: { query: command.query, results: search.results },
+        };
       if (!song)
         return {
           ok: false,
