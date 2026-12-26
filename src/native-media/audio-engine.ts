@@ -284,7 +284,7 @@ export class AudioEngine {
   private kept = new Set<string>();
   /** Stored packets that came before their deck. */
   private pendingPackets = new Map<string, StoredPackets>();
-  /** Times each entry's source was swapped, so late packets can be dropped. */
+  /** Times each entry's deck was dropped, so late packets can be too. */
   private replacedSources = new Map<string, number>();
   /** The deck stored packets are playing, if any. */
   private storedDeck: Deck | undefined;
@@ -375,8 +375,7 @@ export class AudioEngine {
     this.currentOutro = undefined;
     this.currentFadeOut = 0;
     this.listedDuration = undefined;
-    for (const deck of this.decks.values()) deck.close();
-    this.decks.clear();
+    for (const deck of this.decks.values()) this.discard(deck);
     this.storedDeck = undefined;
     this.steadySince = undefined;
   }
@@ -479,14 +478,7 @@ export class AudioEngine {
   ) {
     const existing = this.decks.get(entryId);
     if (existing?.url === url) return existing;
-    if (existing) {
-      existing.close();
-      this.replacedSources.set(
-        entryId,
-        (this.replacedSources.get(entryId) ?? 0) + 1,
-      );
-      this.pendingPackets.delete(entryId);
-    }
+    if (existing) this.discard(existing);
     const deck = new Deck(
       entryId,
       url,
@@ -516,10 +508,7 @@ export class AudioEngine {
       );
     }
     for (const [entryId, deck] of this.decks)
-      if (!keep.has(entryId)) {
-        deck.close();
-        this.decks.delete(entryId);
-      }
+      if (!keep.has(entryId)) this.discard(deck);
     this.kept = new Set(entries.map((entry) => entry.entryId));
     this.rewindKept();
   }
@@ -549,10 +538,24 @@ export class AudioEngine {
       } catch {
         // This runs from the pacer: a decoder that can't be started is
         // dropped, and going back to the track opens it afresh.
-        deck.close();
-        this.decks.delete(entryId);
+        this.discard(deck);
       }
     }
+  }
+
+  /**
+   * Closes `deck` and forgets it. Packets still loading for it are dropped,
+   * since a later deck for the same entry may play another file.
+   */
+  private discard(deck: Deck) {
+    const { entryId } = deck;
+    deck.close();
+    this.decks.delete(entryId);
+    this.pendingPackets.delete(entryId);
+    this.replacedSources.set(
+      entryId,
+      (this.replacedSources.get(entryId) ?? 0) + 1,
+    );
   }
 
   private play(message: Record<string, any>) {

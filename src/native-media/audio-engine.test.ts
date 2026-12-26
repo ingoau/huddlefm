@@ -756,10 +756,18 @@ describe("stored packets", () => {
   }
 
   test("a duck takes over as soon as the decoder is ready", async () => {
-    const { engine, run } = await storedAndChanging();
+    const { engine } = await storedAndChanging();
+    // Live at once, without waiting out the usual lead, and audible.
+    const live = () => {
+      expect(engine.storedPacket(960)).toBeUndefined();
+      return Math.max(...engine.render(960).map(Math.abs));
+    };
     engine.applyDuck({ gain: 0.15, rampSeconds: 0.12 });
-    // Live at once, without waiting out the usual lead.
-    expect(run(0.04)).toEqual([null, null]);
+    const first = live();
+    for (let frame = 0; frame < 50; frame++) live();
+    const ducked = live();
+    expect(ducked).toBeGreaterThan(0);
+    expect(first).toBeGreaterThan(ducked);
   });
 
   test("a decoder that can't be opened is a track error", async () => {
@@ -799,6 +807,18 @@ describe("stored packets", () => {
     engine.handle(play("a", { duration: 10 }));
     engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
     engine.handle(play("a", { duration: 10, url: "file:///media/swapped" }));
+    await Bun.sleep(0);
+    expect(run(1).every((packet) => packet === null)).toBeTrue();
+  });
+
+  test("drop packets that load after the entry's deck is pruned", async () => {
+    const { engine, run } = storedSetup();
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    engine.handle(play("b", { duration: 10 }));
+    engine.handle({ type: "preload", entries: [] });
+    engine.handle(play("a", { duration: 10, url: "file:///media/other" }));
     await Bun.sleep(0);
     expect(run(1).every((packet) => packet === null)).toBeTrue();
   });
