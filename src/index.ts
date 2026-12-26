@@ -32,7 +32,12 @@ import {
 import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
 import { PrerenderCache } from "./prerender-cache.ts";
 import { loadConfig } from "./config.ts";
-import { Coordinator, type OpeningPick, pickOpening } from "./coordinator.ts";
+import {
+  Coordinator,
+  type OpeningPick,
+  PendingPlayerRemovals,
+  pickOpening,
+} from "./coordinator.ts";
 import { parseLikeValue, settingsMessageView } from "./coordinator-ui.ts";
 import { safeError } from "./error-message.ts";
 import { fileResponse } from "./file-response.ts";
@@ -71,12 +76,15 @@ import {
   type JoinSource,
 } from "./session-limits.ts";
 import { SlackAppAdapter, type Interaction } from "./slack-app.ts";
+import { slackAppTokens } from "./slack-setup.ts";
 import {
   SlackHuddleAdapter,
+  afterHuddleStartup,
   huddleHasParticipant,
   roomOwnsThread,
   verifySlackIdentity,
   type ChimeBootstrap,
+  type HuddleEvent,
   type JoinedHuddle,
 } from "./slack-huddle.ts";
 import {
@@ -85,7 +93,7 @@ import {
   parseIntegrationMessage,
 } from "./integration.ts";
 import { playWindowMs, skipWindowMs } from "./fatigue.ts";
-import { Store, type SavedSession } from "./store.ts";
+import { resumeDeadline, Store, type SavedSession } from "./store.ts";
 import { StreamRelay } from "./stream-relay.ts";
 import { forgetPreparedMedia, TrackCatalog } from "./tracks.ts";
 import { Jellyfin } from "./jellyfin.ts";
@@ -106,11 +114,32 @@ const resumeTtlMs = 3 * 60_000;
 // Media on a media host plays on through a restart for as long as the host
 // waits for the app (MEDIA_HOST_ORPHAN_MINUTES, 10 by default).
 const hostedResumeTtlMs = 10 * 60_000;
+// A session a crash or power cut interrupted saved no deadline. It is kept if
+// the app is back within this long of when it was last known alive, which a
+// heartbeat keeps current while it plays; its resume window then starts once
+// Slack can be reached again.
+const interruptedResumeLimitMs = 30 * 60_000;
+const sessionHeartbeatMs = 60_000;
 const log = logger.child({ component: "app" });
 process.on("uncaughtExceptionMonitor", (err) => {
   log.fatal({ event: "uncaught_exception", err }, "Uncaught exception");
   flushLogs();
 });
+/**
+ * Awaits startup work the app cannot run without. Its failure ends the app,
+ * said as such, rather than reaching the top-level await unhandled, which Bun
+ * reports as an uncaught exception. Network outages never get here: startup
+ * waits them out.
+ */
+async function startupStep<T>(step: string, work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (err) {
+    log.fatal({ event: "startup_failed", step, err }, "Startup failed");
+    flushLogs();
+    process.exit(1);
+  }
+}
 // Bun exits on a rejection nothing handles, which would take every huddle
 // down for one session's stray failure. A listener keeps the process up.
 process.on("unhandledRejection", (reason) => {
@@ -138,9 +167,15 @@ log.info(
   { event: "startup_started", bunVersion: Bun.version },
   "HuddleFM startup started",
 );
-const config = loadConfig();
-for (const warning of [...config.warnings, ...config.rolePermissions.warnings])
+const settings = loadConfig();
+for (const warning of [
+  ...settings.warnings,
+  ...settings.rolePermissions.warnings,
+])
   log.warn({ event: "config_warning" }, warning);
+const store = new Store();
+log.info({ event: "store_opened" }, "Store opened");
+const config = { ...settings, ...(await slackAppTokens(settings, store)) };
 await startAnalytics(
   config.posthogApiKey,
   config.posthogHost,
@@ -173,8 +208,6 @@ captureAnalytics("app.started", {
     lastFmConfigured: Boolean(config.lastFmApiKey && config.lastFmSharedSecret),
   },
 });
-const store = new Store();
-log.info({ event: "store_opened" }, "Store opened");
 // Listening memory past the window the mix looks at has decayed to nothing.
 store.pruneListeningMemory(
   Date.now() - playWindowMs,
@@ -246,9 +279,10 @@ if (mediaHost)
       "Could not reach the media host; sessions are restored once it answers",
     );
   }
+const sessionsLoadedAt = Date.now();
 const saved = store.resumableSessions(
-  Date.now(),
-  resumeTtlMs,
+  sessionsLoadedAt,
+  interruptedResumeLimitMs,
   new Set(hosted.keys()),
 );
 // Media no saved session is waiting for leaves its huddle.
@@ -387,6 +421,19 @@ const userSettings = new UserSettings({
           ),
       );
     },
+    active: (channelId) =>
+      [...runtimes.values()]
+        .find(
+          (runtime) =>
+            runtime.sourceChannelId === channelId &&
+            !runtime.starting &&
+            runtime.coordinator?.isActive(),
+        )
+        ?.coordinator?.activeView(),
+    end: async (sessionId, userId, reason) =>
+      (await activeCoordinators()
+        .find((coordinator) => coordinator.id === sessionId)
+        ?.endFromChannel(userId, reason)) ?? false,
   },
   channelAccess,
 });
@@ -410,6 +457,7 @@ let companions: CompanionChannels;
 let restoreTimer: ReturnType<typeof setInterval> | undefined;
 let canvasTimer: ReturnType<typeof setInterval> | undefined;
 let reconcileTimer: ReturnType<typeof setInterval> | undefined;
+let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 // Follow-up participant checks, one per session, pushed back by each request.
 const participantRecheckTimers = new Map<
   string,
@@ -535,9 +583,15 @@ type Runtime = {
   hostLost?: boolean;
   /** Its coordinator is still starting or resuming. */
   starting?: boolean;
+  joiningPlayer?: Coordinator;
   joinGate?: Gate;
   leaveGate?: Gate;
 };
+
+// The idle player's buttons all carry the session ID. Slack can deliver
+// a click as soon as the post lands, before the audio connection is ready.
+const startingPlayers = new Map<string, Promise<boolean>>();
+const playerRemovals = new PendingPlayerRemovals();
 
 function coordinatorFor(interaction: Interaction) {
   return [...runtimes.values()].find((runtime) =>
@@ -584,8 +638,7 @@ async function welcomeDm(event: {
     if (now - at >= welcomeIntervalMs) welcomedAt.delete(userId);
   if (welcomedAt.has(event.userId)) return;
   welcomedAt.set(event.userId, now);
-  const text =
-    "Hey, I’m HuddleFM, a music bot. I’m automated, so nobody’s going to read what you send here.";
+  const text = "I’m HuddleFM, a music bot. Nobody reads these DMs.";
   await slackApp
     .dm(event.userId, text, {
       channelId: event.channelId,
@@ -595,14 +648,14 @@ async function welcomeDm(event: {
           type: "section",
           text: {
             type: "mrkdwn",
-            text: "*Want to listen to music?* Invite me to a huddle, or mention me in a huddle’s thread while you’re in it. I’ll join and send a player in the thread where you can control stuff and add songs. If the player gets buried, mention me again and I’ll repost it.",
+            text: "Invite me to your huddle or mention me in the thread. I’ll join and post the player there. If it gets buried, mention me again.",
           },
         },
         {
           type: "section",
           text: {
             type: "mrkdwn",
-            text: "*Your settings* live here too: scrobbling, what goes into the huddle mix, and the data I keep about you.",
+            text: "Manage scrobbling, what goes into the huddle mix and your data.",
           },
           accessory: {
             type: "button",
@@ -1377,6 +1430,9 @@ async function joinHuddle(
   }
   const startedAt = Date.now();
   let runtime: Runtime | undefined;
+  let waitingMedia: NativeMediaSession | undefined;
+  let earlyPlayer: Coordinator | undefined;
+  const playerReady = Promise.withResolvers<boolean>();
   let companionChannelId: string | undefined;
   let preparedParticipantIds = [inviterUserId];
   // What Play something will start with is picked and downloaded while the
@@ -1428,22 +1484,45 @@ async function joinHuddle(
         restored: Boolean(restored),
       },
     });
+    // An invitation already identifies the meeting. Fetch its thread and
+    // participant list while checking access, without joining either room.
+    const forcedCompanion = config.forcedCompanionChannelIds.has(channelId);
+    if (!reattach && !mediaHost) {
+      waitingMedia = createMediaSession(() => runtime);
+      waitingMedia.warm();
+    }
+    const invitedRoom =
+      callId && inviteFreeWilly && !reattach && !forcedCompanion
+        ? slackHuddle.prefetchInvitedRoom(callId)
+        : undefined;
+    // The channel access check and the huddle join fetch independent data
+    // from Slack.  Run them concurrently for invited joins: companion
+    // setup does not affect the meeting details, and when the companion
+    // channel is used, joinInvited fetches a fresh participant list either
+    // way.  For non-invited joins (rooms.join by channel), the join itself
+    // may create the huddle and must wait for the access check.
+    const joiningInvited = callId && inviteFreeWilly;
+    const joinPromise =
+      joiningInvited && !reattach
+        ? slackHuddle.joinInvited(channelId, callId, inviteFreeWilly)
+        : undefined;
+    if (joinPromise) void joinPromise.catch(() => {});
     try {
       companionChannelId = await companions.prepare(
         channelId,
         inviterUserId,
-        config.forcedCompanionChannelIds.has(channelId),
+        forcedCompanion,
       );
     } catch (error) {
       // Only an invitation has anything to decline.
-      if (callId && inviteFreeWilly)
+      if (joiningInvited)
         await slackHuddle.decline(channelId, callId).catch(() => {});
       // A restore is tried again, and says so itself if it gives up.
       if (!restored)
         await slackApp
           .dm(
             inviterUserId,
-            `I couldn’t prepare a controls channel, so I didn’t join the huddle: ${safeError(error)}`,
+            `I couldn’t open the controls channel, so I didn’t join. ${safeError(error)}`,
           )
           .catch(() => {});
       log.warn(
@@ -1465,6 +1544,7 @@ async function joinHuddle(
     }
     const reattached = restored ? reattach?.runtime : undefined;
     let joined: JoinedHuddle;
+    let activating: Promise<void> | undefined;
     if (reattached && restored && reattach) {
       runtime = reattached;
       runtimes.set(runtime.bootstrap.sessionId, runtime);
@@ -1479,7 +1559,11 @@ async function joinHuddle(
         if (userId !== botUserId && !config.excludedUserIds.has(userId))
           inFlight.userIds.add(userId);
       if (companionChannelId) {
-        await companions.activate(companionChannelId, preparedParticipantIds);
+        activating = companions.activate(
+          companionChannelId,
+          preparedParticipantIds,
+        );
+        void activating.catch(() => {});
         joined.uiChannelId = companionChannelId;
         joined.uiThreadTs = "";
         joined.companionChannelId = companionChannelId;
@@ -1493,9 +1577,15 @@ async function joinHuddle(
         "Attached to media that played on through the restart",
       );
     } else {
-      joined =
-        callId && inviteFreeWilly
-          ? await slackHuddle.joinInvited(channelId, callId, inviteFreeWilly)
+      joined = joinPromise
+        ? await joinPromise
+        : joiningInvited
+          ? await slackHuddle.joinInvited(
+              channelId,
+              callId!,
+              inviteFreeWilly!,
+              invitedRoom,
+            )
           : await slackHuddle.join(channelId);
       // Joining by channel takes whatever huddle is there now, which may not
       // be the one asked for if it ended in the meantime.
@@ -1509,8 +1599,13 @@ async function joinHuddle(
       for (const userId of joined.participantIds)
         if (userId !== botUserId && !config.excludedUserIds.has(userId))
           inFlight.userIds.add(userId);
+      // Invite participants to the companion channel while Chime connects.
       if (companionChannelId) {
-        await companions.activate(companionChannelId, preparedParticipantIds);
+        activating = companions.activate(
+          companionChannelId,
+          preparedParticipantIds,
+        );
+        void activating.catch(() => {});
         joined.uiChannelId = companionChannelId;
         joined.uiThreadTs = "";
         joined.companionChannelId = companionChannelId;
@@ -1536,9 +1631,10 @@ async function joinHuddle(
         sourceChannelId: channelId,
         callId: joined.huddleCallId,
         bootstrap,
-        media: createMediaSession(() => runtime),
+        media: waitingMedia ?? createMediaSession(() => runtime),
         heldPresence: [],
       };
+      waitingMedia = undefined;
       runtimes.set(bootstrap.sessionId, runtime);
       log.debug(
         {
@@ -1549,8 +1645,74 @@ async function joinHuddle(
         },
         "Media runtime created",
       );
+    }
+    const bootstrap = runtime.bootstrap;
+    const createCoordinator = () =>
+      new Coordinator(
+        joined,
+        inviterUserId,
+        botUserId,
+        slackApp,
+        store,
+        catalog,
+        lyrics,
+        audit,
+        { ...config, prerender },
+        bootstrap.bridgeToken,
+        (message) => void runtime?.media.send(message),
+        async () => {
+          // Media that is gone has nothing to say on its way out.
+          if (!runtime!.media.connected) return discardRuntime(runtime!);
+          const gate = (runtime!.leaveGate = Promise.withResolvers<void>());
+          const timer = setTimeout(gate.resolve, 5_000);
+          try {
+            await gate.promise;
+          } finally {
+            clearTimeout(timer);
+            runtime!.leaveGate = undefined;
+          }
+          await discardRuntime(runtime!);
+        },
+        restored,
+        scrobbling,
+        scheduleCanvasUpdate,
+        (sessionId, participantIds) => {
+          scheduleEndCleanup(sessionId);
+          if (joined.companionChannelId)
+            companions.endSession(
+              sessionId,
+              joined.companionChannelId,
+              participantIds,
+            );
+        },
+        (sessionId, postedChannelId, messageTs) => {
+          if (joined.companionChannelId === postedChannelId)
+            companions.recordMessage(sessionId, postedChannelId, messageTs);
+        },
+        recommendations,
+        workspaceAdmins,
+        channelManagers,
+        () =>
+          [...runtimes.values()].filter((other) => other.coordinator?.videoMode)
+            .length,
+        jellyfin,
+        wrappedCleanup,
+      );
+    if (!reattached) {
       try {
+        // Post the player in Slack while the media transport connects, so
+        // the controls are visible before Chime is ready.  Keep the
+        // coordinator out of the active session list until media is ready.
+        if (!restored && !mediaHost) {
+          earlyPlayer = createCoordinator();
+          earlyPlayer.autoJoined = autoJoined;
+          earlyPlayer.postInitialPlayer();
+          runtime.joiningPlayer = earlyPlayer;
+          startingPlayers.set(earlyPlayer.id, playerReady.promise);
+        }
         await joinMedia(runtime);
+        if (earlyPlayer && shuttingDown)
+          throw new Error("HuddleFM is shutting down");
         log.info(
           {
             event: "media_joined",
@@ -1562,59 +1724,18 @@ async function joinHuddle(
       } catch (error) {
         await discardRuntime(runtime);
         throw error;
+      } finally {
+        runtime.joiningPlayer = undefined;
       }
     }
-    const bootstrap = runtime.bootstrap;
-    const coordinator = (runtime.coordinator = new Coordinator(
-      joined,
-      inviterUserId,
-      botUserId,
-      slackApp,
-      store,
-      catalog,
-      lyrics,
-      audit,
-      { ...config, prerender },
-      bootstrap.bridgeToken,
-      (message) => void runtime?.media.send(message),
-      async () => {
-        // Media that is gone has nothing to say on its way out.
-        if (!runtime!.media.connected) return discardRuntime(runtime!);
-        const gate = (runtime!.leaveGate = Promise.withResolvers<void>());
-        const timer = setTimeout(gate.resolve, 5_000);
-        try {
-          await gate.promise;
-        } finally {
-          clearTimeout(timer);
-          runtime!.leaveGate = undefined;
-        }
-        await discardRuntime(runtime!);
-      },
-      restored,
-      scrobbling,
-      scheduleCanvasUpdate,
-      (sessionId, participantIds) => {
-        scheduleEndCleanup(sessionId);
-        if (joined.companionChannelId)
-          companions.endSession(
-            sessionId,
-            joined.companionChannelId,
-            participantIds,
-          );
-      },
-      (sessionId, postedChannelId, messageTs) => {
-        if (joined.companionChannelId === postedChannelId)
-          companions.recordMessage(sessionId, postedChannelId, messageTs);
-      },
-      recommendations,
-      workspaceAdmins,
-      channelManagers,
-      () =>
-        [...runtimes.values()].filter((other) => other.coordinator?.videoMode)
-          .length,
-      jellyfin,
-      wrappedCleanup,
-    ));
+    // Companion member invites started before joinMedia; finish them now.
+    if (activating) await activating;
+    // Media that died while companion activation was pending has nothing
+    // for the coordinator to work with.
+    if (!runtime.media.connected)
+      throw new Error("Media ended while companion activation was pending");
+    const coordinator = (runtime.coordinator =
+      earlyPlayer ?? createCoordinator());
     inFlightJoins.delete(inFlight);
     if (opening) coordinator.holdOpening(opening);
     coordinator.autoJoined = autoJoined;
@@ -1650,6 +1771,9 @@ async function joinHuddle(
         coordinator.id,
         coordinator.participantIds(),
       );
+      // Events during the handshake have no coordinator to receive them.
+      // Reconcile in the background as soon as the player is available.
+      if (!reattached) void reconcileParticipants(runtime);
       // A restored player that moved out of its companion channel leaves it,
       // and its members and messages are cleared up as at an end.
       if (
@@ -1703,8 +1827,17 @@ async function joinHuddle(
     // this by the block itself.
     const blocked = store.channelBlock(channelId);
     if (blocked) await coordinator.channelBlocked(blocked.blockedBy);
+    playerReady.resolve(!blocked);
     return { sessionId: coordinator.id, huddleId: joined.huddleId };
   } catch (err) {
+    if (earlyPlayer)
+      background(
+        "remove_failed_player",
+        playerRemovals.discard(
+          earlyPlayer,
+          source === "invite" && !shuttingDown ? inviterUserId : undefined,
+        ),
+      );
     opening?.abort();
     if (companionChannelId)
       companions.abortSetup(companionChannelId, preparedParticipantIds);
@@ -1744,9 +1877,12 @@ async function joinHuddle(
     });
     throw err;
   } finally {
+    playerReady.resolve(false);
+    if (earlyPlayer) startingPlayers.delete(earlyPlayer.id);
     joiningChannels.delete(channelId);
     if (callId) joiningCalls.delete(callId);
     inFlightJoins.delete(inFlight);
+    if (waitingMedia) background("discard_unused_media", waitingMedia.close());
   }
 }
 
@@ -2230,7 +2366,7 @@ async function endedBeforeConfirming(interaction: Interaction) {
   const choice = interaction.state.save_to?.choice?.selected_option?.value;
   const ended =
     choice && choice !== "none"
-      ? "The session had already ended, so it was not saved."
+      ? "Session already ended. Nothing saved."
       : "The session has already ended.";
   // Nor kept out of its huddle, which another session may have by now.
   const block = Boolean(
@@ -2240,9 +2376,7 @@ async function endedBeforeConfirming(interaction: Interaction) {
     .updateModal(
       interaction.previousViewId,
       undefined,
-      settingsMessageView(
-        block ? `${ended} HuddleFM wasn’t kept out of this huddle.` : ended,
-      ),
+      settingsMessageView(block ? `${ended} HuddleFM wasn’t blocked.` : ended),
     )
     .catch((error) =>
       log.warn(
@@ -2263,7 +2397,7 @@ async function endedScrobblingPrompt(interaction: Interaction) {
   await slackApp
     .replaceOriginal(
       interaction.responseUrl,
-      "That HuddleFM session has ended, so there is nothing left to scrobble.",
+      "That session ended. There’s nothing left to scrobble.",
     )
     .catch((error) =>
       log.warn(
@@ -2297,7 +2431,7 @@ async function undoLike(interaction: Interaction) {
       !like
         ? "That undo is no longer valid."
         : removed
-          ? "Undone. That song is back to where it was in your recommendations."
+          ? "Undone. This song is back where it was in your recommendations."
           : "That like is already undone.",
     )
     .catch((error) =>
@@ -2363,7 +2497,7 @@ async function restoreEndedSession(interaction: Interaction) {
         },
         "Manual restore refused because the user is not in the huddle",
       );
-      await notify("Join the huddle first, then I can restore that session.");
+      await notify("Join the huddle to restore this session.");
       return;
     }
     const result = await joinHuddle(
@@ -2536,9 +2670,7 @@ async function joinMentionedHuddle(
       },
       "Huddle join refused because the user is not in the huddle",
     );
-    await notify(
-      "Join the huddle first, then mention me and I’ll bring the music.",
-    );
+    await notify("Join the huddle first, then mention me.");
     return false;
   }
   const result = await joinHuddle(event.channelId, event.userId, {
@@ -2826,6 +2958,36 @@ const server = Bun.serve({
         return Response.json({ ok: sent });
       },
     },
+    "/play": {
+      POST: async (request: Request) => {
+        const denied = controlDenied(request, config.localControlToken);
+        if (denied) return denied;
+        const runtime = selectedRuntime(request);
+        if (runtime instanceof Response) return runtime;
+        const coordinator = runtime?.coordinator;
+        if (!coordinator)
+          return Response.json({ error: "No active session" }, { status: 400 });
+        const { url, userId } = (await request.json()) as {
+          url?: string;
+          userId?: string;
+        };
+        if (!url)
+          return Response.json({ error: "Missing url" }, { status: 400 });
+        const actor = userId ?? botUserId;
+        const startedAt = Date.now();
+        const result = await coordinator.agentAdd(actor, url);
+        const durationMs = Date.now() - startedAt;
+        log.info(
+          {
+            event: "local_play_requested",
+            ok: result.ok,
+            durationMs,
+          },
+          "Local control requested track play",
+        );
+        return Response.json({ ...result, durationMs });
+      },
+    },
     "/leave": {
       POST: async (request: Request) => {
         const denied = controlDenied(request, config.localControlToken);
@@ -2895,6 +3057,11 @@ function handleMediaMessage(runtime: Runtime, message: MediaMessage) {
     return;
   }
   const ownSession = message.sessionId === runtime.bootstrap.sessionId;
+  if (message.type === "join_accepted") {
+    if (ownSession && runtime.joinGate && !shuttingDown)
+      runtime.joiningPlayer?.postInitialPlayer();
+    return;
+  }
   // Client mods' messages say nothing about the media connection.
   if (message.type === "data_message") {
     if (ownSession) runtime.coordinator?.dataMessage(message.details);
@@ -2965,14 +3132,27 @@ function selectedRuntime(request: Request) {
   );
 }
 
-// Slack's identity, the track catalog and the Slack app's socket need
-// nothing of one another, so they start together. An action that comes in
-// before the rest is ready waits for it; no session runs until then.
+// Both Slack sockets can connect while we verify the identity and start the
+// catalog. Early interactions and invitations must wait for those checks.
 const started = Promise.withResolvers<void>();
 slackApp.onSuggestion = (interaction) =>
   coordinatorFor(interaction)?.suggestions(interaction) ?? Promise.resolve([]);
 slackApp.onAction = async (interaction) => {
   await started.promise;
+  const ready = startingPlayers.get(interaction.value);
+  if (ready) {
+    // Modal trigger IDs expire in three seconds. Don't replay a click
+    // after a stalled connection, or dispatch it against a failed join.
+    const joined = await Promise.race([ready, Bun.sleep(1_500)]);
+    if (joined === undefined)
+      return slackApp.ephemeral(
+        interaction.channelId,
+        interaction.userId,
+        "Still joining. Try again in a moment.",
+        interaction.threadTs,
+      );
+    if (!joined) return;
+  }
   if (
     interaction.actionId === WRAPPED_ACTION_ID ||
     interaction.actionId === WRAPPED_OPEN_URL_ACTION_ID
@@ -2993,7 +3173,7 @@ slackApp.onAction = async (interaction) => {
         .ephemeral(
           interaction.channelId,
           interaction.userId,
-          "HuddleFM Wrapped is currently turned off.",
+          "HuddleFM Wrapped is off.",
           coordinatorFor(interaction)?.room.uiThreadTs ?? interaction.threadTs,
         )
         .catch(() => {});
@@ -3009,11 +3189,23 @@ slackApp.onAction = async (interaction) => {
         : (coordinatorFor(interaction)?.action(interaction) ??
           endedBeforeConfirming(interaction));
 };
-[botUserId] = await Promise.all([
-  verifySlackIdentity(config),
-  catalog.initialize(),
-  slackApp.start(),
-]);
+const initialRestore = Promise.withResolvers<void>();
+const huddleConnected = slackHuddle.start(
+  afterHuddleStartup(
+    handleHuddleEvent,
+    started.promise,
+    initialRestore.promise,
+  ),
+);
+const huddleReady = startupStep("slack_huddle_connect", huddleConnected);
+[botUserId] = await startupStep(
+  "connect",
+  Promise.all([
+    verifySlackIdentity(config),
+    catalog.initialize(),
+    slackApp.start(),
+  ]),
+);
 companions = new CompanionChannels(store, slackHuddle, slackApp, botUserId);
 companions.start();
 for (const sessionId of saved.expiredIds) {
@@ -3026,7 +3218,16 @@ started.resolve();
 // tracked participants are reconciled with Slack's actual huddle membership.
 slackHuddle.onConnected = reconcileAllParticipants;
 reconcileTimer = setInterval(reconcileAllParticipants, 60_000);
-await slackHuddle.start((event) => {
+heartbeatTimer = setInterval(
+  () =>
+    store.touchSessions(
+      [...runtimes.values()].flatMap((runtime) =>
+        runtime.coordinator ? [runtime.coordinator.id] : [],
+      ),
+    ),
+  sessionHeartbeatMs,
+);
+function handleHuddleEvent(event: HuddleEvent) {
   if (event.type === "DirectMessage") {
     void handleIntegrationDm(event).catch((error) =>
       log.warn(
@@ -3157,7 +3358,7 @@ await slackHuddle.start((event) => {
           mentionedInHuddleThread && coordinator.hasParticipant(event.userId);
         // Someone who turned controls channels off may only hear this in a
         // DM, where "here" isn't the thread.
-        const hint = `Player controls are in <#${companionId}>. Mention me ${optedOut ? "in the huddle’s thread" : "here"} with a request to control the session.`;
+        const hint = `The player is in <#${companionId}>. You can also mention me ${optedOut ? "in the huddle thread" : "here"} with a command.`;
         if (mentionedInHuddleThread && companionId) {
           void (
             asked
@@ -3211,7 +3412,7 @@ await slackHuddle.start((event) => {
         };
         const unrecognised = {
           ok: false,
-          text: "I didn’t recognise that command. Mention me with `help` to see what I can do, or with nothing else to bring the player to the bottom of the thread.",
+          text: "Unknown command. Mention me with `help` for commands or without a command to repost the player.",
         };
         const askAgent = () =>
           agentConfigured()
@@ -3323,15 +3524,30 @@ await slackHuddle.start((event) => {
     verifyLeave(runtime);
   }
   if (event.type === "HuddleEnded") void runtime.coordinator.endFromSlack();
-});
+}
+await huddleReady;
 if (config.canvasId) {
   void updateCanvas();
   canvasTimer = setInterval(() => void updateCanvas(), 15 * 60_000);
 }
 for (const session of store.restorableSessions())
   scheduleEndCleanup(session.id);
-for (const session of saved.sessions) pendingRestores.set(session.id, session);
+// Slack is reachable now. However long that took, as after a power cut, each
+// saved session's window to be restored starts from here.
+const restoresReadyAt = Date.now();
+for (const session of saved.sessions) {
+  session.resumeUntil = resumeDeadline(session, {
+    loadedAt: sessionsLoadedAt,
+    readyAt: restoresReadyAt,
+    ttlMs: mediaHost ? hostedResumeTtlMs : resumeTtlMs,
+  });
+  // Kept, so a restart while it waits to be restored leaves it its window.
+  store.extendResumeDeadline(session.id, session.resumeUntil);
+  pendingRestores.set(session.id, session);
+}
 await retryRestores();
+// An early invite must not reserve a huddle ahead of its saved session.
+initialRestore.resolve();
 if (pendingRestores.size)
   restoreTimer ??= setInterval(
     () => background("retry_restores", retryRestores()),
@@ -3410,6 +3626,7 @@ async function shutdownSteps() {
   clearInterval(canvasTimer);
   clearTimeout(canvasDelay);
   clearInterval(reconcileTimer);
+  clearInterval(heartbeatTimer);
   for (const timer of participantRecheckTimers.values()) clearTimeout(timer);
   participantRecheckTimers.clear();
   companions.stop();
@@ -3433,7 +3650,13 @@ async function shutdownSteps() {
   await Promise.allSettled(
     [...runtimes.values()].map(async (runtime) => {
       const coordinator = runtime.coordinator;
-      if (!coordinator) return runtime.media.close();
+      if (!coordinator) {
+        await Promise.allSettled([
+          runtime.joiningPlayer?.discardInitialPlayer(),
+          runtime.media.close(),
+        ]);
+        return;
+      }
       // On a media host the music plays on, and this app attaches to it
       // again once it is back.
       // Media whose host went is restored by rejoining instead.
@@ -3459,6 +3682,9 @@ async function shutdownSteps() {
   log.debug({ event: "shutdown_server" }, "Stopping server");
   server.stop();
   mediaServer?.stop();
+  // Include failed joins already removed from runtimes. Leave time for the
+  // rest of shutdown if Slack is unresponsive.
+  await Promise.race([playerRemovals.drain(), Bun.sleep(5_000)]);
   log.debug({ event: "shutdown_slack_app" }, "Stopping Slack app");
   await slackApp.stop();
   log.debug(

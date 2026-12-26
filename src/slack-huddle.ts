@@ -1,6 +1,11 @@
 import { logger } from "./logger.ts";
 import type { DuckingMode } from "./store.ts";
 import { timeoutSignal } from "./timeouts.ts";
+import {
+  retryTransient,
+  type RetryOptions,
+  TransientNetworkError,
+} from "./network-retry.ts";
 
 const log = logger.child({ component: "slack-huddle" });
 
@@ -153,18 +158,38 @@ function chimeMeeting(value: unknown, name: string) {
   return meeting;
 }
 
-async function authTest(workspaceUrl: string, token: string, cookie?: string) {
+export async function authTest(
+  workspaceUrl: string,
+  token: string,
+  cookie?: string,
+) {
   const response = await fetch(new URL("/api/auth.test", workspaceUrl), {
     method: "POST",
     headers: cookie ? { cookie: `d=${cookie}` } : undefined,
     body: new URLSearchParams({ token }),
+    signal: timeoutSignal("auth.test", 15_000),
   });
-  const result = (await response.json()) as {
+  // Slack answers a bad token with `ok: false`; an outage, or something on
+  // the way that is not Slack yet, answers with an error status or a page.
+  if (response.status === 429 || response.status >= 500)
+    throw new TransientNetworkError(
+      `auth.test answered HTTP ${response.status}`,
+    );
+  let result: {
     ok?: boolean;
     error?: string;
     user_id?: string;
     team_id?: string;
   };
+  try {
+    result = (await response.json()) as typeof result;
+  } catch (error) {
+    // A page in place of Slack's answer is something on the way, such as a
+    // captive portal, unless the request itself was wrong.
+    const message = `auth.test answered HTTP ${response.status} without JSON`;
+    if (response.status >= 400) throw new Error(message, { cause: error });
+    throw new TransientNetworkError(message, { cause: error });
+  }
   return { ...result, status: response.status };
 }
 
@@ -308,12 +333,57 @@ export function companionPostingPrefs(userId: string) {
   };
 }
 
+/** Membership and control events can run during recovery, but starting
+ * another session must wait for the saved sessions to claim their calls. */
+export function afterHuddleStartup(
+  handle: (event: HuddleEvent) => void,
+  ready: Promise<void>,
+  restored: Promise<void>,
+) {
+  let started = false;
+  let recovered = false;
+  const pending = new Set<
+    Extract<HuddleEvent, { type: "HuddleInvited" | "HuddleStarted" }>
+  >();
+  void ready.then(() => {
+    started = true;
+  });
+  void restored.then(() => {
+    recovered = true;
+  });
+  return (event: HuddleEvent) => {
+    const join =
+      event.type === "HuddleInvited" || event.type === "HuddleStarted";
+    // An end can arrive while the first restore pass is still joining
+    // other calls. Keep forwarding it to any already restored session.
+    if (event.type === "HuddleEnded") {
+      for (const queued of pending)
+        if (queued.callId === event.callId) pending.delete(queued);
+    }
+    if (join ? recovered : started) return handle(event);
+    if (join) pending.add(event);
+    void (join ? restored : ready)
+      .then(() => {
+        if (!join || pending.delete(event)) return handle(event);
+      })
+      .catch((err) =>
+        log.warn(
+          { event: "pending_huddle_event_failed", err },
+          "Failed to process an early huddle event",
+        ),
+      );
+  };
+}
+
 export class SlackHuddleAdapter {
   private socket?: WebSocket;
   private pingTimer?: ReturnType<typeof setInterval>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempts = 0;
   private stopping = false;
+  // While start() retries the first connection itself, a failed socket's
+  // close must not also schedule one.
+  private starting = false;
   // Slack answers every ping with a pong, so a link that has answered one is
   // never silent for several ping periods; one that is has been dropped
   // without a close.
@@ -325,6 +395,9 @@ export class SlackHuddleAdapter {
   // `${channelId}:${threadTs}`, used as hints to verify with
   // screenhero.rooms.info without scanning thread history.
   private activeCallsByThread = new Map<string, string>();
+  // A membership event can overtake a speculative room lookup before a
+  // coordinator exists to receive the event.
+  private readonly inviteLookups = new Map<string, symbol>();
   // Fired after every successful (re)connect, so consumers can resync state
   // for events the previous socket may have dropped.
   onConnected?: () => void;
@@ -339,10 +412,19 @@ export class SlackHuddleAdapter {
     },
   ) {}
 
-  async start(onEvent: (event: HuddleEvent) => void) {
+  async start(onEvent: (event: HuddleEvent) => void, retry?: RetryOptions) {
     this.stopping = false;
     this.onEvent = onEvent;
-    await this.connect();
+    this.starting = true;
+    try {
+      await retryTransient(
+        "slack_huddle_connect",
+        () => this.connectUnlessStopped(),
+        retry,
+      );
+    } finally {
+      this.starting = false;
+    }
     log.info({ event: "started" }, "Slack huddle connection started");
   }
 
@@ -352,6 +434,11 @@ export class SlackHuddleAdapter {
     clearTimeout(this.reconnectTimer);
     this.socket?.close();
     log.info({ event: "stopped" }, "Slack huddle connection stopped");
+  }
+
+  private async connectUnlessStopped() {
+    if (this.stopping) throw new Error("Stopped before connecting");
+    await this.connect();
   }
 
   private async connect() {
@@ -449,9 +536,14 @@ export class SlackHuddleAdapter {
           "Slack huddle connection error",
         );
         if (!ready)
-          reject(new Error("Private Slack realtime connection failed"));
+          reject(
+            new TransientNetworkError(
+              "Private Slack realtime connection failed",
+            ),
+          );
       });
       socket.addEventListener("close", (event) => {
+        if (this.socket === socket) this.inviteLookups.clear();
         if (!this.stopping)
           log.warn(
             {
@@ -462,11 +554,16 @@ export class SlackHuddleAdapter {
             },
             "Slack huddle connection closed",
           );
-        this.scheduleReconnect();
+        // A socket another has since replaced has nothing left to reconnect.
+        if (this.socket === socket) this.scheduleReconnect();
         // A close before hello raises no error event; without this the caller
         // would wait forever. The reconnect is already scheduled above.
         if (!ready)
-          reject(new Error("Private Slack realtime connection closed early"));
+          reject(
+            new TransientNetworkError(
+              "Private Slack realtime connection closed early",
+            ),
+          );
       });
     });
     this.onConnected?.();
@@ -494,7 +591,7 @@ export class SlackHuddleAdapter {
 
   private scheduleReconnect() {
     clearInterval(this.pingTimer);
-    if (this.stopping || this.reconnectTimer) return;
+    if (this.stopping || this.starting || this.reconnectTimer) return;
     const delay = Math.min(30_000, 1_000 * 2 ** this.reconnectAttempts++);
     log.warn(
       { event: "reconnect_scheduled", delayMs: delay },
@@ -802,6 +899,12 @@ export class SlackHuddleAdapter {
   }
 
   private trackRealtimeRoom(raw: unknown, normalized?: HuddleEvent) {
+    if (
+      normalized?.type === "MemberJoined" ||
+      normalized?.type === "MemberLeft" ||
+      normalized?.type === "HuddleEnded"
+    )
+      this.inviteLookups.delete(normalized.callId);
     if (normalized?.type === "HuddleStarted") {
       this.rememberActiveCall(
         normalized.channelId,
@@ -933,18 +1036,59 @@ export class SlackHuddleAdapter {
     return joined;
   }
 
+  // The channel check may grant access, or decline the invitation altogether.
+  // Retry a speculative miss after it succeeds, and never record a call here.
+  async prefetchInvitedRoom(callId: string) {
+    const startedAt = Date.now();
+    // Declined invitations never reach joinInvited. Bound their markers,
+    // and use a fresh lookup if an invitation was superseded or evicted.
+    if (this.inviteLookups.size >= maxCachedActiveCalls)
+      this.inviteLookups.clear();
+    const lookup = Symbol();
+    this.inviteLookups.set(callId, lookup);
+    try {
+      const info = await this.roomInfo(callId, 1_500);
+      // Slack can report success before the thread has been created.
+      // Retry after the access check if any required room field is missing.
+      const room = record(info.room);
+      if (
+        info.ok === true &&
+        room?.id === callId &&
+        nonEmptyString(room.created_by) &&
+        nonEmptyString(room.thread_root_ts ?? room.canvas_thread_ts)
+      )
+        return { info, startedAt, lookup };
+      log.debug(
+        { event: "room_prefetch_missed", callId, error: info.error },
+        "Room unavailable before access check",
+      );
+    } catch (err) {
+      log.debug(
+        { event: "room_prefetch_failed", callId, err },
+        "Could not prefetch invited room",
+      );
+    }
+  }
+
   async joinInvited(
     channelId: string,
     callId: string,
     freeWilly: Record<string, unknown>,
+    prefetched?: ReturnType<SlackHuddleAdapter["prefetchInvitedRoom"]>,
   ) {
     const startedAt = Date.now();
     log.info(
       { event: "invite_join_started", channelId, callId },
       "Joining invited Slack huddle",
     );
+    const snapshot = await prefetched;
+    const current =
+      snapshot && this.inviteLookups.get(callId) === snapshot.lookup;
+    if (current) this.inviteLookups.delete(callId);
     const joined = normalizeInvitedJoinResponse(
-      await this.roomInfo(callId),
+      current && Date.now() - snapshot.startedAt < 2_000
+        ? snapshot.info
+        : await this.roomInfo(callId),
       channelId,
       freeWilly,
     );
@@ -981,7 +1125,7 @@ export class SlackHuddleAdapter {
     return participantIds(room.participants);
   }
 
-  private async roomInfo(callId: string) {
+  private async roomInfo(callId: string, timeoutMs = 10_000) {
     const response = await this.post(
       "/api/screenhero.rooms.info",
       formData({
@@ -991,7 +1135,7 @@ export class SlackHuddleAdapter {
       }),
       // Reconciliation calls this on a timer, so a socket that dies without
       // closing has to surface as a failed pass rather than a hung one.
-      timeoutSignal("slack.screenhero.rooms.info", 10_000),
+      timeoutSignal("slack.screenhero.rooms.info", timeoutMs),
     );
     if (!response.ok)
       throw new Error(`screenhero.rooms.info HTTP ${response.status}`);
@@ -1235,12 +1379,15 @@ export function huddleHasParticipant(room: ActiveHuddleRoom, userId: string) {
   return !room.participantIds.length || room.participantIds.includes(userId);
 }
 
-export async function verifySlackIdentity(config: {
-  workspaceUrl: string;
-  xoxp: string;
-  xoxc: string;
-  xoxd: string;
-}) {
+export async function verifySlackIdentity(
+  config: {
+    workspaceUrl: string;
+    xoxp: string;
+    xoxc: string;
+    xoxd: string;
+  },
+  retry?: RetryOptions,
+) {
   log.info(
     { event: "identity_verification_started" },
     "Verifying Slack credentials",
@@ -1252,9 +1399,16 @@ export async function verifySlackIdentity(config: {
     return result.user_id;
   };
 
+  // Started before the network is up, as after a power cut, this waits for
+  // it; a token Slack rejects still fails at once.
+  // Each token is retried on its own, so either one Slack rejects ends this.
   const [appUserId, huddleUserId] = await Promise.all([
-    auth(config.xoxp),
-    auth(config.xoxc, config.xoxd),
+    retryTransient("verify_slack_app_token", () => auth(config.xoxp), retry),
+    retryTransient(
+      "verify_slack_huddle_token",
+      () => auth(config.xoxc, config.xoxd),
+      retry,
+    ),
   ]);
   if (appUserId !== huddleUserId)
     throw new Error(

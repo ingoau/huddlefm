@@ -316,6 +316,25 @@ export type RoomAdd = {
   artist: string;
 };
 
+/**
+ * When a saved session stops being restorable, once the app that loaded it at
+ * `loadedAt` could reach Slack at `readyAt`. The wait for Slack, as for the
+ * network after a power cut, never counts against it: a suspended session's
+ * deadline moves on by that wait, and an interrupted one, which has none of
+ * its own, gets `ttlMs` from then.
+ */
+export function resumeDeadline(
+  session: Pick<SavedSession, "resumeUntil" | "interrupted">,
+  {
+    loadedAt,
+    readyAt,
+    ttlMs,
+  }: { loadedAt: number; readyAt: number; ttlMs: number },
+) {
+  if (session.interrupted) return readyAt + ttlMs;
+  return session.resumeUntil + Math.max(0, readyAt - loadedAt);
+}
+
 export type SavedSession = {
   id: string;
   huddleId: string;
@@ -354,6 +373,9 @@ export type SavedSession = {
   listenedSeconds: number;
   watchedSeconds: number;
   resumeUntil: number;
+  // Saved by no shutdown, as a crash or power cut left it: it has no deadline
+  // of its own, so `resumeUntil` counts from when it was last known alive.
+  interrupted?: boolean;
   endText?: string;
   endBlocks?: unknown[];
   permissions: string[];
@@ -1028,6 +1050,11 @@ export class Store {
         object_key TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL
       );
+      -- The Slack app HuddleFM made for itself, with its tokens: one row.
+      CREATE TABLE IF NOT EXISTS slack_app (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        data TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS sessions_status_resume
         ON sessions(status, resume_until);
       CREATE INDEX IF NOT EXISTS tracks_session_status
@@ -1553,7 +1580,11 @@ export class Store {
     })();
   }
 
-  /** `keep` lists sessions that never expire, whose media plays on. */
+  /**
+   * Sessions waiting to be restored. A suspended one expires at its deadline;
+   * an interrupted one `ttlMs` after it was last known alive. `keep` lists
+   * sessions that never expire, whose media plays on.
+   */
   resumableSessions(now: number, ttlMs: number, keep = new Set<string>()) {
     const rows = this.db
       .query(`SELECT * FROM sessions WHERE status != 'ended'`)
@@ -1648,6 +1679,7 @@ export class Store {
           listenedSeconds: Number(row.listened_seconds),
           watchedSeconds: Number(row.watched_seconds ?? 0),
           resumeUntil: deadline,
+          interrupted: row.resume_until == null ? true : undefined,
           endText: text(row.end_text),
           endBlocks: row.end_blocks
             ? (JSON.parse(String(row.end_blocks)) as unknown[])
@@ -1677,6 +1709,35 @@ export class Store {
         }
       })();
     return { sessions, expiredIds, expiredPlayers };
+  }
+
+  /**
+   * Marks live sessions as still running, so one a crash or power cut
+   * interrupts is known to have been alive until then.
+   */
+  touchSessions(sessionIds: string[], now = Date.now()) {
+    if (!sessionIds.length) return;
+    const touch = this.db.query(
+      `UPDATE sessions SET updated_at = ?
+      WHERE id = ? AND status != 'ended' AND resume_until IS NULL`,
+    );
+    this.db.transaction(() => {
+      for (const id of sessionIds) touch.run(now, id);
+    })();
+  }
+
+  /**
+   * Sets a saved session's deadline, or moves it later but never earlier, so
+   * the window the app gave it once Slack answered survives another restart.
+   */
+  extendResumeDeadline(sessionId: string, resumeUntil: number) {
+    this.db
+      .query(
+        `UPDATE sessions SET resume_until = ?
+        WHERE id = ? AND status != 'ended'
+        AND (resume_until IS NULL OR resume_until < ?)`,
+      )
+      .run(resumeUntil, sessionId, resumeUntil);
   }
 
   expireSession(sessionId: string) {
@@ -3107,6 +3168,28 @@ export class Store {
         "DELETE FROM scrobbles WHERE user_id = ? AND status = 'pending' AND confirmed = 0",
       )
       .run(userId);
+  }
+
+  /** HuddleFM's own Slack app, as src/slack-setup.ts saved it. */
+  slackApp(): unknown {
+    const data = this.scalar<string>("SELECT data FROM slack_app WHERE id = 1");
+    if (!data) return undefined;
+    try {
+      return JSON.parse(data);
+    } catch {
+      return undefined;
+    }
+  }
+
+  setSlackApp(app: object | undefined) {
+    if (!app) this.db.run("DELETE FROM slack_app");
+    else
+      this.db
+        .query(
+          `INSERT INTO slack_app (id, data) VALUES (1, ?)
+          ON CONFLICT (id) DO UPDATE SET data = excluded.data`,
+        )
+        .run(JSON.stringify(app));
   }
 
   close() {

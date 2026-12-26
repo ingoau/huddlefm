@@ -145,7 +145,12 @@ export class Compressor {
       // The detector reads the undelayed input, so the gain is already down
       // when a peak comes out of the delay line.
       const input = Math.max(Math.abs(left), Math.abs(right));
-      const attenuation = input <= 0.0001 ? 1 : this.saturate(input) / input;
+      // Below the knee the curve is linear. At unity there is no reduction
+      // to calculate, even while the detector is recovering from a peak.
+      const attenuation =
+        input < this.linearThreshold || input <= 0.0001
+          ? 1
+          : this.saturate(input) / input;
       const rate =
         attenuation > this.detectorAverage ? this.releaseRate(attenuation) : 1;
       this.detectorAverage += (attenuation - this.detectorAverage) * rate;
@@ -161,9 +166,14 @@ export class Compressor {
         );
 
       // Chromium warps the gain to smooth the exponential's sharp corners.
-      const gain = this.makeup * Math.sin((Math.PI / 2) * this.compressorGain);
-      samples[index] = this.left[this.readIndex]! * gain;
-      samples[index + 1] = this.right[this.readIndex]! * gain;
+      const gain =
+        this.compressorGain === 1
+          ? this.makeup
+          : this.makeup * Math.sin((Math.PI / 2) * this.compressorGain);
+      const outL = this.left[this.readIndex]! * gain;
+      const outR = this.right[this.readIndex]! * gain;
+      samples[index] = outL > 1 ? 1 : outL < -1 ? -1 : outL;
+      samples[index + 1] = outR > 1 ? 1 : outR < -1 ? -1 : outR;
       this.readIndex = (this.readIndex + 1) % maxDelayFrames;
       this.writeIndex = (this.writeIndex + 1) % maxDelayFrames;
     }
@@ -172,6 +182,7 @@ export class Compressor {
 
   /** How fast the detector lets go, the more the further down it is. */
   private releaseRate(attenuation: number) {
+    if (attenuation === 1) return this.floorReleaseRate;
     const attenuationDecibels = -toDecibels(attenuation);
     if (attenuationDecibels <= 2) return this.floorReleaseRate;
     return toGain(attenuationDecibels / this.detectorReleaseFrames) - 1;

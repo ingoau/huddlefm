@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   SlackHuddleAdapter,
+  afterHuddleStartup,
   activeHuddleRoom,
   activeRoomFromInfo,
   channelAccess,
@@ -12,7 +13,112 @@ import {
   normalizeRealtimeEvent,
   roomOwnsThread,
   userHuddleCallId,
+  verifySlackIdentity,
 } from "./slack-huddle.ts";
+
+const noWait = { sleep: async () => {} };
+const offline = () => {
+  throw Object.assign(new TypeError("getaddrinfo EAI_AGAIN slack.test"), {
+    code: "EAI_AGAIN",
+  });
+};
+const identity = {
+  workspaceUrl: "https://slack.test",
+  xoxp: "xoxp-1",
+  xoxc: "xoxc-1",
+  xoxd: "cookie",
+};
+
+test("waits for the network to verify Slack credentials", async () => {
+  const originalFetch = globalThis.fetch;
+  const outcomes: (() => Response)[] = [
+    offline,
+    offline,
+    () => Response.json({ ok: false }, { status: 503 }),
+    () => new Response("<html>captive portal</html>"),
+  ];
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    const next = outcomes.shift();
+    return next ? next() : Response.json({ ok: true, user_id: "UBOT" });
+  }) as unknown as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).resolves.toBe("UBOT");
+    // Both tokens are checked together, until both answer.
+    expect(outcomes).toEqual([]);
+    expect(requests).toBeGreaterThanOrEqual(6);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fails at once on Slack credentials Slack rejects", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    return Response.json({ ok: false, error: "invalid_auth" });
+  }) as unknown as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).rejects.toThrow(
+      "auth.test failed: invalid_auth",
+    );
+    expect(requests).toBe(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fails on a rejected token while the other is still rate limited", async () => {
+  const originalFetch = globalThis.fetch;
+  let limited = 0;
+  globalThis.fetch = (async (_input, init) => {
+    const token = (init?.body as URLSearchParams).get("token");
+    if (token !== "xoxp-1")
+      return Response.json({ ok: false, error: "invalid_auth" });
+    // Limited until well after the other token was rejected.
+    return ++limited < 50
+      ? Response.json({ ok: false }, { status: 429 })
+      : Response.json({ ok: true, user_id: "UBOT" });
+  }) as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).rejects.toThrow(
+      "auth.test failed: invalid_auth",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("retries the first huddle connection until Slack answers", async () => {
+  const originalFetch = globalThis.fetch;
+  const outcomes: (() => Response)[] = [offline, offline];
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    const next = outcomes.shift();
+    return next
+      ? next()
+      : Response.json({ ok: false, error: "account_inactive" });
+  }) as unknown as typeof fetch;
+  const adapter = new SlackHuddleAdapter({
+    workspaceUrl: "https://slack.test",
+    xoxc: "token",
+    xoxd: "cookie",
+    mediaRegion: "us-east-1",
+  });
+  try {
+    // A rejected session still ends startup, once Slack can say so.
+    await expect(adapter.start(() => {}, noWait)).rejects.toThrow(
+      "Selfbot auth failed: account_inactive",
+    );
+    expect(requests).toBe(3);
+  } finally {
+    adapter.stop();
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("reads participants from the room info response envelope", async () => {
   const originalFetch = globalThis.fetch;
@@ -228,6 +334,182 @@ test("normalizes an invited huddle from room metadata", () => {
     chimeMeeting: { MeetingId: "meeting" },
     chimeAttendee: { AttendeeId: "attendee", JoinToken: "secret" },
   });
+});
+
+test("early invitations wait for restores while membership events can reach the restored session", async () => {
+  const ready = Promise.withResolvers<void>();
+  const restored = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const dispatch = afterHuddleStartup(
+    (event) => seen.push(event.type),
+    ready.promise,
+    restored.promise,
+  );
+  dispatch({
+    type: "HuddleInvited",
+    callId: "R1",
+    channelId: "C1",
+    inviterUserId: "U1",
+  });
+  dispatch({ type: "MemberJoined", callId: "R1", userId: "U1" });
+  expect(seen).toEqual([]);
+  ready.resolve();
+  await ready.promise;
+  dispatch({
+    type: "HuddleStarted",
+    callId: "R2",
+    channelId: "C2",
+    threadTs: "1.2",
+    participantIds: [],
+  });
+  expect(seen).toEqual(["MemberJoined"]);
+  restored.resolve();
+  await restored.promise;
+  dispatch({ type: "MemberLeft", callId: "R1", userId: "U1" });
+  expect(seen).toEqual([
+    "MemberJoined",
+    "HuddleInvited",
+    "HuddleStarted",
+    "MemberLeft",
+  ]);
+});
+
+test("ending a huddle during recovery cancels its pending joins only", async () => {
+  const restored = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const dispatch = afterHuddleStartup(
+    (event) => seen.push(event.type),
+    Promise.resolve(),
+    restored.promise,
+  );
+  const invite = {
+    type: "HuddleInvited" as const,
+    callId: "R1",
+    channelId: "C1",
+    inviterUserId: "U1",
+  };
+  dispatch(invite);
+  dispatch({
+    type: "HuddleStarted",
+    callId: "R1",
+    channelId: "C1",
+    threadTs: "1.2",
+    participantIds: [],
+  });
+  dispatch({ ...invite, callId: "R2" });
+  dispatch({ type: "HuddleEnded", callId: "R1" });
+  restored.resolve();
+  await restored.promise;
+  expect(seen).toEqual(["HuddleEnded", "HuddleInvited"]);
+});
+
+test("a successful prefetch without a thread retries once Slack has created it", async () => {
+  const adapter = createTestAdapter();
+  const room = { id: "R1", created_by: "U1", participants: ["U1"] };
+  const deadlines: (number | undefined)[] = [];
+  Reflect.set(adapter, "roomInfo", async (_id: string, deadline?: number) => {
+    deadlines.push(deadline);
+    return {
+      ok: true,
+      room: deadline ? room : { ...room, canvas_thread_ts: "1.2" },
+    };
+  });
+  const joined = await adapter.joinInvited(
+    "C1",
+    "R1",
+    { meeting: {}, attendee: {} },
+    adapter.prefetchInvitedRoom("R1"),
+  );
+  expect(deadlines).toEqual([1500, undefined]);
+  expect(joined.uiThreadTs).toBe("1.2");
+});
+
+test("a membership event during the access check invalidates only that invitation", async () => {
+  const adapter = createTestAdapter();
+  const lookups: string[] = [];
+  let participants = ["U1", "U2"];
+  Reflect.set(adapter, "roomInfo", async (id: string) => {
+    lookups.push(id);
+    return {
+      ok: true,
+      room: { id, created_by: "U1", thread_root_ts: "1.2", participants },
+    };
+  });
+  const first = adapter.prefetchInvitedRoom("R1");
+  const second = adapter.prefetchInvitedRoom("R2");
+  await Promise.all([first, second]);
+  participants = ["U1"];
+  Reflect.get(adapter, "trackRealtimeRoom").call(
+    adapter,
+    {},
+    {
+      type: "MemberLeft",
+      callId: "R1",
+      userId: "U2",
+    },
+  );
+  const credentials = { meeting: {}, attendee: {} };
+  const refreshed = await adapter.joinInvited("C1", "R1", credentials, first);
+  const unchanged = await adapter.joinInvited("C2", "R2", credentials, second);
+  expect(refreshed.participantIds).toEqual(["U1"]);
+  expect(unchanged.participantIds).toEqual(["U1", "U2"]);
+  expect(lookups).toEqual(["R1", "R2", "R1"]);
+});
+
+test("a slow access check refreshes the invited room's membership", async () => {
+  const adapter = createTestAdapter();
+  const old = {
+    id: "R1",
+    created_by: "U1",
+    thread_root_ts: "1.2",
+    participants: ["U1"],
+  };
+  const current = { ...old, participants: ["U2"] };
+  Reflect.set(adapter, "roomInfo", async () => ({ ok: true, room: old }));
+  const stale = adapter.prefetchInvitedRoom("R1");
+  (await stale)!.startedAt -= 5000;
+  Reflect.set(adapter, "roomInfo", async () => ({ ok: true, room: current }));
+  const joined = await adapter.joinInvited(
+    "C1",
+    "R1",
+    { meeting: {}, attendee: {} },
+    stale,
+  );
+  expect(joined.participantIds).toEqual(["U2"]);
+});
+
+test("prefetches an invitation without recording a join and retries after access changes", async () => {
+  const adapter = createTestAdapter();
+  const room = {
+    id: "R123",
+    created_by: "U1",
+    participants: ["U1"],
+    thread_root_ts: "123.456",
+  };
+  const credentials = { meeting: {}, attendee: {} };
+  let lookups = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    Response.json(
+      ++lookups === 2
+        ? { ok: false, error: "not_in_channel" }
+        : { ok: true, room },
+    )) as unknown as typeof fetch;
+  try {
+    const first = adapter.prefetchInvitedRoom("R123");
+    await first;
+    expect(Reflect.get(adapter, "activeCallsByThread").size).toBe(0);
+    await adapter.joinInvited("C123", "R123", credentials, first);
+    expect(lookups).toBe(1);
+    const second = adapter.prefetchInvitedRoom("R123");
+    await adapter.joinInvited("C123", "R123", credentials, second);
+    expect(lookups).toBe(3);
+    await expect(
+      adapter.joinInvited("C123", "R_OTHER", credentials, first),
+    ).rejects.toThrow("wrong huddle");
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("normalizes a huddle invitation with its actor", () => {
@@ -1264,18 +1546,36 @@ test("ignores frames that are not JSON objects, and reconnects a socket that goe
   }
 }, 20_000);
 
-test("fails a connect whose socket closes before hello, and reconnects once", async () => {
+test("starts through a first socket that closes before hello, connecting again once", async () => {
   const { adapter, gateway, close } = localGateway((socket, connection) => {
     if (connection === 1) socket.close(1000, "bye");
     else socket.send(JSON.stringify({ type: "hello" }));
   });
   try {
     const reconnected = connectedTimes(adapter, 1);
-    await expect(adapter.start(() => {})).rejects.toThrow("closed early");
+    await adapter.start(() => {}, { initialDelayMs: 10 });
     await reconnected;
-    await Bun.sleep(200);
+    // The failed socket's close schedules no second reconnect beside it.
+    await Bun.sleep(1_500);
     expect(gateway.connections).toBe(2);
   } finally {
     close();
   }
 }, 20_000);
+
+test("fails at once when the workspace URL answers with a page that is not Slack", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    return new Response("<html>Not found</html>", { status: 404 });
+  }) as unknown as typeof fetch;
+  try {
+    await expect(
+      verifySlackIdentity(identity, { sleep: async () => {} }),
+    ).rejects.toThrow("auth.test answered HTTP 404 without JSON");
+    expect(requests).toBe(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

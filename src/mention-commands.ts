@@ -708,7 +708,7 @@ const clock = (seconds: number) => {
 };
 
 export const commandHelp = [
-  "Mention me with one of these and it happens straight away:",
+  "Mention me with a command",
   "• `skip`, `previous`, `pause`, `resume`",
   "• `volume up`, `volume down`, `volume 40`",
   "• `forward`, `rewind`, `forward 30`",
@@ -717,7 +717,7 @@ export const commandHelp = [
   "• `video mode`, `music mode`, `captions on`, `captions off`",
   "• `take host`, `end session`",
   "• `play` and a song's name, or a link on its own, to add it to the queue",
-  "Mention me with nothing else to bring the player to the bottom.",
+  "Mention me without a command to repost the player.",
 ].join("\n");
 
 /** Run a parsed command as `userId`, with the same access as the buttons. */
@@ -763,7 +763,7 @@ async function runCommand(
       return {
         ok: true,
         text: options.agentAvailable
-          ? `${commandHelp}\nFor anything else, like adding several songs, just ask in your own words.`
+          ? `${commandHelp}\nFor other requests, just ask.`
           : commandHelp,
       };
     case "end": {

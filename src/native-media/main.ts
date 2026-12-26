@@ -16,7 +16,7 @@ import {
 import { AudioPresence } from "./audio-presence.ts";
 import { ContentShares, contentSuffix } from "./content-shares.ts";
 import { DataChannel, dataTopic } from "./data-channel.ts";
-import { FfmpegDecoder, probeDuration, sampleRate } from "./decoder.ts";
+import { FfmpegDecoder, sampleRate } from "./decoder.ts";
 import { parsePackets } from "./prerender.ts";
 import { SpeechSignals } from "./speech.ts";
 import type { LyricsCredits } from "./lyrics-view.ts";
@@ -122,7 +122,6 @@ async function start(bootstrap: ChimeBootstrap) {
   const audio = new AudioEngine(
     (url, startSeconds, input) => new FfmpegDecoder(url, startSeconds, input),
     emit,
-    probeDuration,
     loadStoredPackets,
   );
   engine = audio;
@@ -158,6 +157,11 @@ async function start(bootstrap: ChimeBootstrap) {
         audioPresence?.reset();
       },
       onFrame: (frame) => {
+        if (
+          frame.type === "JOIN_ACK" &&
+          frame.joinack?.turn_credentials?.uris?.length
+        )
+          emit("join_accepted");
         speech?.handle(frame);
         contentShares?.handle(frame);
         audioPresence?.handle(frame);
@@ -216,12 +220,12 @@ async function start(bootstrap: ChimeBootstrap) {
       log("warn", "native_data_throttled", "Chime throttled a data message"),
   );
   const startedAt = Date.now();
-  await chime.start();
+  const [, encoders] = await Promise.all([chime.start(), prepareEncoders()]);
   log("info", "native_media_joined", "Native media joined Chime", {
     durationMs: Date.now() - startedAt,
     video: chime.sendingVideo,
   });
-  await startPacer(audio, chime);
+  startPacer(audio, chime, encoders);
   emit("joined");
   statsTimer = setInterval(
     () =>
@@ -319,7 +323,7 @@ function currentIdle() {
   return videoMode ? videoIdle : undefined;
 }
 
-async function startPacer(audio: AudioEngine, chime: ChimeLink) {
+async function prepareEncoders() {
   const opus = await createEncoder({
     application: Application.Audio,
     signal: Signal.Music,
@@ -342,7 +346,17 @@ async function startPacer(audio: AudioEngine, chime: ChimeLink) {
     bitrate: 32_000,
   });
   const silence = quiet.encodeFloat(new Float32Array(frameSamples * 2));
+  return { opus, silence };
+}
+
+function startPacer(
+  audio: AudioEngine,
+  chime: ChimeLink,
+  { opus, silence }: Awaited<ReturnType<typeof prepareEncoders>>,
+) {
   let reported = false;
+  // Opus consumes the interleaved samples synchronously before the next tick.
+  const pcm = new Float32Array(frameSamples * 2);
   let base = performance.now();
   let sent = 0;
   pacer = setInterval(() => {
@@ -355,31 +369,17 @@ async function startPacer(audio: AudioEngine, chime: ChimeLink) {
     const target = Math.floor((performance.now() - base) / frameMs);
     while (sent < target) {
       sent++;
-      // A song encoded ahead of time goes out as it was stored, while
-      // nothing about the sound changes: no decoding or encoding at all.
-      const stored = audio.storedPacket(frameSamples);
-      const samples = stored ? undefined : audio.render(frameSamples);
-      // Nothing playing: the silence from before goes out again, rather
-      // than the encoder working through zeros at full effort every frame.
-      let packet = stored ?? silence;
-      // Just back from stored packets: the encoder last heard the sound from
-      // before they took over, so it hears what they played first.
-      const primer = samples && audio.takePrimer();
-      if (primer)
-        for (
-          let offset = 0;
-          offset < primer.length;
-          offset += frameSamples * 2
-        ) {
-          const frame = primer.slice(offset, offset + frameSamples * 2);
-          for (let index = 0; index < frame.length; index++)
-            frame[index] = Math.max(-1, Math.min(1, frame[index]!));
-          opus.encodeFloat(frame);
-        }
-      if (samples && !audio.resting) {
-        for (let index = 0; index < samples.length; index++)
-          samples[index] = Math.max(-1, Math.min(1, samples[index]!));
-        packet = opus.encodeFloat(samples);
+      // When the sound is steady, send the stored packet as it is.
+      let packet = audio.storedPacket(frameSamples);
+      if (!packet) {
+        const samples = audio.render(frameSamples, pcm);
+        // Warm the live encoder with the last frames heard during stored
+        // playback before it takes over again.
+        const primer = audio.takePrimer();
+        if (primer)
+          for (let offset = 0; offset < primer.length; offset += pcm.length)
+            opus.encodeFloat(primer.subarray(offset, offset + pcm.length));
+        packet = audio.resting ? silence : opus.encodeFloat(samples);
       }
       const content = shareLive() ? share : undefined;
       if (content) {
