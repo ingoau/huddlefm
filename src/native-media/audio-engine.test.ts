@@ -744,4 +744,62 @@ describe("stored packets", () => {
       { type: "track_ended", details: { entryId: "a" } },
     ]);
   });
+
+  async function storedAndChanging() {
+    const setup = storedSetup();
+    setup.engine.setVolume(1);
+    setup.engine.handle(play("a", { duration: 10 }));
+    setup.engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    setup.run(1);
+    return setup;
+  }
+
+  test("a duck takes over as soon as the decoder is ready", async () => {
+    const { engine, run } = await storedAndChanging();
+    engine.applyDuck({ gain: 0.15, rampSeconds: 0.12 });
+    // Live at once, without waiting out the usual lead.
+    expect(run(0.04)).toEqual([null, null]);
+  });
+
+  test("a decoder that can't be opened is a track error", async () => {
+    const events: { type: string; details?: any }[] = [];
+    let opened = 0;
+    const engine = new AudioEngine(
+      (url, start) => {
+        if (opened++) throw new Error("spawn failed");
+        return new FakeDecoder(url, start, 10 * sampleRate);
+      },
+      (type, details) => events.push({ type, details }),
+      async () => Array.from({ length: 500 }, () => Uint8Array.of(1)),
+    );
+    const pcm = new Float32Array(960 * 2);
+    const run = (frames: number) => {
+      for (let frame = 0; frame < frames; frame++)
+        engine.storedPacket(960) ?? engine.render(960, pcm);
+    };
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    run(50);
+    engine.setVolume(0.5);
+    run(100);
+    expect(events.filter((event) => event.type === "track_error")).toEqual([
+      {
+        type: "track_error",
+        details: { entryId: "a", message: "Error: spawn failed" },
+      },
+    ]);
+  });
+
+  test("drop packets that load after the entry's file is swapped", async () => {
+    const { engine, run } = storedSetup();
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    engine.handle(play("a", { duration: 10, url: "file:///media/swapped" }));
+    await Bun.sleep(0);
+    expect(run(1).every((packet) => packet === null)).toBeTrue();
+  });
 });

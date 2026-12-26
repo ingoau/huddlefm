@@ -119,8 +119,7 @@ class Deck {
         skip -= read;
       }
     } else {
-      this.decoder.close();
-      this.decoder = this.factory(this.url, seconds, this.input);
+      this.reopen(seconds);
     }
     this.position = seconds;
     this.underrunFrames = 0;
@@ -177,8 +176,7 @@ class Deck {
    * playback reaches `seconds`, ahead of it.
    */
   prepareResume(seconds: number) {
-    this.decoder.close();
-    this.decoder = this.factory(this.url, this.position, this.input);
+    this.reopen(this.position);
     this.decoderPosition = this.position;
     this.resumeAt = seconds;
   }
@@ -218,6 +216,29 @@ class Deck {
   close() {
     this.decoder.close();
   }
+
+  /**
+   * Swaps in a decoder at `seconds`. Opening one can throw, and this runs from
+   * the pacer, so that becomes a failed decoder, reported like any other.
+   */
+  private reopen(seconds: number) {
+    this.decoder.close();
+    try {
+      this.decoder = this.factory(this.url, seconds, this.input);
+    } catch (error) {
+      this.decoder = failedDecoder(String(error));
+    }
+  }
+}
+
+function failedDecoder(error: string): Decoder {
+  return {
+    error,
+    drained: false,
+    bufferedFrames: 0,
+    read: () => 0,
+    close: () => {},
+  };
 }
 
 type NextEntry = {
@@ -263,6 +284,8 @@ export class AudioEngine {
   private kept = new Set<string>();
   /** Stored packets that came before their deck. */
   private pendingPackets = new Map<string, StoredPackets>();
+  /** Times each entry's source was swapped, so late packets can be dropped. */
+  private replacedSources = new Map<string, number>();
   /** The deck stored packets are playing, if any. */
   private storedDeck: Deck | undefined;
   /** Since when the sound has held still enough for stored packets. */
@@ -456,7 +479,14 @@ export class AudioEngine {
   ) {
     const existing = this.decks.get(entryId);
     if (existing?.url === url) return existing;
-    existing?.close();
+    if (existing) {
+      existing.close();
+      this.replacedSources.set(
+        entryId,
+        (this.replacedSources.get(entryId) ?? 0) + 1,
+      );
+      this.pendingPackets.delete(entryId);
+    }
     const deck = new Deck(
       entryId,
       url,
@@ -850,9 +880,12 @@ export class AudioEngine {
     const known =
       this.decks.get(entryId)?.packets ?? this.pendingPackets.get(entryId);
     if (known?.gain === gain) return;
+    const source = this.replacedSources.get(entryId);
     void this.loadPackets(String(message.url ?? ""))
       .then((list) => {
         if (!list?.length) return;
+        // Made from a file this entry no longer plays.
+        if (this.replacedSources.get(entryId) !== source) return;
         const stored = { gain, list };
         const deck = this.decks.get(entryId);
         if (deck) {
@@ -949,6 +982,11 @@ export class AudioEngine {
         }
         deck.prepareResume(at);
       }
+      // Speech can't wait out the lead: take over as soon as the decoder can.
+      if (this.duck.to < 1 - 1e-6 && deck.decoderReady) {
+        this.leaveStored(deck);
+        return undefined;
+      }
       if (deck.position + packetFrames / sampleRate / 2 >= deck.resumeAt!) {
         if (deck.decoder.error && deck.resumeTries < resumeRetries) {
           // The decoder opened ahead failed: try once more, playing on.
@@ -975,8 +1013,10 @@ export class AudioEngine {
       steady &&
       stored.resumeAt !== undefined &&
       stored.position >= stored.resumeAt
-    )
+    ) {
       stored.resumeAt = undefined;
+      stored.resumeTries = 0;
+    }
     return this.playStored(stored);
   }
 
