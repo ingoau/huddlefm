@@ -49,22 +49,23 @@ To use your own app, set both tokens below. Startup fails with just one. Leave b
 
 ## Playback and limits
 
-| Variable                        | Default          | Purpose                                                                                   |
-| ------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
-| `QUEUE_LIMIT`                   | `50`             | Maximum tracks in the queue                                                               |
-| `TRACK_DURATION_LIMIT_SECONDS`  | `1200`           | Maximum track duration                                                                    |
-| `TRACK_DOWNLOAD_LIMIT_BYTES`    | `100000000`      | Maximum download size                                                                     |
-| `INITIAL_VOLUME`                | `0.35`           | Starting volume as a fraction of max                                                      |
-| `DUCKING_MODE`                  | `gentle`         | Auto-duck default: `off`, `gentle`, `strong`                                              |
-| `LYRICS_OFFSET_MS`              | `0`              | Shift the lyrics' timing; positive shows them later, for when they run ahead of the audio |
-| `LOUDNESS_NORMALIZATION`        | `false`          | Set to `true` to level songs and videos to -14 LUFS                                       |
-| `TRACK_PREPARATION_CONCURRENCY` | `2`              | Tracks downloaded and analysed at once, across all huddles                                |
-| `MEDIA_CACHE_LIMIT_BYTES`       | `1000000000`     | Disk kept for prepared tracks under `data/cache/media`; `0` disables and clears the cache |
-| `MEDIA_CACHE_MAX_AGE_DAYS`      | `30`             | Re-download cached tracks older than this; `0` keeps them until evicted for space         |
-| `ALONE_TIMEOUT_MS`              | `120000`         | Leave when alone for this long                                                            |
-| `IDLE_TIMEOUT_MS`               | `600000`         | Leave when idle for this long                                                             |
-| `PAUSED_TIMEOUT_MS`             | `600000`         | Leave when paused for this long                                                           |
-| `CHIME_MEDIA_REGION`            | `ap-southeast-2` | AWS region for Chime media                                                                |
+| Variable                        | Default          | Purpose                                                                                                                                                                 |
+| ------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `QUEUE_LIMIT`                   | `50`             | Maximum tracks in the queue                                                                                                                                             |
+| `TRACK_DURATION_LIMIT_SECONDS`  | `1200`           | Maximum track duration                                                                                                                                                  |
+| `TRACK_DOWNLOAD_LIMIT_BYTES`    | `100000000`      | Maximum download size                                                                                                                                                   |
+| `INITIAL_VOLUME`                | `0.35`           | Starting volume as a fraction of max                                                                                                                                    |
+| `DUCKING_MODE`                  | `gentle`         | Auto-duck default: `off`, `gentle`, `strong`                                                                                                                            |
+| `LYRICS_OFFSET_MS`              | `0`              | Shift the lyrics' timing; positive shows them later, for when they run ahead of the audio                                                                               |
+| `LOUDNESS_NORMALIZATION`        | `false`          | Set to `true` to level songs and videos to -14 LUFS                                                                                                                     |
+| `TRACK_PREPARATION_CONCURRENCY` | `2`              | Tracks downloaded and analysed at once, across all huddles                                                                                                              |
+| `MEDIA_CACHE_LIMIT_BYTES`       | `1000000000`     | Disk kept for prepared tracks under `data/cache/media`; `0` disables and clears the cache                                                                               |
+| `MEDIA_CACHE_MAX_AGE_DAYS`      | `30`             | Re-download cached tracks older than this; `0` keeps them until evicted for space                                                                                       |
+| `PRERENDER_CACHE_LIMIT_BYTES`   | `500000000`      | Disk kept under `data/cache/prerender` for songs encoded once at a session's volume, so steady playback sends them as stored instead of encoding live; `0` turns it off |
+| `ALONE_TIMEOUT_MS`              | `120000`         | Leave when alone for this long                                                                                                                                          |
+| `IDLE_TIMEOUT_MS`               | `600000`         | Leave when idle for this long                                                                                                                                           |
+| `PAUSED_TIMEOUT_MS`             | `600000`         | Leave when paused for this long                                                                                                                                         |
+| `CHIME_MEDIA_REGION`            | `ap-southeast-2` | AWS region for Chime media                                                                                                                                              |
 
 ## Video mode
 

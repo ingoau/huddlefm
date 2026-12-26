@@ -7,10 +7,24 @@ import {
 } from "./video-format.ts";
 /** An unchanged frame is skipped, but one still goes out this often. */
 const keepAliveMs = 500;
+/**
+ * A still picture is looked at this often rather than at the full frame
+ * rate: drawing nothing new 24 times a second costs more than the card
+ * itself. The full rate comes back as soon as something moves.
+ */
+const stillCheckMs = 250;
+/** Unchanged frames in a row that make a picture still. */
+const stillAfterFrames = 3;
 /** Seconds between keyframes, so a new viewer gets a picture quickly. */
 const keyframeSeconds = 2;
-/** Keyframe requests this soon after a keyframe wait out the rest. */
-const minKeyframeGapMs = 500;
+/**
+ * Restarting the encoder is the only way to answer a keyframe request, and
+ * each restart costs a new ffmpeg and x264 setup. Viewers ask often (each
+ * join, each lost packet), so restarts are kept this far apart, and a request
+ * the scheduled keyframe will answer within a second is left to it.
+ */
+const minRestartGapMs = keyframeSeconds * 1_000;
+const scheduledKeyframeSoonMs = 1_000;
 
 /** The raw frames a feed hands its encoder. */
 export type FeedInput = {
@@ -119,7 +133,7 @@ export function encoderArgs(
  */
 export class VideoFeed {
   private encoder?: Bun.Subprocess<"pipe", "pipe", "pipe">;
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
   private input: FeedInput;
   private format: VideoFormat;
   // One timestamp base for every encoder this feed runs, so a restart
@@ -127,6 +141,7 @@ export class VideoFeed {
   // turns on one stream share it.
   private readonly epoch: number;
   private keyframeAt = 0;
+  private restartAt = -Infinity;
   private awaitingKeyframe = false;
   private keyframeTimer?: ReturnType<typeof setTimeout>;
   private sent: Buffer | undefined;
@@ -182,6 +197,7 @@ export class VideoFeed {
     // encoder would show late. While the last frame is still going in, the
     // next is left out rather than queued, and not even drawn.
     let writing = false;
+    let unchanged = 0;
     const written = () => {
       writing = false;
     };
@@ -190,6 +206,7 @@ export class VideoFeed {
       try {
         const frame = this.frame();
         if (!frame) return;
+        unchanged = frame === this.sent ? unchanged + 1 : 0;
         const now = performance.now();
         if (frame === this.sent && now - this.sentAt < keepAliveMs) return;
         this.sent = frame;
@@ -207,7 +224,16 @@ export class VideoFeed {
     // has not changed, so the opening keyframe is out as soon as ffmpeg is.
     this.sent = undefined;
     write();
-    this.timer = setInterval(write, 1_000 / this.format.fps);
+    const frameMs = 1_000 / this.format.fps;
+    const tick = () => {
+      if (this.encoder !== encoder) return;
+      write();
+      this.timer = setTimeout(
+        tick,
+        unchanged >= stillAfterFrames ? stillCheckMs : frameMs,
+      );
+    };
+    this.timer = setTimeout(tick, frameMs);
   }
 
   /**
@@ -218,11 +244,19 @@ export class VideoFeed {
    */
   requestKeyframe() {
     if (!this.encoder || this.awaitingKeyframe || this.keyframeTimer) return;
-    const wait = this.keyframeAt + minKeyframeGapMs - performance.now();
+    const now = performance.now();
+    const scheduledAt = this.keyframeAt + keyframeSeconds * 1_000;
+    // Only a keyframe still to come answers it; an overdue one means the
+    // encoder is behind, and a restart may be what gets it going again.
+    const untilScheduled = scheduledAt - now;
+    if (untilScheduled >= 0 && untilScheduled <= scheduledKeyframeSoonMs)
+      return;
+    const wait = this.restartAt + minRestartGapMs - now;
     this.keyframeTimer = setTimeout(
       () => {
         this.keyframeTimer = undefined;
         if (!this.encoder) return;
+        this.restartAt = performance.now();
         this.stop();
         this.start();
       },
@@ -231,7 +265,7 @@ export class VideoFeed {
   }
 
   stop() {
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = undefined;
     clearTimeout(this.keyframeTimer);
     this.keyframeTimer = undefined;

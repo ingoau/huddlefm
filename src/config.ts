@@ -292,6 +292,10 @@ export function loadConfig() {
       process.env.MEDIA_CACHE_MAX_AGE_DAYS,
       30,
     ),
+    prerenderCacheBytes: parseWholeNumber(
+      process.env.PRERENDER_CACHE_LIMIT_BYTES,
+      500_000_000,
+    ),
     video: parseVideoLimits(process.env),
     // The image sets this; empty turns proof-of-origin tokens off.
     potServerHome: optionalText(process.env.BGUTIL_SERVER_HOME),

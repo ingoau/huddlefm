@@ -605,7 +605,10 @@ describe("video card", () => {
     };
     step(1);
     const playing = value.rgba();
+    // Within the timeline's five-second step, nothing moves.
     step(2);
+    expect(value.rgba()).toBe(playing);
+    step(3);
     // A song without a picture: its time moves on.
     expect(value.rgba()).not.toBe(playing);
     // A live stream has no length, so nothing moves.

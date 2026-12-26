@@ -591,3 +591,235 @@ describe("streams", () => {
     expect(settled(engine)).toBeCloseTo(reference(decibels(-12)), 5);
   });
 });
+
+describe("stored packets", () => {
+  function storedSetup(trackSeconds = 10) {
+    const events: { type: string; details?: any }[] = [];
+    const decoders: FakeDecoder[] = [];
+    const packets = Array.from({ length: trackSeconds * 50 }, (_, index) =>
+      Uint8Array.of(index % 256, index >> 8),
+    );
+    const engine = new AudioEngine(
+      (url, start) => {
+        const decoder = new FakeDecoder(
+          url,
+          start,
+          Math.max(0, Math.round((trackSeconds - start) * sampleRate)),
+        );
+        decoders.push(decoder);
+        return decoder;
+      },
+      (type, details) => events.push({ type, details }),
+      async () => packets,
+    );
+    // As the pacer does: a stored packet when there is one, else a render.
+    const pcm = new Float32Array(960 * 2);
+    const tick = () =>
+      engine.storedPacket(960) ?? (engine.render(960, pcm), null);
+    const run = (seconds: number) => {
+      const sent: (Uint8Array | null)[] = [];
+      for (let frame = 0; frame < seconds * 50; frame++) sent.push(tick());
+      return sent;
+    };
+    return { engine, events, decoders, packets, run };
+  }
+
+  test("take over once the sound holds still, and give way to a change", async () => {
+    const { engine, events, decoders, packets, run } = storedSetup();
+    engine.setVolume(0.35);
+    const gain = 10 ** (2 * (0.35 - 1));
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain });
+    await Bun.sleep(0);
+    // Half a second of steady sound before they take over.
+    const first = run(1);
+    expect(first.slice(0, 25).every((packet) => packet === null)).toBeTrue();
+    const stored = first.filter((packet) => packet !== null);
+    expect(stored.length).toBeGreaterThan(20);
+    // Each is the packet for where playback is.
+    expect(stored.at(-1)).toBe(packets[49]!);
+    const live = decoders.length;
+    // A volume change: stored packets play on while a decoder opened ahead
+    // gets ready, then rendering takes over from exactly there.
+    engine.setVolume(0.5);
+    const after = run(1);
+    // One decoder, opened where playback was, and no other for the
+    // handover: rounding in the positions isn't read as a seek back.
+    expect(decoders.length).toBe(live + 1);
+    expect(decoders.at(-1)!.start).toBeCloseTo(1, 5);
+    expect(after.slice(0, 20).every((packet) => packet !== null)).toBeTrue();
+    expect(after.slice(20).every((packet) => packet === null)).toBeTrue();
+    expect(events.some((event) => event.type === "track_ended")).toBeFalse();
+    // What stored packets played since then went through the compressor,
+    // and is there for the live encoder to hear first.
+    const primer = engine.takePrimer();
+    expect(primer?.length).toBe(960 * 3 * 2);
+    expect(primer!.some((sample) => sample !== 0)).toBeTrue();
+    expect(engine.takePrimer()).toBeUndefined();
+  });
+
+  test("wait for a slow decoder before handing over", async () => {
+    const { engine, decoders, run } = storedSetup();
+    engine.setVolume(0.35);
+    const gain = 10 ** (2 * (0.35 - 1));
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain });
+    await Bun.sleep(0);
+    run(1);
+    engine.setVolume(0.5);
+    run(0.02);
+    const resume = decoders.at(-1)!;
+    resume.available = 0;
+    // Past the handover point, the stored packets play on.
+    expect(run(1).every((packet) => packet !== null)).toBeTrue();
+    resume.available = Infinity;
+    expect(run(0.02)).toEqual([null]);
+    expect(decoders.at(-1)).toBe(resume);
+  });
+
+  test("open the decoder again when the one opened ahead fails", async () => {
+    const { engine, events, decoders, run } = storedSetup();
+    engine.setVolume(0.35);
+    const gain = 10 ** (2 * (0.35 - 1));
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain });
+    await Bun.sleep(0);
+    run(1);
+    engine.setVolume(0.5);
+    run(0.02);
+    const failed = decoders.at(-1)!;
+    failed.error = "boom";
+    const sent = run(1);
+    expect(decoders.at(-1)).not.toBe(failed);
+    expect(sent.some((packet) => packet === null)).toBeTrue();
+    expect(events.some((event) => event.type === "track_error")).toBeFalse();
+  });
+
+  test("reports the second handover failure without opening a third decoder", async () => {
+    const { engine, events, decoders, run } = storedSetup();
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    run(1);
+    engine.setVolume(0.5);
+    run(0.02);
+    const first = decoders.at(-1)!;
+    first.error = "first failure";
+    run(0.5);
+    const second = decoders.at(-1)!;
+    expect(second).not.toBe(first);
+    second.error = "retry failed";
+    run(1);
+    expect(decoders.at(-1)).toBe(second);
+    expect(events.filter((event) => event.type === "track_error")).toEqual([
+      {
+        type: "track_error",
+        details: { entryId: "a", message: "retry failed" },
+      },
+    ]);
+  });
+
+  test("never play at another gain", async () => {
+    const { engine, run } = storedSetup(2);
+    engine.setVolume(0.35);
+    engine.handle(play("a", { duration: 2 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 0.9 });
+    await Bun.sleep(0);
+    expect(run(1).every((packet) => packet === null)).toBeTrue();
+    engine.setVolume(1);
+    // gain 1 against stored 0.9: still not theirs
+    expect(run(0.5).every((packet) => packet === null)).toBeTrue();
+  });
+
+  test("a stored track that runs out ends like a drained one", async () => {
+    const { engine, events, run } = storedSetup(2);
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 2 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    const sent = run(3);
+    expect(sent.filter((packet) => packet !== null).length).toBe(75);
+    expect(events.filter((event) => event.type === "track_ended")).toEqual([
+      { type: "track_ended", details: { entryId: "a" } },
+    ]);
+  });
+
+  async function storedAndChanging() {
+    const setup = storedSetup();
+    setup.engine.setVolume(1);
+    setup.engine.handle(play("a", { duration: 10 }));
+    setup.engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    setup.run(1);
+    return setup;
+  }
+
+  test("a duck takes over as soon as the decoder is ready", async () => {
+    const { engine } = await storedAndChanging();
+    // Live at once, without waiting out the usual lead, and audible.
+    const live = () => {
+      expect(engine.storedPacket(960)).toBeUndefined();
+      return Math.max(...engine.render(960).map(Math.abs));
+    };
+    engine.applyDuck({ gain: 0.15, rampSeconds: 0.12 });
+    const first = live();
+    for (let frame = 0; frame < 50; frame++) live();
+    const ducked = live();
+    expect(ducked).toBeGreaterThan(0);
+    expect(first).toBeGreaterThan(ducked);
+  });
+
+  test("a decoder that can't be opened is a track error", async () => {
+    const events: { type: string; details?: any }[] = [];
+    let opened = 0;
+    const engine = new AudioEngine(
+      (url, start) => {
+        if (opened++) throw new Error("spawn failed");
+        return new FakeDecoder(url, start, 10 * sampleRate);
+      },
+      (type, details) => events.push({ type, details }),
+      async () => Array.from({ length: 500 }, () => Uint8Array.of(1)),
+    );
+    const pcm = new Float32Array(960 * 2);
+    const run = (frames: number) => {
+      for (let frame = 0; frame < frames; frame++)
+        engine.storedPacket(960) ?? engine.render(960, pcm);
+    };
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    await Bun.sleep(0);
+    run(50);
+    engine.setVolume(0.5);
+    run(100);
+    expect(events.filter((event) => event.type === "track_error")).toEqual([
+      {
+        type: "track_error",
+        details: { entryId: "a", message: "Error: spawn failed" },
+      },
+    ]);
+  });
+
+  test("drop packets that load after the entry's file is swapped", async () => {
+    const { engine, run } = storedSetup();
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    engine.handle(play("a", { duration: 10, url: "file:///media/swapped" }));
+    await Bun.sleep(0);
+    expect(run(1).every((packet) => packet === null)).toBeTrue();
+  });
+
+  test("drop packets that load after the entry's deck is pruned", async () => {
+    const { engine, run } = storedSetup();
+    engine.setVolume(1);
+    engine.handle(play("a", { duration: 10 }));
+    engine.handle({ type: "packets", entryId: "a", url: "x", gain: 1 });
+    engine.handle(play("b", { duration: 10 }));
+    engine.handle({ type: "preload", entries: [] });
+    engine.handle(play("a", { duration: 10, url: "file:///media/other" }));
+    await Bun.sleep(0);
+    expect(run(1).every((packet) => packet === null)).toBeTrue();
+  });
+});

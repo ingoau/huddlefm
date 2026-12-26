@@ -17,6 +17,7 @@ import { AudioPresence } from "./audio-presence.ts";
 import { ContentShares, contentSuffix } from "./content-shares.ts";
 import { DataChannel, dataTopic } from "./data-channel.ts";
 import { FfmpegDecoder, sampleRate } from "./decoder.ts";
+import { parsePackets } from "./prerender.ts";
 import { SpeechSignals } from "./speech.ts";
 import type { LyricsCredits } from "./lyrics-view.ts";
 import type { DisplayMode } from "./video-card.ts";
@@ -51,6 +52,22 @@ function log(
   fields: Record<string, unknown> = {},
 ) {
   write({ log: { level, event, message, ...fields } });
+}
+
+/** A song encoded ahead of time, fetched from the server that made it. */
+async function loadStoredPackets(url: string) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const list = parsePackets(new Uint8Array(await response.arrayBuffer()));
+    if (!list) throw new Error("Not a stored packet file");
+    return list;
+  } catch (error) {
+    log("warn", "stored_packets_failed", "Stored packets could not be loaded", {
+      error: errorMessage(error),
+    });
+    return undefined;
+  }
 }
 
 let engine: AudioEngine | undefined;
@@ -105,6 +122,7 @@ async function start(bootstrap: ChimeBootstrap) {
   const audio = new AudioEngine(
     (url, startSeconds, input) => new FfmpegDecoder(url, startSeconds, input),
     emit,
+    loadStoredPackets,
   );
   engine = audio;
   audio.setVolume(bootstrap.initialVolume);
@@ -351,12 +369,17 @@ function startPacer(
     const target = Math.floor((performance.now() - base) / frameMs);
     while (sent < target) {
       sent++;
-      const samples = audio.render(frameSamples, pcm);
-      // Nothing playing: the silence from before goes out again, rather
-      // than the encoder working through zeros at full effort every frame.
-      let packet = silence;
-      if (!audio.resting) {
-        packet = opus.encodeFloat(samples);
+      // When the sound is steady, send the stored packet as it is.
+      let packet = audio.storedPacket(frameSamples);
+      if (!packet) {
+        const samples = audio.render(frameSamples, pcm);
+        // Warm the live encoder with the last frames heard during stored
+        // playback before it takes over again.
+        const primer = audio.takePrimer();
+        if (primer)
+          for (let offset = 0; offset < primer.length; offset += pcm.length)
+            opus.encodeFloat(primer.subarray(offset, offset + pcm.length));
+        packet = audio.resting ? silence : opus.encodeFloat(samples);
       }
       const content = shareLive() ? share : undefined;
       if (content) {
