@@ -385,7 +385,12 @@ test("a long run of dots after volume is read quickly", () => {
     type: "volume",
     percent: 40,
   });
-  for (const text of ["volume 1.5e+300", "volume 12.5", "volume 1,000"])
+  for (const text of [
+    "volume 1.5e+300",
+    "volume 12.5",
+    "volume 1,000",
+    "volume -.5",
+  ])
     expect(parseMentionCommand(text)).toEqual({
       type: "reply",
       text: "Volume goes from 0 to 100.",

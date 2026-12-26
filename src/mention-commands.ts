@@ -465,7 +465,7 @@ function fixedReply(raw: string, normalized: string) {
   if (chat.has(normalized)) return chatReply;
   // Read before the punctuation goes, as it holds "1.5e+300" together.
   const volume =
-    /^(?:set )?(?:the )?(?:volume|vol)(?: to)?\s+([-+]?\d[\d,]*(?:\.\d+)?(?:e[-+]?\d+)?)\s*%?[.!]*$/i.exec(
+    /^(?:set )?(?:the )?(?:volume|vol)(?: to)?\s+([-+]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?)\s*%?[.!]*$/i.exec(
       raw.toLowerCase().trim(),
     )?.[1];
   if (volume !== undefined) {
