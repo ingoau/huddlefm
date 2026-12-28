@@ -34,9 +34,12 @@ export class DoomFrames {
 
   /** Copies the newest frame into `target`, and says which it was. */
   read(target: Uint32Array) {
-    const latest = this.latest;
-    const start = (latest % slots) * pixelsPerFrame;
-    target.set(this.pixels.subarray(start, start + pixelsPerFrame));
-    return latest;
+    for (;;) {
+      const latest = this.latest;
+      const start = (latest % slots) * pixelsPerFrame;
+      target.set(this.pixels.subarray(start, start + pixelsPerFrame));
+      // Two frames on, the next may have been written over this one.
+      if (this.latest < latest + 2) return latest;
+    }
   }
 }

@@ -63,6 +63,26 @@ describe("Doom's keys", () => {
     expect(ticsUntilUp("KEY_USE")).toBe(3);
   });
 
+  test("tics Doom catches up on count, but it always sees the press", () => {
+    const { keys, down } = setup();
+    keys.press("turn_left");
+    for (const held of [true, true, true, false]) {
+      keys.tick(5);
+      expect(down.has("KEY_LEFTARROW")).toBe(held);
+    }
+    keys.press("open");
+    keys.tick(100);
+    expect(down.has("KEY_USE")).toBeTrue();
+    // What it was held for beyond its time doesn't shorten the next press.
+    keys.press("open");
+    keys.tick();
+    keys.tick();
+    expect(down.has("KEY_USE")).toBeTrue();
+    keys.tick();
+    keys.tick();
+    expect(down.has("KEY_USE")).toBeFalse();
+  });
+
   test("different buttons combine", () => {
     const { keys, down } = setup();
     keys.press("fire");
@@ -151,6 +171,15 @@ describe("the tile", () => {
         expect(pixel(tile, x, y)).toBeOneOf([red, 0xff000000]);
     expect(pixel(tile, middle, middle + cardSize * 0.37)).toBe(red);
     expect(pixel(tile, middle, bar)).toBe(0xff000000);
+  });
+
+  test("keeps accents stacked on a name out of the game", () => {
+    const frames = new DoomFrames();
+    const card = new DoomCard(frames);
+    frames.write(frame(red));
+    const above = card.rgba().subarray(0, 460 * cardSize * 4);
+    card.press(`A${"\u0301".repeat(120)}`, "fire");
+    expect(card.rgba().subarray(0, above.length).equals(above)).toBeTrue();
   });
 });
 
@@ -288,7 +317,8 @@ function mediaProcess(engine: string) {
 // These need the engine, which only the Docker image has. DOOM_WASM is where
 // a copy is; the Dockerfile says which it should be.
 describe.skipIf(!existsSync(doomPath()))("the engine", () => {
-  async function load() {
+  /** With the game run `step` tics at a time. */
+  async function load(step = 1) {
     let now = 0;
     const frames = new DoomFrames();
     const engine = await DoomEngine.load(
@@ -309,8 +339,8 @@ describe.skipIf(!existsSync(doomPath()))("the engine", () => {
       return pixels;
     };
     const run = (count: number) => {
-      for (let tic = 0; tic < count; tic++) {
-        now += 1_000 / 35;
+      for (let tic = 0; tic < count; tic += step) {
+        now += (step * 1_000) / 35;
         engine.tick();
       }
     };
@@ -346,6 +376,18 @@ describe.skipIf(!existsSync(doomPath()))("the engine", () => {
       expect(changed(before, picture())).toBeGreaterThan(0.3);
     },
   );
+
+  test("a press turns as far when the game runs in bigger steps", async () => {
+    const views = [];
+    for (const step of [1, 3]) {
+      const { engine, picture, run } = await load(step);
+      run(36);
+      engine.keys.press("turn_left");
+      run(60);
+      views.push(picture());
+    }
+    expect(changed(views[0]!, views[1]!)).toBeLessThan(0.35);
+  });
 
   test("runs in its worker until it is stopped", async () => {
     const started = Promise.withResolvers<void>();

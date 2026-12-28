@@ -82,8 +82,18 @@ export class DoomCard {
     this.pressesChanged = false;
     const context = this.canvas.getContext("2d");
     const top = pictureTop + pictureHeight;
+    context.save();
+    // Accents stacked on a name can be any height.
+    context.beginPath();
+    context.rect(0, top, cardSize, cardSize - top);
+    context.clip();
     context.fillStyle = "#000";
     context.fillRect(0, top, cardSize, cardSize - top);
+    this.drawPressText(context);
+    context.restore();
+  }
+
+  private drawPressText(context: SKRSContext2D) {
     context.fillStyle = "#fff";
     context.textBaseline = "middle";
     context.font = `600 20px ${fonts()}`;
@@ -95,7 +105,6 @@ export class DoomCard {
         cardSize / 2,
         barMiddle,
       );
-      context.globalAlpha = 1;
       return;
     }
     context.textAlign = "left";
@@ -115,6 +124,5 @@ export class DoomCard {
       context.fillText(part.text, x, barMiddle);
       x += part.width + gap;
     });
-    context.globalAlpha = 1;
   }
 }

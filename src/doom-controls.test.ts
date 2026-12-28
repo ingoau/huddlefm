@@ -192,6 +192,23 @@ test("buttons that arrive after the game ended are removed", async () => {
   expect(removed).toEqual(["late"]);
 });
 
+test("the lowest buttons are kept when two people ask for them at once", async () => {
+  const { doom, host, removed, play } = setup();
+  await play();
+  // Slack answers the first of these last, if both are sent at once.
+  const waits = [30, 0];
+  let post = 0;
+  host.post = async () => {
+    const ts = `asked-${++post}`;
+    await Bun.sleep(waits[post - 1]!);
+    return { channelId: "channel", ts };
+  };
+  await Promise.all([doom.start("a", []), doom.start("b", [])]);
+  expect(removed).toEqual(["message-1", "asked-1"]);
+  doom.end("quit");
+  expect(removed.at(-1)).toBe("asked-2");
+});
+
 test("buttons follow the player to another channel, and go from the old one", async () => {
   const { doom, host, play } = setup();
   const removed: DoomMessage[] = [];

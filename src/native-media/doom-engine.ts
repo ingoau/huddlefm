@@ -1,4 +1,4 @@
-import { doomButtons, type DoomButtonId } from "../doom.ts";
+import { doomButtons, doomTicRate, type DoomButtonId } from "../doom.ts";
 
 /** Doom draws at this size, for a 4:3 screen whose pixels are not square. */
 export const doomWidth = 320;
@@ -23,7 +23,10 @@ export class DoomKeys {
   /** Holds a button's key for a while, or for longer if it is held already. */
   press(id: DoomButtonId) {
     const { key, tics, longest } = doomButtons[id];
-    this.hold(key, Math.min(longest, (this.held.get(key) ?? 0) + tics));
+    this.hold(
+      key,
+      Math.min(longest, Math.max(0, this.held.get(key) ?? 0) + tics),
+    );
   }
 
   hold(key: string, tics: number) {
@@ -31,10 +34,14 @@ export class DoomKeys {
     this.set(key, true);
   }
 
-  /** Called before each tic: lets go of the keys whose time is up. */
-  tick() {
+  /**
+   * Called before Doom runs some tics, which is one unless it fell behind:
+   * lets go of the keys whose time is up. However many it is, a key just
+   * pressed is held through them, or Doom would never see it.
+   */
+  tick(running = 1) {
     for (const [key, tics] of this.held)
-      if (tics > 0) this.held.set(key, tics - 1);
+      if (tics > 0) this.held.set(key, tics - running);
       else {
         this.held.delete(key);
         this.set(key, false);
@@ -71,10 +78,12 @@ export class DoomEngine {
     if (down) this.exports.reportKeyDown(code);
     else this.exports.reportKeyUp(code);
   });
+  /** The tic Doom has run to, by the clock. */
+  private tic = 0;
   private reads = 0;
   private error: string | undefined;
 
-  private constructor() {}
+  private constructor(private now: () => number) {}
 
   static async load(
     bytes: BufferSource,
@@ -86,8 +95,8 @@ export class DoomEngine {
       wait?: () => void;
     },
   ) {
-    const engine = new DoomEngine();
     const now = options.now ?? (() => performance.now());
+    const engine = new DoomEngine(now);
     const pixels = new Uint32Array(doomWidth * doomHeight);
     let width = 0;
     let height = 0;
@@ -153,13 +162,22 @@ export class DoomEngine {
     });
     engine.exports = instance.exports as unknown as DoomExports;
     engine.run(() => engine.exports.initGame());
+    engine.tic = engine.clockTic();
     return engine;
   }
 
   /** Runs the game to now, with the keys held that should be. */
   tick() {
-    this.keys.tick();
+    // Doom waits for the next tic if it is up to date, so it always runs one.
+    const clock = this.clockTic();
+    const running = Math.max(1, clock - this.tic);
+    this.tic = Math.min(this.tic + running, clock + 1);
+    this.keys.tick(running);
     this.run(() => this.exports.tickGame());
+  }
+
+  private clockTic() {
+    return Math.floor((this.now() * doomTicRate) / 1_000);
   }
 
   private run(step: () => void) {

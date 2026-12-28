@@ -55,6 +55,8 @@ export type DoomSession = {
   messages: Set<string>;
   /** Messages with its buttons on their way to Slack. */
   posting: number;
+  /** Settles once the last of them is there. */
+  posted: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -143,6 +145,7 @@ export class DoomControls {
         presses: 0,
         messages: new Set(),
         posting: 0,
+        posted: Promise.resolve(),
       };
       this.expire(game, this.timeouts.startMs, "start timeout");
       this.host.changed();
@@ -229,7 +232,15 @@ export class DoomControls {
     game.timer = setTimeout(() => this.end(reason, undefined, game), ms);
   }
 
-  private async postControls(game: DoomSession) {
+  // One message at a time, so the one kept is the lowest in the thread.
+  private postControls(game: DoomSession) {
+    const posted = game.posted.then(() => this.postNext(game));
+    game.posted = posted.catch(() => {});
+    return posted;
+  }
+
+  private async postNext(game: DoomSession) {
+    if (this.game !== game) return;
     game.posting++;
     let message: DoomMessage;
     try {
