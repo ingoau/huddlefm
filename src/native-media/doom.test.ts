@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import {
 } from "./doom-engine.ts";
 import { DoomFrames } from "./doom-frames.ts";
 import { DoomGame, doomPath } from "./doom-game.ts";
+import { readLines } from "./session.ts";
 import { cardSize } from "./video-format.ts";
 
 describe("Doom's keys", () => {
@@ -156,7 +157,7 @@ describe("the tile", () => {
 test("an engine that isn't there fails cleanly", async () => {
   const failed = Promise.withResolvers<string>();
   const game = new DoomGame(
-    { onStarted() {}, onFailed: failed.resolve },
+    { onLoaded() {}, onStarted() {}, onFailed: failed.resolve },
     "/nonexistent/doom.wasm",
   );
   expect(await failed.promise).toContain("/nonexistent/doom.wasm");
@@ -164,28 +165,125 @@ test("an engine that isn't there fails cleanly", async () => {
   game.stop();
 });
 
-test("a game that draws nothing is given up on", async () => {
-  // A module whose initGame and tickGame do nothing.
-  const idle = [
-    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
-    [0x01, 0x04, 0x01, 0x60, 0x00, 0x00],
-    [0x03, 0x02, 0x01, 0x00],
-    [0x07, 0x17, 0x02],
-    [0x08, ...Buffer.from("initGame"), 0x00, 0x00],
-    [0x08, ...Buffer.from("tickGame"), 0x00, 0x00],
-    [0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b],
-  ].flat();
+describe("a stand-in for the engine", () => {
   const directory = mkdtempSync(join(tmpdir(), "huddlefm-doom-"));
   const path = join(directory, "idle.wasm");
-  await Bun.write(path, new Uint8Array(idle));
-  try {
+  afterAll(() => rmSync(directory, { recursive: true }));
+  beforeAll(async () => {
+    // A module whose initGame and tickGame do nothing.
+    const idle = [
+      [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+      [0x01, 0x04, 0x01, 0x60, 0x00, 0x00],
+      [0x03, 0x02, 0x01, 0x00],
+      [0x07, 0x17, 0x02],
+      [0x08, ...Buffer.from("initGame"), 0x00, 0x00],
+      [0x08, ...Buffer.from("tickGame"), 0x00, 0x00],
+      [0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b],
+    ].flat();
+    await Bun.write(path, new Uint8Array(idle));
+  });
+
+  test("a game that draws nothing is given up on", async () => {
+    let loaded = false;
     const failed = Promise.withResolvers<string>();
-    new DoomGame({ onStarted() {}, onFailed: failed.resolve }, path, 300);
+    const game = new DoomGame(
+      {
+        onLoaded: () => void (loaded = true),
+        onStarted() {},
+        onFailed: failed.resolve,
+      },
+      path,
+      400,
+    );
     expect(await failed.promise).toBe("Doom stopped responding");
-  } finally {
-    rmSync(directory, { recursive: true });
-  }
+    expect(loaded).toBeTrue();
+    expect(DoomGame.hung).toBeTrue();
+    game.stop();
+  });
+
+  test("the media process outlives a game that fails, and one that never loads", async () => {
+    for (const engine of ["/nonexistent/doom.wasm", path]) {
+      const media = mediaProcess(engine);
+      try {
+        media.send({ type: "doom", on: true });
+        await media.next("doom_failed");
+        media.send({ type: "doom", on: true });
+        await media.next("doom_failed");
+        media.send({ type: "leave" });
+        expect(await media.exited).toBe(0);
+      } finally {
+        media.stop();
+      }
+    }
+  }, 20_000);
 });
+
+/** The real media process, joining a Chime that never answers. */
+function mediaProcess(engine: string) {
+  const chime = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (request, server) =>
+      server.upgrade(request, {
+        headers: { "Sec-WebSocket-Protocol": "_aws_wt_session" },
+      })
+        ? undefined
+        : new Response("upgrade failed", { status: 400 }),
+    websocket: { message() {} },
+  });
+  const child = Bun.spawn([process.execPath, `${import.meta.dir}/main.ts`], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "ignore",
+    env: { ...process.env, DOOM_WASM: engine },
+  });
+  const events: string[] = [];
+  let arrived = Promise.withResolvers<void>();
+  void readLines(child.stdout, (line) => {
+    const { type } = JSON.parse(line) as { type?: string };
+    if (!type) return;
+    events.push(type);
+    arrived.resolve();
+  });
+  const send = (message: unknown) => {
+    child.stdin.write(`${JSON.stringify(message)}\n`);
+    void child.stdin.flush();
+  };
+  send({
+    type: "bootstrap",
+    payload: {
+      sessionId: "media",
+      meeting: {
+        MediaPlacement: {
+          SignalingUrl: `ws://127.0.0.1:${chime.port}/`,
+          AudioHostUrl: "",
+        },
+      },
+      attendee: { AttendeeId: "bot", JoinToken: "token" },
+      initialVolume: 0.5,
+      duckingMode: "gentle",
+      video: { width: 1280, height: 720, fps: 30 },
+    },
+  });
+  return {
+    send,
+    exited: child.exited,
+    /** Waits for the next event of this type, passing over the others. */
+    async next(type: string) {
+      for (;;) {
+        const event = events.shift();
+        if (event === type) return;
+        if (event) continue;
+        arrived = Promise.withResolvers();
+        await arrived.promise;
+      }
+    },
+    stop() {
+      child.kill("SIGKILL");
+      void chime.stop(true);
+    },
+  };
+}
 
 // These need the engine, which only the Docker image has. DOOM_WASM is where
 // a copy is; the Dockerfile says which it should be.
@@ -252,6 +350,7 @@ describe.skipIf(!existsSync(doomPath()))("the engine", () => {
   test("runs in its worker until it is stopped", async () => {
     const started = Promise.withResolvers<void>();
     const game = new DoomGame({
+      onLoaded() {},
       onStarted: started.resolve,
       onFailed: (error) => started.reject(new Error(error)),
     });
@@ -265,4 +364,41 @@ describe.skipIf(!existsSync(doomPath()))("the engine", () => {
     await Bun.sleep(300);
     expect(game.frames.latest).toBe(stopped);
   }, 20_000);
+
+  test("the media process starts a game, stops it and starts another", async () => {
+    const media = mediaProcess(doomPath());
+    try {
+      media.send({ type: "doom", on: true });
+      await media.next("doom_started");
+      media.send({ type: "doom_press", button: "nonsense", name: "Ada" });
+      media.send({ type: "doom_press", button: "fire", name: "Ada" });
+      media.send({ type: "doom", on: false });
+      media.send({ type: "doom", on: true });
+      await media.next("doom_started");
+      // One the app lost track of makes way for a new one.
+      media.send({ type: "doom", on: true });
+      await media.next("doom_started");
+      media.send({ type: "leave" });
+      expect(await media.exited).toBe(0);
+    } finally {
+      media.stop();
+    }
+  }, 40_000);
+
+  test("what Doom says as it stops is the error", async () => {
+    const { engine, run } = await load();
+    // Doom marks each block of memory it hands out, and checks when it is
+    // given back, as a bullet hole's is.
+    const { memory } = Reflect.get(engine, "exports");
+    const play = () => {
+      for (let tic = 0; tic < 300; tic++) {
+        const words = new Int32Array(memory.buffer);
+        for (let at = 0; at < words.length; at++)
+          if (words[at] === 0x1d4a11) words[at] = 0;
+        if (tic % 5 === 0) engine.keys.press("fire");
+        run(1);
+      }
+    };
+    expect(play).toThrow(/^[A-Z]_\w+: /);
+  });
 });

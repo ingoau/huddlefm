@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Coordinator } from "./coordinator.ts";
 import {
+  commandHelp,
   parseMentionCommand,
   runMentionCommand,
   seekStep,
@@ -270,24 +271,30 @@ test("iddqd starts Doom, typed exactly, and is not in the help", async () => {
   expect(parseMentionCommand("IDDQD!")).toEqual({ type: "doom" });
   for (const text of ["iddq", "idkfa", "idqdd", "play doom", "doom"])
     expect(parseMentionCommand(text)).toBeUndefined();
+  expect(commandHelp).not.toMatch(/iddqd|doom/i);
 
   const players: string[] = [];
   const coordinator = {
     primeManager: async () => {},
     startDoom: async (userId: string) => {
       players.push(userId);
-      return players.length === 1
-        ? { ok: true }
-        : { ok: false, error: "Doom didn’t start." };
+      return [
+        { ok: false, error: "Doom didn’t start." },
+        { ok: true },
+        { ok: true, channelId: "C1" },
+      ][players.length - 1];
     },
   } as unknown as Coordinator;
-  expect(await runMentionCommand(coordinator, "U1", { type: "doom" })).toEqual({
+  const run = () => runMentionCommand(coordinator, "U1", { type: "doom" });
+  expect(await run()).toEqual({ ok: false, text: "Doom didn’t start." });
+  expect(await run()).toEqual({
     ok: true,
     text: "Doom is on my tile. Play it with the buttons.",
   });
-  expect(await runMentionCommand(coordinator, "U1", { type: "doom" })).toEqual({
-    ok: false,
-    text: "Doom didn’t start.",
+  // The controls can be in a channel of their own.
+  expect(await run()).toEqual({
+    ok: true,
+    text: "Doom is on my tile. Play it with the buttons in <#C1>.",
   });
-  expect(players).toEqual(["U1", "U1"]);
+  expect(players).toEqual(["U1", "U1", "U1"]);
 });

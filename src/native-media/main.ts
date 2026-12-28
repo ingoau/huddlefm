@@ -79,8 +79,10 @@ let statsTimer: ReturnType<typeof setInterval> | undefined;
 let leaving: Promise<void> | undefined;
 let trackSwap = 0;
 let wantVideo = true;
-/** The game of Doom on the tile, if there is one. */
+/** The game of Doom, if there is one. */
 let doom: DoomGame | undefined;
+/** Whether it is on the tile, which it is once its engine has loaded. */
+let doomShown = false;
 /** The entry the card shows, which trails `play` by the swap delay. */
 let shownEntry: string | undefined;
 /** The best lyrics so far for the current entry, like the page's. */
@@ -236,7 +238,7 @@ function syncVideo() {
  * always on for Doom, which only it shows.
  */
 function cameraWanted() {
-  return Boolean(doom) || (wantVideo && !share);
+  return doomShown || (wantVideo && !share);
 }
 
 function syncCamera() {
@@ -245,27 +247,39 @@ function syncCamera() {
 }
 
 function startDoom() {
-  if (doom || leaving) return;
-  const game = new DoomGame({
-    onStarted: () => {
-      log("info", "doom_started", "Doom started");
-      emit("doom_started");
-    },
-    onFailed: (error) => {
-      log("warn", "doom_failed", "Doom stopped", { error });
-      stopDoom();
-      emit("doom_failed", { message: error });
-    },
-  });
-  doom = game;
-  card?.setDoom(game.frames.buffer);
-  syncCamera();
+  // One the app lost track of as it crashed.
+  stopDoom();
+  try {
+    if (DoomGame.hung) throw new Error("An earlier game hung");
+    const game = new DoomGame({
+      onLoaded: () => {
+        doomShown = true;
+        card?.setDoom(game.frames.buffer);
+        syncCamera();
+      },
+      onStarted: () => {
+        log("info", "doom_started", "Doom started");
+        emit("doom_started");
+      },
+      onFailed: doomFailed,
+    });
+    doom = game;
+  } catch (error) {
+    doomFailed(errorMessage(error));
+  }
+}
+
+function doomFailed(error: string) {
+  log("warn", "doom_failed", "Doom stopped", { error });
+  stopDoom();
+  emit("doom_failed", { message: error });
 }
 
 function stopDoom() {
-  if (!doom) return;
-  doom.stop();
+  doom?.stop();
   doom = undefined;
+  if (!doomShown) return;
+  doomShown = false;
   card?.setDoom(undefined);
   syncCamera();
 }

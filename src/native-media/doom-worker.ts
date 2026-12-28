@@ -22,6 +22,7 @@ async function start(path: string, buffer: SharedArrayBuffer) {
     wait: () => Atomics.wait(never, 0, 0, 1),
   });
   engine = doom;
+  send({ type: "loaded" });
   const opening = new DoomOpening(doom);
   const timer = setInterval(() => {
     try {

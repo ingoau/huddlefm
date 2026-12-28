@@ -18,16 +18,21 @@ const quitAction = `${actionPrefix}quit`;
 /** The game ends once nobody has pressed anything for this long. */
 const idleMs = 120_000;
 const notStarted = "Doom didn’t start. Try again in a moment.";
+export const doomIsOver = "That game of Doom is over.";
 /** How long the media process gets to load the game and start the level. */
 const startMs = 20_000;
+
+/** A message with the game's buttons, which may move to another channel. */
+export type DoomMessage = { channelId: string; ts: string };
 
 export type DoomHost = {
   sessionId: string;
   sendMedia(message: unknown): void;
   /** Posts beside the player, and says which message it was. */
-  post(text: string, blocks: unknown[]): Promise<string>;
-  remove(messageTs: string): Promise<void>;
-  /** The name to show on the tile for someone who pressed a button. */
+  post(text: string, blocks: unknown[]): Promise<DoomMessage>;
+  /** Deletes a message, or says it could not. */
+  remove(message: DoomMessage): Promise<boolean>;
+  /** The user's name, or their ID if Slack doesn't give one. */
   name(userId: string): Promise<string>;
   /** A game started or ended, which the session's leave timers go by. */
   changed(): void;
@@ -38,14 +43,18 @@ export type DoomHost = {
   ): void;
 };
 
-type Game = {
-  startedBy: string;
+export type DoomSession = {
+  readonly startedBy: string;
   startedAt: number;
   /** Why it didn't start, or nothing once it has. */
   start: PromiseWithResolvers<string | undefined>;
   playing: boolean;
   presses: number;
-  controlsTs?: string;
+  controls?: DoomMessage;
+  /** Every message its buttons have been in. */
+  messages: Set<string>;
+  /** Messages with its buttons on their way to Slack. */
+  posting: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -96,7 +105,9 @@ export function doomControlBlocks(sessionId: string) {
 }
 
 export class DoomControls {
-  private game: Game | undefined;
+  private game: DoomSession | undefined;
+  /** Messages deleted already, which more clicks may still come from. */
+  private removed = new Set<string>();
 
   constructor(
     private host: DoomHost,
@@ -108,8 +119,12 @@ export class DoomControls {
     return Boolean(this.game);
   }
 
-  get startedBy() {
-    return this.game?.startedBy;
+  /** The game a click on this message is for, if that one is still on. */
+  gameOf(messageTs: string | undefined) {
+    const game = this.game;
+    // A click can be faster than Slack's answer to the post.
+    if (!messageTs || !game || game.posting || game.messages.has(messageTs))
+      return game;
   }
 
   /**
@@ -126,6 +141,8 @@ export class DoomControls {
         start: Promise.withResolvers(),
         playing: false,
         presses: 0,
+        messages: new Set(),
+        posting: 0,
       };
       this.expire(game, this.timeouts.startMs, "start timeout");
       this.host.changed();
@@ -138,10 +155,21 @@ export class DoomControls {
     try {
       await this.postControls(game);
     } catch (error) {
-      if (!game.controlsTs) this.end("controls failed", undefined, game);
+      if (!game.controls) this.end("controls failed", undefined, game);
       throw error;
     }
-    if (this.game !== game) return notStarted;
+    if (this.game !== game) return doomIsOver;
+  }
+
+  /** The player moved to another channel, so the buttons go there too. */
+  async moved() {
+    const game = this.game;
+    if (!game?.playing) return;
+    try {
+      await this.postControls(game);
+    } catch {
+      this.end("controls failed", undefined, game);
+    }
   }
 
   /** Presses a button in the game. False if there is no game to play. */
@@ -175,7 +203,7 @@ export class DoomControls {
     clearTimeout(game.timer);
     this.host.sendMedia({ type: "doom", on: false });
     game.start.resolve(notStarted);
-    if (game.controlsTs) void this.host.remove(game.controlsTs);
+    if (game.controls) void this.remove(game.controls);
     if (game.playing)
       this.host.audit("doom.ended", userId, {
         reason,
@@ -185,27 +213,48 @@ export class DoomControls {
     this.host.changed();
   }
 
-  private expire(game: Game, ms: number, reason: string) {
+  /**
+   * Deletes buttons with no game behind them. False if they are going
+   * already, as people mash them when a game ends.
+   */
+  async remove(message: DoomMessage) {
+    if (this.removed.has(message.ts)) return false;
+    this.removed.add(message.ts);
+    if (!(await this.host.remove(message))) this.removed.delete(message.ts);
+    return true;
+  }
+
+  private expire(game: DoomSession, ms: number, reason: string) {
     clearTimeout(game.timer);
     game.timer = setTimeout(() => this.end(reason, undefined, game), ms);
   }
 
-  private async postControls(game: Game) {
-    const messageTs = await this.host.post(
-      "Doom controls",
-      doomControlBlocks(this.host.sessionId),
-    );
+  private async postControls(game: DoomSession) {
+    game.posting++;
+    let message: DoomMessage;
+    try {
+      message = await this.host.post(
+        "Doom controls",
+        doomControlBlocks(this.host.sessionId),
+      );
+    } finally {
+      game.posting--;
+    }
+    game.messages.add(message.ts);
     // Whatever it stands in for goes: the last ones, or all of them if the
     // game ended while they were on their way.
-    const old = this.game === game ? game.controlsTs : messageTs;
-    if (this.game === game) game.controlsTs = messageTs;
-    if (old) await this.host.remove(old);
+    const old = this.game === game ? game.controls : message;
+    if (this.game === game) game.controls = message;
+    if (old) await this.remove(old);
   }
 
   /** A press doesn't wait long for a name Slack is slow to give. */
   private name(userId: string) {
     return Promise.race([
-      this.host.name(userId).catch(() => "Someone"),
+      this.host
+        .name(userId)
+        .then((name) => (name === userId ? "Someone" : name))
+        .catch(() => "Someone"),
       Bun.sleep(1_000).then(() => "Someone"),
     ]);
   }

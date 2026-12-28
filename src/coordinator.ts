@@ -13,7 +13,13 @@ import {
   type HuddleRejoiner,
   type MediaClose,
 } from "./auto-rejoin.ts";
-import { doomAction, DoomControls, type DoomAction } from "./doom-controls.ts";
+import {
+  doomAction,
+  DoomControls,
+  doomIsOver,
+  type DoomAction,
+  type DoomMessage,
+} from "./doom-controls.ts";
 import { loadFatigue, skipBystanderShare } from "./fatigue.ts";
 import type { JoinedHuddle } from "./slack-huddle.ts";
 import {
@@ -1199,9 +1205,12 @@ export class Coordinator {
     this.doom = new DoomControls({
       sessionId: this.id,
       sendMedia: (message) => this.sendMedia(message),
-      post: (text, blocks) =>
-        this.post(this.room.uiChannelId, this.room.uiThreadTs, text, blocks),
-      remove: (messageTs) => this.removeDoomControls(messageTs),
+      post: async (text, blocks) => {
+        const { uiChannelId, uiThreadTs } = this.room;
+        const ts = await this.post(uiChannelId, uiThreadTs, text, blocks);
+        return { channelId: uiChannelId, ts };
+      },
+      remove: (message) => this.removeDoomControls(message),
       name: (userId) => this.slack.displayName(userId),
       changed: () => this.refreshIdle(),
       audit: (event, userId, fields) =>
@@ -1976,20 +1985,20 @@ export class Coordinator {
   // A click on Doom's buttons. It doesn't wait behind the session's queue of
   // actions, which preparing or changing songs can hold up.
   private async doomAction(interaction: Interaction, action: DoomAction) {
-    const { userId } = interaction;
-    if (!this.doom.active) {
+    const { userId, messageTs: ts, channelId } = interaction;
+    const game = this.doom.gameOf(ts);
+    if (!game) {
       // Buttons left behind by a crash, or clicked as the game ended.
-      if (interaction.messageTs)
-        await this.removeDoomControls(interaction.messageTs);
-      return this.notice(userId, "That game of Doom is over.");
+      if (ts && !(await this.doom.remove({ channelId, ts }))) return;
+      return this.notice(userId, doomIsOver);
     }
     if (action !== "quit") {
-      if (!this.isParticipantOrManager(userId))
+      if (!this.canPlayDoom(userId))
         return this.rejectNonParticipant(interaction);
       await this.doom.press(userId, action.button);
       return;
     }
-    if (userId !== this.doom.startedBy) {
+    if (userId !== game.startedBy) {
       // Channel managers and workspace admins may end sessions from outside
       // the huddle, so they may end the game from there too.
       await this.primeRoles(userId, true);
@@ -2007,23 +2016,31 @@ export class Coordinator {
         );
       }
     }
-    this.doom.end("quit", userId);
+    // Only the game that was quit, if another began meanwhile.
+    this.doom.end("quit", userId, game);
   }
 
-  private removeDoomControls(messageTs: string) {
-    return this.slack
-      .delete(this.room.uiChannelId, messageTs)
-      .catch((error) =>
-        this.log.warn(
-          { event: "doom_controls_delete_failed", messageTs, err: error },
-          "Could not delete the Doom controls",
-        ),
+  // Only people in the huddle, whatever their role: nobody else sees the tile.
+  private canPlayDoom(userId: string) {
+    return this.participants.has(userId) && !this.isExcluded(userId);
+  }
+
+  private async removeDoomControls({ channelId, ts }: DoomMessage) {
+    try {
+      await this.slack.delete(channelId, ts);
+      return true;
+    } catch (error) {
+      this.log.warn(
+        { event: "doom_controls_delete_failed", messageTs: ts, err: error },
+        "Could not delete the Doom controls",
       );
+      return false;
+    }
   }
 
   /** Starts Doom on the tile, or brings its buttons back into view. */
   async startDoom(userId: string) {
-    if (!this.isParticipantOrManager(userId))
+    if (!this.canPlayDoom(userId))
       return {
         ok: false as const,
         error: "Join the huddle before playing Doom.",
@@ -2034,7 +2051,12 @@ export class Coordinator {
       userId,
       [...this.participants].filter((id) => id !== this.botUserId),
     );
-    return error ? { ok: false as const, error } : { ok: true as const };
+    if (error) return { ok: false as const, error };
+    // The buttons can be in a channel of their own.
+    const { uiChannelId } = this.room;
+    return uiChannelId === this.roomId
+      ? { ok: true as const }
+      : { ok: true as const, channelId: uiChannelId };
   }
 
   mediaEvent(
@@ -4281,6 +4303,7 @@ export class Coordinator {
       this.room.companionChannelId = channelId;
       this.store.setUiLocation(this.id, channelId, "", channelId);
       await this.reanchor(previousChannelId);
+      await this.doom.moved();
     });
   }
 

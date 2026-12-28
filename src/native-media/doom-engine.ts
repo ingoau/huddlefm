@@ -137,9 +137,11 @@ export class DoomEngine {
       console: {
         onInfoMessage() {},
         onErrorMessage(at: number, length: number) {
-          engine.error = new TextDecoder().decode(
-            new Uint8Array(engine.exports.memory.buffer, at, length),
-          );
+          const text = new TextDecoder()
+            .decode(new Uint8Array(engine.exports.memory.buffer, at, length))
+            .trim();
+          // An error is followed by an empty one.
+          if (text) engine.error = text;
         },
       },
       // Games aren't saved.
@@ -162,6 +164,7 @@ export class DoomEngine {
 
   private run(step: () => void) {
     this.reads = 0;
+    this.error = undefined;
     try {
       step();
     } catch (error) {

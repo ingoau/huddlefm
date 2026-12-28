@@ -569,9 +569,12 @@ async function runCommand(
     }
     case "doom": {
       const result = await coordinator.startDoom(userId);
-      return result.ok
-        ? { ok: true, text: "Doom is on my tile. Play it with the buttons." }
-        : failure(result);
+      if (!result.ok) return failure(result);
+      const where = result.channelId ? ` in <#${result.channelId}>` : "";
+      return {
+        ok: true,
+        text: `Doom is on my tile. Play it with the buttons${where}.`,
+      };
     }
     case "add": {
       // As the Add dialog reads a pasted link, so a playlist link adds the

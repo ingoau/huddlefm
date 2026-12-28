@@ -3,6 +3,8 @@ import {
   doomAction,
   doomControlBlocks,
   DoomControls,
+  doomIsOver,
+  type DoomMessage,
 } from "./doom-controls.ts";
 import { doomButtons, type DoomButtonId } from "./doom.ts";
 
@@ -12,14 +14,15 @@ function setup(timeouts?: { idleMs: number; startMs: number }) {
   const removed: string[] = [];
   const audit: unknown[][] = [];
   let changes = 0;
+  const at = (ts: string): DoomMessage => ({ channelId: "channel", ts });
   const host = {
     sessionId: "session",
     sendMedia: (message: unknown) => void media.push(message),
     post: async (_text: string, _blocks: unknown[]) => {
       posted.push(`message-${posted.length + 1}`);
-      return posted.at(-1)!;
+      return at(posted.at(-1)!);
     },
-    remove: async (messageTs: string) => void removed.push(messageTs),
+    remove: async ({ ts }: DoomMessage) => (removed.push(ts), true),
     name: async (userId: string) => `Name ${userId}`,
     changed: () => void changes++,
     audit: (...args: unknown[]) => void audit.push(args),
@@ -104,7 +107,9 @@ test("starting it again moves the buttons down and keeps the game", async () => 
   expect(media).toEqual([{ type: "doom", on: true }]);
   expect(posted).toEqual(["message-1", "message-2"]);
   expect(removed).toEqual(["message-1"]);
-  expect(doom.startedBy).toBe("starter");
+  expect(doom.gameOf(undefined)?.startedBy).toBe("starter");
+  // Both messages are this game's, as a click on the old one may be late.
+  expect(doom.gameOf("message-1")).toBe(doom.gameOf("message-2")!);
   doom.end("quit");
   expect(removed).toEqual(["message-1", "message-2"]);
 });
@@ -176,15 +181,62 @@ test("a game that crashes takes its buttons with it", async () => {
 
 test("buttons that arrive after the game ended are removed", async () => {
   const { doom, host, removed } = setup();
-  const late = Promise.withResolvers<string>();
+  const late = Promise.withResolvers<DoomMessage>();
   host.post = () => late.promise;
   const started = doom.start("starter", []);
   doom.mediaEvent("doom_started");
   await Bun.sleep(5);
   doom.end("quit");
-  late.resolve("late");
-  expect(await started).toContain("didn’t start");
+  late.resolve({ channelId: "channel", ts: "late" });
+  expect(await started).toBe(doomIsOver);
   expect(removed).toEqual(["late"]);
+});
+
+test("buttons follow the player to another channel, and go from the old one", async () => {
+  const { doom, host, play } = setup();
+  const removed: DoomMessage[] = [];
+  host.remove = async (message) => (removed.push(message), true);
+  await play();
+  host.post = async () => ({ channelId: "elsewhere", ts: "moved" });
+  await doom.moved();
+  expect(removed).toEqual([{ channelId: "channel", ts: "message-1" }]);
+  doom.end("quit");
+  expect(removed.at(-1)).toEqual({ channelId: "elsewhere", ts: "moved" });
+
+  await doom.moved();
+  expect(removed).toHaveLength(2);
+});
+
+test("a click belongs to the game its message was posted for", async () => {
+  const { doom, play } = setup();
+  await play();
+  const first = doom.gameOf("message-1")!;
+  expect(first).toBeDefined();
+  doom.end("quit");
+  expect(doom.gameOf("message-1")).toBeUndefined();
+  await play("friend");
+  expect(doom.gameOf("message-1")).toBeUndefined();
+  expect(doom.gameOf("message-2")?.startedBy).toBe("friend");
+  // Ending a game that is over leaves the one after it alone.
+  doom.end("quit", "starter", first);
+  expect(doom.active).toBeTrue();
+  doom.end("quit");
+});
+
+test("a message is deleted once, unless that failed", async () => {
+  const { doom, host, removed } = setup();
+  const old = { channelId: "channel", ts: "old" };
+  expect(await doom.remove(old)).toBeTrue();
+  expect(await doom.remove(old)).toBeFalse();
+  expect(removed).toEqual(["old"]);
+
+  let tries = 0;
+  host.remove = async () => ++tries > 1;
+  const stuck = { channelId: "channel", ts: "stuck" };
+  await doom.remove(stuck);
+  await doom.remove(stuck);
+  await doom.remove(stuck);
+  expect(tries).toBe(2);
 });
 
 test("a game whose buttons can't be posted ends", async () => {
@@ -201,11 +253,15 @@ test("a game whose buttons can't be posted ends", async () => {
 
 test("a press goes through when Slack can't say whose it is", async () => {
   const { doom, host, media, play } = setup();
+  await play();
+  // The Slack app answers with the ID when it can't look someone up.
+  host.name = async (userId) => userId;
+  await doom.press("friend", "open");
+  expect(media.at(-1)).toMatchObject({ button: "open", name: "Someone" });
   host.name = async () => {
     throw new Error("no profile");
   };
-  await play();
-  await doom.press("friend", "open");
-  expect(media.at(-1)).toMatchObject({ button: "open", name: "Someone" });
+  await doom.press("friend", "fire");
+  expect(media.at(-1)).toMatchObject({ button: "fire", name: "Someone" });
   doom.end("quit");
 });

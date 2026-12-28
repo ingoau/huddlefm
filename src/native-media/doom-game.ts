@@ -6,6 +6,8 @@ export type ToDoomWorker =
   | { type: "press"; button: DoomButtonId };
 
 export type FromDoomWorker =
+  // The engine is there and works; the title follows at once.
+  | { type: "loaded" }
   | { type: "started" }
   // The engine could not be loaded, or stopped with an error.
   | { type: "failed"; error: string };
@@ -18,13 +20,22 @@ const stallMs = 10_000;
 
 /** One game of Doom, in a worker of its own. */
 export class DoomGame {
+  /**
+   * Whether a game has hung in this process. Its thread may still be spinning,
+   * as a worker can't be stopped in the middle of a WebAssembly call, so there
+   * should not be more of them.
+   */
+  static hung = false;
   readonly frames = new DoomFrames();
+  private loaded = false;
   private worker: Worker;
   private watchdog: ReturnType<typeof setInterval>;
   private over = false;
 
   constructor(
     private events: {
+      /** The game is about to draw its title. */
+      onLoaded(): void;
       /** The first level is up, and presses now count. */
       onStarted(): void;
       /** The game stopped by itself, and is gone. */
@@ -38,7 +49,10 @@ export class DoomGame {
     worker.addEventListener("message", (event) => {
       const message = (event as MessageEvent<FromDoomWorker>).data;
       if (this.over) return;
-      if (message.type === "started") this.events.onStarted();
+      if (message.type === "loaded") {
+        this.loaded = true;
+        this.events.onLoaded();
+      } else if (message.type === "started") this.events.onStarted();
       else this.fail(message.error);
     });
     worker.addEventListener("error", (event) => {
@@ -49,7 +63,10 @@ export class DoomGame {
     let seen = 0;
     this.watchdog = setInterval(() => {
       const { latest } = this.frames;
-      if (latest === seen) this.fail("Doom stopped responding");
+      if (latest === seen) {
+        DoomGame.hung ||= this.loaded;
+        this.fail("Doom stopped responding");
+      }
       seen = latest;
     }, stall);
     this.send({ type: "start", path, frames: this.frames.buffer });
