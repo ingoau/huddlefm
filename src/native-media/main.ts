@@ -5,6 +5,7 @@
 import { Application, createEncoder, Signal } from "libopus-wasm";
 import type { Lyric } from "@braccato/core";
 import type { ChimeBootstrap } from "../slack-huddle.ts";
+import { isDoomButton } from "../doom.ts";
 import { errorMessage } from "../error-message.ts";
 import { AudioEngine } from "./audio-engine.ts";
 import {
@@ -17,6 +18,7 @@ import { AudioPresence } from "./audio-presence.ts";
 import { ContentShares, contentSuffix } from "./content-shares.ts";
 import { DataChannel, dataTopic } from "./data-channel.ts";
 import { FfmpegDecoder, sampleRate } from "./decoder.ts";
+import { DoomGame } from "./doom-game.ts";
 import { SpeechSignals } from "./speech.ts";
 import type { LyricsCredits } from "./lyrics-view.ts";
 import type { DisplayMode } from "./video-card.ts";
@@ -77,6 +79,8 @@ let statsTimer: ReturnType<typeof setInterval> | undefined;
 let leaving: Promise<void> | undefined;
 let trackSwap = 0;
 let wantVideo = true;
+/** The game of Doom on the tile, if there is one. */
+let doom: DoomGame | undefined;
 /** The entry the card shows, which trails `play` by the swap delay. */
 let shownEntry: string | undefined;
 /** The best lyrics so far for the current entry, like the page's. */
@@ -224,13 +228,46 @@ async function start(bootstrap: ChimeBootstrap) {
 
 function syncVideo() {
   if (!link) return;
-  card?.setVideo(link.sendingVideo && wantVideo && !share);
+  card?.setVideo(link.sendingVideo && cameraWanted());
 }
 
-/** The camera tile is off while the screen share shows the card instead. */
+/**
+ * The camera tile is off while the screen share shows the card instead, but
+ * always on for Doom, which only it shows.
+ */
+function cameraWanted() {
+  return Boolean(doom) || (wantVideo && !share);
+}
+
 function syncCamera() {
-  link?.setVideo(wantVideo && !share);
+  link?.setVideo(cameraWanted());
   syncVideo();
+}
+
+function startDoom() {
+  if (doom || leaving) return;
+  const game = new DoomGame({
+    onStarted: () => {
+      log("info", "doom_started", "Doom started");
+      emit("doom_started");
+    },
+    onFailed: (error) => {
+      log("warn", "doom_failed", "Doom stopped", { error });
+      stopDoom();
+      emit("doom_failed", { message: error });
+    },
+  });
+  doom = game;
+  card?.setDoom(game.frames.buffer);
+  syncCamera();
+}
+
+function stopDoom() {
+  if (!doom) return;
+  doom.stop();
+  doom = undefined;
+  card?.setDoom(undefined);
+  syncCamera();
 }
 
 /** Whether the screen share is up and carrying the music. */
@@ -404,6 +441,17 @@ function handle(message: Record<string, any>) {
     if (!shownEntry) card?.reset(currentIdle());
     return;
   }
+  if (message.type === "doom") {
+    if (message.on) startDoom();
+    else stopDoom();
+    return;
+  }
+  if (message.type === "doom_press") {
+    if (!isDoomButton(message.button)) return;
+    doom?.press(message.button);
+    card?.doomPress(String(message.name ?? ""), message.button);
+    return;
+  }
   if (message.type === "data_broadcast") {
     broadcastData(message.payload);
     return;
@@ -521,6 +569,7 @@ function finish(code: number, reason?: string) {
     clearInterval(pacer);
     clearInterval(statsTimer);
     audioPresence?.stop();
+    doom?.stop();
     engine?.dispose();
     await card?.stop();
     const content = share;

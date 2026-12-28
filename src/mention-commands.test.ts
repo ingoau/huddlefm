@@ -264,3 +264,30 @@ test("a mention to skip from someone who may only vote says how the vote stands"
     text: "Voted to skip. 1 of 3 votes.",
   });
 });
+
+test("iddqd starts Doom, typed exactly, and is not in the help", async () => {
+  expect(parseMentionCommand("iddqd")).toEqual({ type: "doom" });
+  expect(parseMentionCommand("IDDQD!")).toEqual({ type: "doom" });
+  for (const text of ["iddq", "idkfa", "idqdd", "play doom", "doom"])
+    expect(parseMentionCommand(text)).toBeUndefined();
+
+  const players: string[] = [];
+  const coordinator = {
+    primeManager: async () => {},
+    startDoom: async (userId: string) => {
+      players.push(userId);
+      return players.length === 1
+        ? { ok: true }
+        : { ok: false, error: "Doom didn’t start." };
+    },
+  } as unknown as Coordinator;
+  expect(await runMentionCommand(coordinator, "U1", { type: "doom" })).toEqual({
+    ok: true,
+    text: "Doom is on my tile. Play it with the buttons.",
+  });
+  expect(await runMentionCommand(coordinator, "U1", { type: "doom" })).toEqual({
+    ok: false,
+    text: "Doom didn’t start.",
+  });
+  expect(players).toEqual(["U1", "U1"]);
+});

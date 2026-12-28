@@ -13,6 +13,7 @@ import {
   type HuddleRejoiner,
   type MediaClose,
 } from "./auto-rejoin.ts";
+import { doomAction, DoomControls, type DoomAction } from "./doom-controls.ts";
 import { loadFatigue, skipBystanderShare } from "./fatigue.ts";
 import type { JoinedHuddle } from "./slack-huddle.ts";
 import {
@@ -979,6 +980,8 @@ export class Coordinator {
   private hintedViews = new Map<string, boolean>();
   // Jellyfin, for whoever in the session has linked a server.
   private jellyfinUi?: JellyfinUi;
+  // Doom on the tile, which mentioning the bot with iddqd starts.
+  private doom: DoomControls;
   private autoplayGeneration = 0;
   // Discovery turns come every `autoplayDiscoveryInterval` picks; a skipped
   // discovery backs the interval off, one that plays through restores it.
@@ -1193,6 +1196,17 @@ export class Coordinator {
           }),
       },
     );
+    this.doom = new DoomControls({
+      sessionId: this.id,
+      sendMedia: (message) => this.sendMedia(message),
+      post: (text, blocks) =>
+        this.post(this.room.uiChannelId, this.room.uiThreadTs, text, blocks),
+      remove: (messageTs) => this.removeDoomControls(messageTs),
+      name: (userId) => this.slack.displayName(userId),
+      changed: () => this.refreshIdle(),
+      audit: (event, userId, fields) =>
+        this.audit.record(event, userId, { sessionId: this.id, ...fields }),
+    });
     if (jellyfin)
       this.jellyfinUi = new JellyfinUi({
         sessionId: this.id,
@@ -1799,6 +1813,8 @@ export class Coordinator {
 
   async action(interaction: Interaction) {
     this.scrobbling?.syncAnalyticsUser(interaction.userId);
+    const doom = doomAction(interaction.actionId);
+    if (doom) return this.doomAction(interaction, doom);
     const ending = this.endingAction(interaction);
     const channelDefaults = channelRoleActions.has(interaction.actionId);
     // Settings opens with a trigger ID that expires after three seconds, which
@@ -1957,6 +1973,70 @@ export class Coordinator {
     });
   }
 
+  // A click on Doom's buttons. It doesn't wait behind the session's queue of
+  // actions, which preparing or changing songs can hold up.
+  private async doomAction(interaction: Interaction, action: DoomAction) {
+    const { userId } = interaction;
+    if (!this.doom.active) {
+      // Buttons left behind by a crash, or clicked as the game ended.
+      if (interaction.messageTs)
+        await this.removeDoomControls(interaction.messageTs);
+      return this.notice(userId, "That game of Doom is over.");
+    }
+    if (action !== "quit") {
+      if (!this.isParticipantOrManager(userId))
+        return this.rejectNonParticipant(interaction);
+      await this.doom.press(userId, action.button);
+      return;
+    }
+    if (userId !== this.doom.startedBy) {
+      // Channel managers and workspace admins may end sessions from outside
+      // the huddle, so they may end the game from there too.
+      await this.primeRoles(userId, true);
+      if (!this.can(userId, "end-session")) {
+        if (!this.isParticipantOrManager(userId))
+          return this.rejectNonParticipant(interaction);
+        this.audit.record("action.denied", userId, {
+          sessionId: this.id,
+          actionId: interaction.actionId,
+          capability: "end-session",
+        });
+        return this.notice(
+          userId,
+          "Only whoever started Doom, or someone who can end the session, can quit it.",
+        );
+      }
+    }
+    this.doom.end("quit", userId);
+  }
+
+  private removeDoomControls(messageTs: string) {
+    return this.slack
+      .delete(this.room.uiChannelId, messageTs)
+      .catch((error) =>
+        this.log.warn(
+          { event: "doom_controls_delete_failed", messageTs, err: error },
+          "Could not delete the Doom controls",
+        ),
+      );
+  }
+
+  /** Starts Doom on the tile, or brings its buttons back into view. */
+  async startDoom(userId: string) {
+    if (!this.isParticipantOrManager(userId))
+      return {
+        ok: false as const,
+        error: "Join the huddle before playing Doom.",
+      };
+    if (this.inactive())
+      return { ok: false as const, error: this.suspendedNotice() };
+    const error = await this.doom.start(
+      userId,
+      [...this.participants].filter((id) => id !== this.botUserId),
+    );
+    return error ? { ok: false as const, error } : { ok: true as const };
+  }
+
   mediaEvent(
     type: string,
     details?: {
@@ -2049,6 +2129,8 @@ export class Coordinator {
       { event: "media_event", mediaEvent: type, entryId: details?.entryId },
       "Media event received",
     );
+    if (type === "doom_started" || type === "doom_failed")
+      return this.doom.mediaEvent(type);
     if (type === "share_failed" || type === "video_failed")
       return this.enqueue(() => this.videoFailed(type, details?.entryId));
     if (type === "track_error" || type === "stalled")
@@ -2262,6 +2344,8 @@ export class Coordinator {
     return this.enqueue(() => {
       this.awaitingMediaStatus = true;
       this.sendMedia({ type: "status" });
+      // A game that played on through a crash of the app has lost its buttons.
+      if (!this.doom.active) this.sendMedia({ type: "doom", on: false });
       // Client mods dropped the session when it was suspended; this has them
       // sync with this one.
       this.sendMedia({ type: "announce" });
@@ -11313,6 +11397,7 @@ export class Coordinator {
     this.holdLeaveTimer(
       "idle",
       () =>
+        !this.doom.active &&
         !this.current &&
         !this.standbyWaits &&
         !this.queue.some((entry) => entry.status === "preparing"),
@@ -11321,7 +11406,7 @@ export class Coordinator {
     );
     this.holdLeaveTimer(
       "paused",
-      () => this.state === "paused",
+      () => !this.doom.active && this.state === "paused",
       this.config.pausedMs,
       "Playback paused. I’ll leave in 2 minutes.",
     );
@@ -11380,6 +11465,7 @@ export class Coordinator {
   private stopWork() {
     // Clients see the session end or pause for a restart, then hear no more.
     this.plugins.finish();
+    this.doom.end("session stopped");
     if (this.current)
       this.jellyfinUi?.stopped(this.current.id, this.playbackSeconds);
     this.jellyfinUi?.close();
