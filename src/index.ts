@@ -29,8 +29,11 @@ import {
   runAgentCommand,
   stripMentions,
 } from "./agent.ts";
-import { parseMentionCommand, runMentionCommand } from "./mention-commands.ts";
-import { isVideoLink } from "./videos.ts";
+import {
+  parseMentionCommand,
+  runMentionCommand,
+  videoMention,
+} from "./mention-commands.ts";
 import { loadConfig } from "./config.ts";
 import { doomAction, doomIsOver } from "./doom-controls.ts";
 import {
@@ -1839,7 +1842,11 @@ async function joinHuddle(
     const blocked = store.channelBlock(channelId);
     if (blocked) await coordinator.channelBlocked(blocked.blockedBy);
     playerReady.resolve(!blocked);
-    return { sessionId: coordinator.id, huddleId: joined.huddleId };
+    return {
+      sessionId: coordinator.id,
+      huddleId: joined.huddleId,
+      videoStarted: coordinator.videoStarted,
+    };
   } catch (err) {
     if (earlyPlayer)
       background(
@@ -2721,7 +2728,7 @@ async function joinMentionedHuddle(
     await notify(notice.text, notice.blocks);
     return false;
   }
-  return true;
+  return result.videoStarted ?? true;
 }
 
 // Joins a huddle as it starts in a channel whose managers turned on auto
@@ -3368,14 +3375,13 @@ function handleHuddleEvent(event: HuddleEvent) {
         "mention_action_failed",
         "Could not handle huddle mention",
       );
+      const video = videoMention(
+        command,
+        coordinator,
+        config.excludedUserIds.has(event.userId),
+      );
       if (!coordinator) {
-        const videoUrl =
-          command?.type === "add" &&
-          isVideoLink(command.url) &&
-          !config.excludedUserIds.has(event.userId)
-            ? command.url
-            : undefined;
-        void joinMentionedHuddle(event, videoUrl)
+        void joinMentionedHuddle(event, video?.url)
           .then((joined) => settleMention(joined))
           .catch(actionFailed);
       } else if (bare) {
@@ -3433,13 +3439,7 @@ function handleHuddleEvent(event: HuddleEvent) {
           .repost()
           .then(() => settleMention(true))
           .catch(actionFailed);
-      } else if (
-        coordinator.singleVideo &&
-        (!command ||
-          !["pause", "resume", "seek", "now-playing", "end", "help"].includes(
-            command.type,
-          ))
-      ) {
+      } else if (video?.restricted) {
         settleMention(false);
         void mentionEphemeral(
           event.channelId,

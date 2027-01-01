@@ -917,8 +917,14 @@ export class Coordinator {
     requester: string;
     controller: AbortController;
     shared: ReturnType<typeof Promise.withResolvers<void>>;
+    started: ReturnType<typeof Promise.withResolvers<boolean>>;
     timer?: ReturnType<typeof setTimeout>;
   };
+
+  // Settle the mention on playback or failure without holding up the join.
+  get videoStarted() {
+    return this.oneOff?.started.promise;
+  }
 
   get singleVideo() {
     return !!this.oneOff;
@@ -1175,6 +1181,7 @@ export class Coordinator {
         requester: hostId,
         controller: new AbortController(),
         shared: Promise.withResolvers<void>(),
+        started: Promise.withResolvers<boolean>(),
       };
     this.audit = {
       record: (event, actorId, details = {}) =>
@@ -1490,6 +1497,7 @@ export class Coordinator {
     if (!this.oneOff || !this.current || this.inactive()) return;
     this.store.setSession(this.id, { singleVideo: false });
     this.oneOff = undefined;
+    this.plugins.refreshYou();
     this.startSessionExtras();
     this.scheduleAutoplay();
     this.render();
@@ -1925,8 +1933,6 @@ export class Coordinator {
         "jump_to_time",
         "continue_session",
         "end_session",
-        "open_end_session",
-        "end_session_confirm",
       ].includes(interaction.actionId)
     )
       return this.notice(
@@ -3301,7 +3307,7 @@ export class Coordinator {
       const previous = this.playbackSeconds;
       this.playbackSeconds = seconds;
       this.sendMedia({ type: "seek", seconds });
-      this.plugins.changed();
+      this.seekChanged();
       this.audit.record("playback.seeked", userId, {
         sessionId: this.id,
         trackId: current.id,
@@ -3751,7 +3757,7 @@ export class Coordinator {
     await this.primeManager(userId);
     return {
       capabilities: capabilities.filter((value) => this.can(userId, value)),
-      admin: this.settingsAdmin(userId),
+      admin: !this.singleVideo && this.settingsAdmin(userId),
       ...(this.jellyfinUi
         ? { jellyfin: this.jellyfinUi.hasServers(userId) }
         : {}),
@@ -3982,6 +3988,19 @@ export class Coordinator {
           return { ok: false, error: "That song isn't an autoplay pick." };
         return press("queue_keep_autoplay", trackId);
       case "end":
+        if (this.singleVideo) {
+          if (
+            command.block ||
+            command.save === "user" ||
+            command.save === "channel"
+          )
+            return {
+              ok: false,
+              error:
+                "Choose Continue as session before saving or blocking the huddle.",
+            };
+          return press("end_session");
+        }
         return this.pluginEnd(userId, command);
     }
     return { ok: false, error: "That command is not available here." };
@@ -4329,6 +4348,11 @@ export class Coordinator {
     setting: string,
     change: PluginSettingChange,
   ): Promise<AgentResult> {
+    if (this.singleVideo)
+      return {
+        ok: false,
+        error: "Choose Continue as session to change settings.",
+      };
     if (this.inactive())
       return { ok: false, error: "This session is not active." };
     await this.primeManager(userId);
@@ -5052,6 +5076,14 @@ export class Coordinator {
         error: "session_inactive",
       });
     }
+    if (this.singleVideo) {
+      this.auditIntegrationRejected(options, "single_video");
+      return this.replyIntegration(options, {
+        ok: false,
+        error: "single_video",
+        message: "Choose Continue as session before requesting control.",
+      });
+    }
     if (!this.hostId && !this.communism) {
       this.auditIntegrationRejected(options, "no_host");
       return this.replyIntegration(options, {
@@ -5218,7 +5250,8 @@ export class Coordinator {
       permissions: string[];
       id?: string;
     },
-    reason: "session_inactive" | "no_host" | "host_unreachable",
+    reason:
+      "session_inactive" | "no_host" | "host_unreachable" | "single_video",
   ) {
     const requestId = options.id;
     if (
@@ -7250,6 +7283,7 @@ export class Coordinator {
     // Send the play command to media before the deferred bookkeeping, so
     // audio starts while the rest runs.
     this.sendMedia(await playMsg);
+    this.oneOff?.started.resolve(true);
     if (this.playbackSeconds)
       this.sendMedia({ type: "seek", seconds: this.playbackSeconds });
     if (paused) this.sendMedia({ type: "pause" });
@@ -8115,6 +8149,12 @@ export class Coordinator {
     this.seekBy(interaction.userId, offset);
   }
 
+  private seekChanged() {
+    // The compact Slack player shows the clock even while paused.
+    if (this.singleVideo) this.render();
+    else this.plugins.changed();
+  }
+
   private seekBy(userId: string, offset: number) {
     const previous = this.playbackSeconds;
     this.playbackSeconds = Math.min(
@@ -8122,7 +8162,7 @@ export class Coordinator {
       Math.max(0, previous + offset),
     );
     this.sendMedia({ type: "seek", offset });
-    this.plugins.changed();
+    this.seekChanged();
     this.jellyfinUi?.playing(
       this.current!,
       this.playbackSeconds,
@@ -11291,6 +11331,11 @@ export class Coordinator {
         interaction.userId,
         "That track ended. Reopen Jump to.",
       );
+    if (current.live)
+      return this.notice(
+        interaction.userId,
+        "You can’t seek in a live stream.",
+      );
     const raw = interaction.state.time?.value?.value?.trim() ?? "";
     const chapter = Number(
       interaction.state.chapter?.start?.selected_option?.value,
@@ -11315,7 +11360,7 @@ export class Coordinator {
     const previous = this.playbackSeconds;
     this.playbackSeconds = seconds;
     this.sendMedia({ type: "seek", seconds });
-    this.plugins.changed();
+    this.seekChanged();
     this.audit.record("playback.seeked", interaction.userId, {
       sessionId: this.id,
       trackId: current.id,
@@ -11745,6 +11790,7 @@ export class Coordinator {
       clearTimeout(this.oneOff.timer);
       this.oneOff.controller.abort();
       this.oneOff.shared.resolve();
+      this.oneOff.started.resolve(false);
     }
     // Clients see the session end or pause for a restart, then hear no more.
     this.plugins.finish();

@@ -44,6 +44,7 @@ async function setup(
     sessionLimit?: number;
     singleVideo?: boolean;
     topic?: boolean;
+    live?: boolean;
     shares?: number;
     defaults?: import("./store.ts").ChannelDefaults;
     fail?: "resolve" | "prepare" | "audio";
@@ -106,6 +107,10 @@ async function setup(
       prepared.push({ id, video: false });
       return file(`${id}.opus`);
     },
+    prepareLive: async () => ({
+      form: "video",
+      stream: { url: clip.canonicalUrl, live: true },
+    }),
     prepareVideo: async (
       track: TrackMetadata,
       _dir: string,
@@ -158,6 +163,7 @@ async function setup(
         sourceInput: url,
         canonicalUrl: url,
         kind: options.topic ? "song" : "video",
+        ...(options.live ? { live: true, duration: undefined } : {}),
       };
     },
     suggestions: async () => [],
@@ -229,7 +235,12 @@ async function setup(
     coordinator.mediaEvent("content_shares", { count: options.shares });
   await coordinator.start();
   // Everyone may add, skip and pause.
-  const allowed = ["add", "add-bulk", "skip", "pause"];
+  const allowed = options.defaults?.permissions ?? [
+    "add",
+    "add-bulk",
+    "skip",
+    "pause",
+  ];
   for (const capability of allowed)
     store.setPermission(coordinator.id, capability, true);
   Reflect.set(coordinator, "allowed", new Set(allowed));
@@ -379,6 +390,15 @@ test("one video waits for sharing, limits the player and leaves quietly even wit
   await press(coordinator, "seek_forward");
   expect(media).toContainEqual({ type: "pause" });
   expect(media).toContainEqual({ type: "seek", offset: 10 });
+  expect(JSON.stringify(result.player())).toContain("0:10 / 10:00");
+  await coordinator.agentJumpTo("host", { position: 79 });
+  expect(JSON.stringify(result.player())).toContain("1:19 / 10:00");
+  await press(coordinator, "jump_to_time", {
+    type: "view_submission",
+    metadata: { entryId: media.find((m) => m.type === "play").entryId },
+    state: { time: { value: { value: "4:13" } } },
+  });
+  expect(JSON.stringify(result.player())).toContain("4:13 / 10:00");
   await press(coordinator, "toggle_playback");
   await coordinator.mediaEvent("track_ended", {
     entryId: media.find((m) => m.type === "play").entryId,
@@ -410,6 +430,98 @@ test("a second share reported during startup cancels pending playback", async ()
   expect(ephemeral[0]?.text).toContain("already sharing");
   expect(media.at(-1)).toEqual({ type: "leave" });
   expect(media.some((m) => m.type === "play")).toBeFalse();
+});
+
+test("live videos omit seeking and enforce the same restriction on submissions", async () => {
+  const result = await setup({ singleVideo: true, live: true });
+  const { coordinator, media } = result;
+  coordinator.mediaEvent("share_started");
+  expect(await coordinator.videoStarted).toBeTrue();
+  await until(() => buttons(result.player()).includes("continue_session"));
+  expect(buttons(result.player()).filter(Boolean)).toEqual([
+    "toggle_playback",
+    "continue_session",
+  ]);
+  expect(JSON.stringify(result.player())).toContain("LIVE");
+  await press(coordinator, "jump_to_time", {
+    type: "view_submission",
+    metadata: { entryId: media.find((m) => m.type === "play").entryId },
+    state: { time: { value: { value: "4:13" } } },
+  });
+  expect(media.some((m) => m.type === "seek")).toBeFalse();
+  await coordinator.endFromSlack();
+});
+
+test("one-off controls respect permissions and reject session management until conversion", async () => {
+  const { coordinator, media, modals, dms, ephemeral } = await setup({
+    singleVideo: true,
+    defaults: { permissions: [] },
+  });
+  coordinator.mediaEvent("share_started");
+  await until(() => media.some((m) => m.type === "play"));
+  for (const action of ["toggle_playback", "seek_forward", "open_jump_to"])
+    await press(coordinator, action, { userId: "guest" });
+  for (const action of [
+    "open_settings",
+    "open_add_to_queue",
+    "open_end_session",
+    "next_track",
+    "volume_up",
+  ])
+    await press(coordinator, action);
+  await press(coordinator, "continue_session", { userId: "outsider" });
+  expect(coordinator.singleVideo).toBeTrue();
+  expect(modals).toHaveLength(0);
+  expect(
+    media.some((m) => ["pause", "seek", "leave"].includes(m.type)),
+  ).toBeFalse();
+  const notices = ephemeral.length;
+  await coordinator.handleIntegrationCommand(
+    "Ubot",
+    {
+      type: "request_control",
+      channel: "channel",
+      permissions: ["add"],
+      events: [],
+    },
+    "9.0",
+    "Dbot",
+  );
+  expect(ephemeral).toHaveLength(notices);
+  expect(JSON.stringify(dms)).toContain("single_video");
+  await coordinator.endFromSlack();
+});
+
+test("client mods regain full permissions on conversion and cannot save or change settings before it", async () => {
+  const { coordinator, media } = await setup({ singleVideo: true });
+  coordinator.mediaEvent("share_started");
+  await until(() => media.some((m) => m.type === "play"));
+  const send = (payload: Record<string, unknown>) =>
+    coordinator.dataMessage({
+      userId: "host",
+      attendeeId: "host-attendee",
+      payload: { v: 1, ...payload },
+    });
+  const permissions = () =>
+    media.findLast((m) => m.payload?.type === "you")?.payload;
+  send({ type: "sync", client: "taut" });
+  await until(() => !!permissions());
+  expect(permissions().capabilities).not.toContain("add");
+  expect(permissions().admin).toBeFalse();
+  send({
+    type: "command",
+    id: "r1",
+    command: { type: "end", save: "user", name: "test", block: true },
+  });
+  send({ type: "setting", id: "r2", setting: "volume", value: 75 });
+  for (const id of ["r1", "r2"])
+    await until(() =>
+      media.some((m) => m.payload?.id === id && m.payload?.ok === false),
+    );
+  await press(coordinator, "continue_session");
+  await until(() => permissions()?.admin === true);
+  expect(permissions().capabilities).toContain("add");
+  await coordinator.endFromSlack();
 });
 
 test("a participant can continue without restarting the video or losing position", async () => {
@@ -444,6 +556,7 @@ test("one video respects screen slots and server limits after joining", async ()
   ]) {
     const result = await setup({ singleVideo: true, ...options });
     await until(() => result.media.some((m) => m.type === "leave"));
+    expect(await result.coordinator.videoStarted).toBeFalse();
     expect(result.ephemeral[0]?.text).toMatch(
       /already sharing|disabled|server limit/,
     );
