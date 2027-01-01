@@ -2191,10 +2191,13 @@ async function mediaHostLost(runtime: Runtime) {
       sessionId: coordinator.id,
       mediaSessionId: runtime.bootstrap.sessionId,
     },
-    "The media host stopped; restoring the session once it is back",
+    coordinator.singleVideo
+      ? "The media host stopped during one-off playback"
+      : "The media host stopped; restoring the session once it is back",
   );
   const suspended = await coordinator.suspendForRestart(
     Date.now() + hostedResumeTtlMs,
+    { hostLost: true },
   );
   if (runtimes.get(runtime.bootstrap.sessionId) === runtime)
     runtimes.delete(runtime.bootstrap.sessionId);
@@ -3720,13 +3723,10 @@ async function shutdownSteps() {
       // again once it is back.
       // Media whose host went is restored by rejoining instead.
       const detach = runtime.media.hosted && runtime.media.connected;
-      // The host keeps what the media says from now on for the next app.
-      if (detach) runtime.media.hold();
-      const suspended = await coordinator.suspendForRestart(
-        resumeUntil,
-        detach,
-      );
-      if (!detach) return;
+      const suspended = await coordinator.suspendForRestart(resumeUntil, {
+        hold: detach ? () => runtime.media.hold() : undefined,
+      });
+      if (!detach || coordinator.singleVideo) return;
       if (suspended) await runtime.media.detach();
       else await runtime.media.close();
     }),

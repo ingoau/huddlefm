@@ -1489,8 +1489,24 @@ export class Coordinator {
 
   private async failSingleVideo(text: string) {
     if (!this.oneOff || this.inactive()) return;
-    void this.notice(this.oneOff.requester, text);
-    await this.end(undefined, "video failed");
+    // The requester may have opted out of the companion channel. Reply
+    // where they mentioned the bot, and leave without waiting on Slack.
+    const user = this.oneOff.requester;
+    const notice = this.slack
+      .ephemeral(
+        this.room.sourceChannelId ?? this.room.uiChannelId,
+        user,
+        text,
+        this.room.huddleThreadTs ?? this.room.uiThreadTs,
+      )
+      .catch(() => this.slack.dm(user, text))
+      .catch((error) =>
+        this.log.warn(
+          { event: "single_video_notice_failed", user, err: error },
+          "Could not report the video failure",
+        ),
+      );
+    await Promise.all([notice, this.end(undefined, "video failed")]);
   }
 
   private continueSession() {
@@ -4648,17 +4664,23 @@ export class Coordinator {
   }
 
   /**
-   * Saves the session for the app's restart. With `detach`, its media plays
-   * on, on a media host, and the caller detaches from it: the player says the
-   * controls are back shortly instead of a notice saying the music stops.
+   * A hosted session can play through an app restart. Hold its events for
+   * the next app only once we know the session will actually be resumed.
    */
-  suspendForRestart(resumeUntil: number, detach = false) {
+  suspendForRestart(
+    resumeUntil: number,
+    options: { hold?: () => void; hostLost?: boolean } = {},
+  ) {
     return this.enqueue(async () => {
       if (this.inactive()) return false;
       if (this.singleVideo) {
-        await this.end(undefined, "restart");
+        if (options.hostLost)
+          await this.failSingleVideo("I lost the connection to the huddle.");
+        else await this.end(undefined, "restart");
         return false;
       }
+      options.hold?.();
+      const detach = !!options.hold;
       await this.suspend(resumeUntil, {
         detach,
         reason: "restart",

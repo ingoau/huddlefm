@@ -46,6 +46,8 @@ async function setup(
     topic?: boolean;
     live?: boolean;
     shares?: number;
+    companion?: boolean;
+    sourceUnavailable?: boolean;
     defaults?: import("./store.ts").ChannelDefaults;
     fail?: "resolve" | "prepare" | "audio";
   } = {},
@@ -54,6 +56,7 @@ async function setup(
   const posted: unknown[][] = [];
   const updates: unknown[][] = [];
   const ephemeral: { user: string; text: string }[] = [];
+  const noticeTargets: [string, string | undefined][] = [];
   const modals: unknown[][] = [];
   const updatedModals: [string, string | undefined, any][] = [];
   const dms: unknown[][] = [];
@@ -71,7 +74,15 @@ async function setup(
       updates.push(args);
     },
     delete: async () => {},
-    ephemeral: async (_channel: string, user: string, text: string) => {
+    ephemeral: async (
+      channel: string,
+      user: string,
+      text: string,
+      threadTs?: string,
+    ) => {
+      noticeTargets.push([channel, threadTs]);
+      if (options.sourceUnavailable && channel === "source")
+        throw new Error("not_in_channel");
       ephemeral.push({ user, text });
     },
     modal: async (...args: unknown[]) => {
@@ -188,7 +199,14 @@ async function setup(
       huddleCreatorId: "host",
       participantIds: ["host", "guest"],
       uiChannelId: "channel",
-      uiThreadTs: "1.0",
+      uiThreadTs: options.companion ? "" : "1.0",
+      ...(options.companion
+        ? {
+            sourceChannelId: "source",
+            huddleThreadTs: "2.0",
+            companionChannelId: "channel",
+          }
+        : {}),
       chimeMeeting: {},
       chimeAttendee: {},
     },
@@ -250,6 +268,7 @@ async function setup(
     posted,
     updates,
     ephemeral,
+    noticeTargets,
     modals,
     updatedModals,
     dms,
@@ -598,6 +617,28 @@ test("share, picture, playback and connection failures end a single video", asyn
   }
 });
 
+test("a lost media host reports failure in the original huddle thread or by DM", async () => {
+  for (const sourceUnavailable of [false, true]) {
+    const { coordinator, media, noticeTargets, ephemeral, dms, store } =
+      await setup({ singleVideo: true, companion: true, sourceUnavailable });
+    coordinator.mediaEvent("share_started");
+    await until(() => media.some((m) => m.type === "play"));
+    expect(
+      await coordinator.suspendForRestart(Date.now() + 60000, {
+        hostLost: true,
+      }),
+    ).toBeFalse();
+    expect(noticeTargets).toEqual([["source", "2.0"]]);
+    const text = "I lost the connection to the huddle.";
+    expect(ephemeral).toEqual(
+      sourceUnavailable ? [] : [{ user: "host", text }],
+    );
+    expect(dms).toEqual(sourceUnavailable ? [["host", text]] : []);
+    expect(media.at(-1)).toEqual({ type: "leave" });
+    expect(store.restorableSessions()).toHaveLength(0);
+  }
+});
+
 test("a one-off player is never resumed after a crash or planned restart", async () => {
   const { coordinator, store } = await setup({ singleVideo: true });
   expect(
@@ -606,9 +647,16 @@ test("a one-off player is never resumed after a crash or planned restart", async
   ).toEqual([coordinator.id]);
   await coordinator.endFromSlack();
   const other = await setup({ singleVideo: true });
+  let held = false;
   expect(
-    await other.coordinator.suspendForRestart(Date.now() + 60000, true),
+    await other.coordinator.suspendForRestart(Date.now() + 60000, {
+      hold: () => {
+        held = true;
+      },
+    }),
   ).toBeFalse();
+  expect(held).toBeFalse();
+  expect(other.ephemeral).toHaveLength(0);
   expect(other.media.at(-1)).toEqual({ type: "leave" });
 });
 
