@@ -2127,6 +2127,23 @@ async function restoreSession(boot: SavedSession) {
       if (runtimes.get(id) === reattached) runtimes.delete(id);
       await reattached.media.detach();
     }
+    // Invited again while this waited to be restored: once that session has
+    // the huddle, this one makes way for it, as a rejoin does.
+    if (error instanceof HuddleTakenError) {
+      const channelId = saved.sourceChannelId ?? saved.channelId;
+      await joinsSettled(channelId, room.callId);
+      // Still joining, as when shutting down cut the wait short: that join may
+      // yet fail, so this session stays saved for another pass.
+      if (huddleJoining(channelId, room.callId)) return;
+      if (huddleHeld(channelId, room.callId)) {
+        if (hostedSession) {
+          hosted.delete(saved.id);
+          await closeHosted(hostedSession.sessionId);
+        }
+        await retireRestore(saved);
+        return;
+      }
+    }
     throw error;
   }
   hosted.delete(saved.id);
@@ -2140,13 +2157,30 @@ async function restoreSession(boot: SavedSession) {
   captureAnalytics("session.restore_completed", { sessionId: saved.id });
 }
 
+// A session waiting to be restored whose huddle another session has now. Its
+// members stay in the controls channel, which the two share.
+async function retireRestore(saved: SavedSession) {
+  companions.retireSession(saved.id);
+  store.expireSession(saved.id);
+  await removeMediaFiles(saved.id);
+  pendingRestores.delete(saved.id);
+  await endSavedPlayer(
+    saved,
+    "Session ended. A new session is playing in this huddle.",
+  );
+  log.info(
+    { event: "restore_superseded", sessionId: saved.id },
+    "Retired interrupted session because another session has its huddle",
+  );
+  captureAnalytics("session.restore_superseded", { sessionId: saved.id });
+}
+
 // The player of a session that could not be restored, which would otherwise
 // keep its controls, or say HuddleFM is updating, with nothing behind them.
-async function endSavedPlayer(saved: {
-  id: string;
-  channelId: string;
-  uiTs: string;
-}) {
+async function endSavedPlayer(
+  saved: { id: string; channelId: string; uiTs: string },
+  text = "This session ended while HuddleFM was restarting.",
+) {
   if (!saved.uiTs) return;
   await slackApp
     .update(saved.channelId, saved.uiTs, "HuddleFM session ended", [
@@ -2154,7 +2188,7 @@ async function endSavedPlayer(saved: {
         type: "section",
         text: {
           type: "mrkdwn",
-          text: "This session ended while HuddleFM was restarting.",
+          text,
         },
       },
     ])
@@ -2573,6 +2607,20 @@ async function restoreEndedSession(interaction: Interaction) {
       properties: { durationMs: Date.now() - startedAt },
     });
   } catch (error) {
+    if (error instanceof HuddleTakenError) {
+      log.info(
+        {
+          event: "manual_restore_huddle_taken",
+          sessionId: session.id,
+          userId: interaction.userId,
+        },
+        "Manual restore refused because another session has the huddle",
+      );
+      await notify(
+        "HuddleFM already has a session in this huddle. End that one before restoring this one.",
+      );
+      return;
+    }
     log.error(
       {
         event: "manual_restore_failed",
