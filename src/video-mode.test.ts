@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import type { AuditLog } from "./audit-log.ts";
 import { Coordinator } from "./coordinator.ts";
 import type { LyricsCatalog } from "./lyrics.ts";
+import { runMentionCommand } from "./mention-commands.ts";
 import type { SlackAppAdapter } from "./slack-app.ts";
 import { Store } from "./store.ts";
 import type { PreparedMedia, TrackCatalog, TrackMetadata } from "./tracks.ts";
@@ -26,7 +27,12 @@ type Block = {
   type: string;
   block_id?: string;
   action_id?: string;
-  elements?: { action_id?: string; text?: { text?: string } }[];
+  elements?: {
+    action_id?: string;
+    text?: { text?: string };
+    value?: string;
+    style?: string;
+  }[];
   child_blocks?: Block[];
   title?: { text: string };
   subtitle?: { text: string };
@@ -43,6 +49,7 @@ async function setup(
     videoSessions?: number;
     sessionLimit?: number;
     singleVideo?: boolean;
+    streamed?: boolean;
     topic?: boolean;
     live?: boolean;
     shares?: number;
@@ -139,6 +146,14 @@ async function setup(
           filePath: await file("fallback.opus"),
         };
       if (track.kind === "video") {
+        if (options.streamed)
+          return {
+            form: "video",
+            stream: {
+              url: track.canonicalUrl,
+              subtitles: await file(`${id}.stream.srt`),
+            },
+          };
         const filePath = await file(`${id}.video.mkv`);
         await writeFile(
           captionsPath(filePath),
@@ -383,6 +398,12 @@ function buttons(blocks: Block[]) {
     .map((element) => element.action_id);
 }
 
+function playerRows(blocks: Block[]) {
+  return blocks[0]!
+    .child_blocks!.filter((block) => block.type === "actions")
+    .map((block) => block.elements!);
+}
+
 test("one video waits for sharing, limits the player and leaves quietly even with loop defaults", async () => {
   const result = await setup({
     singleVideo: true,
@@ -395,12 +416,15 @@ test("one video waits for sharing, limits the player and leaves quietly even wit
   expect(media.some((m) => m.type === "play")).toBeFalse();
   coordinator.mediaEvent("share_started");
   await until(() => media.some((m) => m.type === "play"));
-  expect(buttons(result.player()).filter(Boolean)).toEqual([
-    "seek_back",
-    "toggle_playback",
-    "seek_forward",
-    "open_jump_to",
-    "continue_session",
+  expect(
+    playerRows(result.player()).map((row) =>
+      row.map((button) => button.action_id),
+    ),
+  ).toEqual([
+    ["seek_back", "toggle_playback", "seek_forward"],
+    ["volume_down", "volume_up"],
+    ["open_jump_to", "toggle_captions", "save_track"],
+    ["continue_session"],
   ]);
   expect(
     (await coordinator.agentAdd("host", clip.canonicalUrl)).ok,
@@ -412,6 +436,10 @@ test("one video waits for sharing, limits the player and leaves quietly even wit
   expect(JSON.stringify(result.player())).toContain("0:10 / 10:00");
   await coordinator.agentJumpTo("host", { position: 79 });
   expect(JSON.stringify(result.player())).toContain("1:19 / 10:00");
+  await press(coordinator, "open_jump_to");
+  expect(result.modals.at(-1)?.[1]).toMatchObject({
+    callback_id: "jump_to_time",
+  });
   await press(coordinator, "jump_to_time", {
     type: "view_submission",
     metadata: { entryId: media.find((m) => m.type === "play").entryId },
@@ -426,6 +454,61 @@ test("one video waits for sharing, limits the player and leaves quietly even wit
   expect(posted).toHaveLength(1);
   expect(store.restorableSessions()).toHaveLength(0);
   expect(store.canvasStats().videos.count).toBe(1);
+});
+
+test("continuing a video adds track controls without changing the shared buttons", async () => {
+  const result = await setup({
+    singleVideo: true,
+    defaults: { permissions: ["volume", "pause"] },
+  });
+  const { coordinator, media, dms } = result;
+  coordinator.mediaEvent("share_started");
+  expect(await coordinator.videoStarted).toBeTrue();
+  await press(coordinator, "volume_up", { userId: "guest" });
+  expect(media.at(-1)).toEqual({ type: "volume", value: 0.7 });
+  expect(JSON.stringify(result.player())).toContain("Volume: 70%");
+  await press(coordinator, "volume_down", { userId: "guest" });
+  expect(media.at(-1)).toEqual({ type: "volume", value: 0.6 });
+  await press(coordinator, "toggle_playback");
+  await press(coordinator, "toggle_captions", { userId: "guest" });
+  expect(media.at(-1)).toEqual({ type: "captions", on: true });
+
+  const before = playerRows(result.player());
+  expect(before[0]![1]!.text?.text).toBe(":ms-play:");
+  expect(before[2]![1]!.style).toBe("primary");
+  const save = before[2]![2]!;
+  expect(save.value).toBe(media.find((m) => m.type === "play").entryId);
+  await press(coordinator, "save_track", {
+    userId: "guest",
+    value: save.value,
+  });
+  expect(dms.at(-1)?.[0]).toBe("guest");
+  expect(dms.at(-1)?.[1]).toContain(clip.sourceId);
+
+  await press(coordinator, "continue_session");
+  const after = playerRows(result.player());
+  expect(after[0]![0]!.action_id).toBe("previous_track");
+  expect(after[0]!.at(-1)!.action_id).toBe("next_track");
+  expect([after[0]!.slice(1, -1), ...after.slice(1)]).toEqual(
+    before.slice(0, 3),
+  );
+  await coordinator.endFromSlack();
+});
+
+test("a captions mention recognizes subtitles on a streamed one-off video", async () => {
+  const { coordinator, media } = await setup({
+    singleVideo: true,
+    streamed: true,
+  });
+  coordinator.mediaEvent("share_started");
+  expect(await coordinator.videoStarted).toBeTrue();
+  const reply = await runMentionCommand(coordinator, "host", {
+    type: "captions",
+    on: true,
+  });
+  expect(reply).toEqual({ ok: true, text: "Captions are on." });
+  expect(media.at(-1)).toEqual({ type: "captions", on: true });
+  await coordinator.endFromSlack();
 });
 
 test("one-off playback uses the linked upload even when YouTube classifies it as a song", async () => {
@@ -459,6 +542,10 @@ test("live videos omit seeking and enforce the same restriction on submissions",
   await until(() => buttons(result.player()).includes("continue_session"));
   expect(buttons(result.player()).filter(Boolean)).toEqual([
     "toggle_playback",
+    "volume_down",
+    "volume_up",
+    "toggle_captions",
+    "save_track",
     "continue_session",
   ]);
   expect(JSON.stringify(result.player())).toContain("LIVE");
@@ -478,21 +565,32 @@ test("one-off controls respect permissions and reject session management until c
   });
   coordinator.mediaEvent("share_started");
   await until(() => media.some((m) => m.type === "play"));
-  for (const action of ["toggle_playback", "seek_forward", "open_jump_to"])
+  const start = media.length;
+  for (const action of [
+    "toggle_playback",
+    "seek_forward",
+    "open_jump_to",
+    "volume_up",
+    "volume_down",
+    "toggle_captions",
+  ])
     await press(coordinator, action, { userId: "guest" });
   for (const action of [
     "open_settings",
     "open_add_to_queue",
     "open_end_session",
     "next_track",
-    "volume_up",
   ])
     await press(coordinator, action);
   await press(coordinator, "continue_session", { userId: "outsider" });
   expect(coordinator.singleVideo).toBeTrue();
   expect(modals).toHaveLength(0);
   expect(
-    media.some((m) => ["pause", "seek", "leave"].includes(m.type)),
+    media
+      .slice(start)
+      .some((m) =>
+        ["pause", "seek", "volume", "captions", "leave"].includes(m.type),
+      ),
   ).toBeFalse();
   const notices = ephemeral.length;
   await coordinator.handleIntegrationCommand(
@@ -526,6 +624,7 @@ test("client mods regain full permissions on conversion and cannot save or chang
   send({ type: "sync", client: "taut" });
   await until(() => !!permissions());
   expect(permissions().capabilities).not.toContain("add");
+  expect(permissions().capabilities).not.toContain("volume");
   expect(permissions().admin).toBeFalse();
   send({
     type: "command",
@@ -540,6 +639,7 @@ test("client mods regain full permissions on conversion and cannot save or chang
   await press(coordinator, "continue_session");
   await until(() => permissions()?.admin === true);
   expect(permissions().capabilities).toContain("add");
+  expect(permissions().capabilities).toContain("volume");
   await coordinator.endFromSlack();
 });
 

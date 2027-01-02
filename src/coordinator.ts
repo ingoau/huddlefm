@@ -455,6 +455,14 @@ function displayTitle(track: Pick<Entry, "title" | "kind" | "canonicalUrl">) {
   return trackKind(track) === "video" ? shorten(track.title, 100) : track.title;
 }
 
+async function hasVideoCaptions(entry: Entry) {
+  if (entry.form !== "video" && entry.form !== "music_video") return false;
+  const file = entry.stream
+    ? entry.stream.subtitles
+    : entry.filePath && captionsPath(entry.filePath);
+  return file ? Bun.file(file).exists() : false;
+}
+
 // The player's word on a live stream: that it is live, and since when, in
 // each viewer's own time.
 function liveStatus(entry: Pick<Entry, "live" | "liveSince">) {
@@ -1945,8 +1953,12 @@ export class Coordinator {
         "toggle_playback",
         "seek_back",
         "seek_forward",
+        "volume_down",
+        "volume_up",
         "open_jump_to",
         "jump_to_time",
+        "toggle_captions",
+        "save_track",
         "continue_session",
         "end_session",
       ].includes(interaction.actionId)
@@ -3356,15 +3368,10 @@ export class Coordinator {
         await this.render();
       }
       const current = this.current;
-      const available = Boolean(
-        current?.filePath &&
-        (current.form === "video" || current.form === "music_video") &&
-        (await Bun.file(captionsPath(current.filePath)).exists()),
-      );
       return {
         ok: true as const,
         captions: this.captions,
-        ...(enabled && current && !available
+        ...(enabled && current && !(await hasVideoCaptions(current))
           ? { note: "This video has no captions." }
           : {}),
       };
@@ -3772,7 +3779,11 @@ export class Coordinator {
   private async pluginYou(userId: string) {
     await this.primeManager(userId);
     return {
-      capabilities: capabilities.filter((value) => this.can(userId, value)),
+      // Client mods set volume through settings, which need a full session.
+      capabilities: capabilities.filter(
+        (value) =>
+          !(this.singleVideo && value === "volume") && this.can(userId, value),
+      ),
       admin: !this.singleVideo && this.settingsAdmin(userId),
       ...(this.jellyfinUi
         ? { jellyfin: this.jellyfinUi.hasServers(userId) }
@@ -4789,7 +4800,7 @@ export class Coordinator {
     if (this.isExcluded(userId)) return false;
     if (
       this.singleVideo &&
-      !["pause", "skip", "end-session"].includes(capability)
+      !["pause", "skip", "volume", "end-session"].includes(capability)
     )
       return false;
     if (this.integrations.get(userId)?.permissions.has(capability)) return true;
@@ -10767,9 +10778,83 @@ export class Coordinator {
       .filter((block) => block.child_blocks.length > 0);
   }
 
+  private playbackControls(id: string, current: Entry) {
+    const value = this.id;
+    const skipVotes = this.currentSkipVotes().length;
+    const back = when(
+      !current.live,
+      button("seek_back", icon(":ms-rewind:"), { value }),
+    );
+    const forward = when(
+      !current.live,
+      button("seek_forward", icon(":ms-fast-forward:"), { value }),
+    );
+    const playback = actions(`playback_${id}`, [
+      ...when(
+        !this.singleVideo,
+        button("previous_track", icon(":ms-skip-back:"), { value }),
+      ),
+      ...(this.videoMode ? back : []),
+      button(
+        "toggle_playback",
+        icon(this.state === "paused" ? ":ms-play:" : ":ms-pause:"),
+        { style: "primary", value },
+      ),
+      ...(this.videoMode ? forward : []),
+      ...when(
+        !this.singleVideo,
+        button(
+          "next_track",
+          icon(
+            skipVotes
+              ? `:ms-skip-forward: ${skipVotes}/${this.skipVotesNeeded()}`
+              : ":ms-skip-forward:",
+          ),
+          { value },
+        ),
+      ),
+    ]);
+    const volume = [
+      button("volume_down", icon(":ms-speaker-low-volume:"), { value }),
+      button("volume_up", icon(":ms-speaker-loud-volume:"), { value }),
+    ];
+    // Save and Like refer to the entry on screen, even if the track changes
+    // before the click reaches us.
+    const save = button("save_track", icon(":ms-floppy-disk:"), {
+      value: current.id,
+    });
+    if (this.videoMode)
+      return [
+        playback,
+        actions(`volume_${id}`, volume),
+        actions(`video_${id}`, [
+          ...when(
+            !current.live,
+            button("open_jump_to", plain(":ms-3-00:"), { value }),
+          ),
+          button("toggle_captions", plain("CC"), {
+            value,
+            ...(this.captions ? { style: "primary" } : {}),
+          }),
+          save,
+        ]),
+      ];
+    return [
+      playback,
+      actions(`volume_${id}`, [
+        ...volume,
+        button("like_track", icon(":ms-sparkling-heart:"), {
+          value: current.id,
+        }),
+      ]),
+      actions(`seek_${id}`, [...back, ...forward, save]),
+    ];
+  }
+
   private liveBlocks() {
     const id = `${this.id}_${this.revision}`;
     const current = this.current;
+    const volume = `Volume: ${Math.round(this.volume * 10_000) / 100}%`;
     if (this.singleVideo) {
       const entry = current ?? this.queue[0];
       const value = this.id;
@@ -10784,27 +10869,9 @@ export class Coordinator {
             ? [
                 context(
                   `current_status_${id}`,
-                  `${current.live ? liveStatus(current) : this.videoProgress(current.duration)}<${escape(current.canonicalUrl).replaceAll("|", "%7C")}|Open video>`,
+                  `${current.live ? liveStatus(current) : this.videoProgress(current.duration)}${volume} · <${escape(current.canonicalUrl).replaceAll("|", "%7C")}|Open video>`,
                 ),
-                actions(`playback_${id}`, [
-                  ...when(
-                    !current.live,
-                    button("seek_back", plain("−10s"), { value }),
-                  ),
-                  button(
-                    "toggle_playback",
-                    icon(this.state === "paused" ? ":ms-play:" : ":ms-pause:"),
-                    { style: "primary", value },
-                  ),
-                  ...when(
-                    !current.live,
-                    button("seek_forward", plain("+10s"), { value }),
-                  ),
-                  ...when(
-                    !current.live,
-                    button("open_jump_to", plain("Seek"), { value }),
-                  ),
-                ]),
+                ...this.playbackControls(id, current),
                 actions(`continue_${id}`, [
                   button("continue_session", plain("Continue as session"), {
                     value,
@@ -10820,7 +10887,6 @@ export class Coordinator {
         },
       ];
     }
-    const skipVotes = this.currentSkipVotes().length;
     const next = this.queue[0];
     const findingAutoplay = !next && this.autoplayPending;
     // Nothing playing, queued, or being chosen: offer to start something
@@ -10854,71 +10920,7 @@ export class Coordinator {
                       : addedBy(current)
                   }`,
                 ),
-                actions(`playback_${id}`, [
-                  button("previous_track", icon(":ms-skip-back:"), { value }),
-                  button(
-                    "toggle_playback",
-                    icon(this.state === "paused" ? ":ms-play:" : ":ms-pause:"),
-                    { style: "primary", value },
-                  ),
-                  button(
-                    "next_track",
-                    icon(
-                      skipVotes
-                        ? `:ms-skip-forward: ${skipVotes}/${this.skipVotesNeeded()}`
-                        : ":ms-skip-forward:",
-                    ),
-                    { value },
-                  ),
-                ]),
-                actions(`volume_${id}`, [
-                  button("volume_down", icon(":ms-speaker-low-volume:"), {
-                    value,
-                  }),
-                  button("volume_up", icon(":ms-speaker-loud-volume:"), {
-                    value,
-                  }),
-                  // Likes feed music recommendations, so video mode puts
-                  // Jump to in their place; a live stream has nowhere to
-                  // jump to.
-                  ...(this.videoMode
-                    ? when(
-                        !current.live,
-                        button("open_jump_to", plain(":ms-3-00:"), { value }),
-                      )
-                    : // Carries the entry rather than the session: a click
-                      // can land after the song has rolled over, and it
-                      // should like the song they were listening to rather
-                      // than whatever is playing by the time it arrives.
-                      [
-                        button("like_track", icon(":ms-sparkling-heart:"), {
-                          value: current.id,
-                        }),
-                      ]),
-                ]),
-                actions(`seek_${id}`, [
-                  ...when(
-                    !current.live,
-                    button("seek_back", icon(":ms-rewind:"), { value }),
-                  ),
-                  ...when(
-                    !current.live,
-                    button("seek_forward", icon(":ms-fast-forward:"), {
-                      value,
-                    }),
-                  ),
-                  // Carries the entry for the same reason the like button does.
-                  button("save_track", icon(":ms-floppy-disk:"), {
-                    value: current.id,
-                  }),
-                  ...when(
-                    this.videoMode,
-                    button("toggle_captions", plain("CC"), {
-                      value,
-                      ...(this.captions ? { style: "primary" } : {}),
-                    }),
-                  ),
-                ]),
+                ...this.playbackControls(id, current),
               ]
             : when(
                 idle,
@@ -10952,7 +10954,7 @@ export class Coordinator {
           ),
           context(
             `volume_status_${id}`,
-            `${this.videoMode ? "Video mode · " : ""}Volume: ${Math.round(this.volume * 10_000) / 100}%${this.communism ? " · ☭ Communism mode" : this.hostId ? ` · Host: <@${this.hostId}>` : " · No host"}${
+            `${this.videoMode ? "Video mode · " : ""}${volume}${this.communism ? " · ☭ Communism mode" : this.hostId ? ` · Host: <@${this.hostId}>` : " · No host"}${
               this.integrations.size
                 ? ` · Controlling: ${[...this.integrations.keys()].map((id) => `<@${id}>`).join(", ")}`
                 : ""
@@ -11207,17 +11209,7 @@ export class Coordinator {
       captions: this.captions,
     });
     const current = this.current;
-    if (
-      this.captions &&
-      current &&
-      !(
-        (current.form === "video" || current.form === "music_video") &&
-        (current.stream
-          ? Boolean(current.stream.subtitles)
-          : current.filePath &&
-            (await Bun.file(captionsPath(current.filePath)).exists()))
-      )
-    )
+    if (this.captions && current && !(await hasVideoCaptions(current)))
       await this.notice(interaction.userId, "This video has no captions.");
     await this.render();
   }
