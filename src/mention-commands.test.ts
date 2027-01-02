@@ -34,7 +34,17 @@ test("only a single video mention starts a temporary player, and only on join", 
   expect(
     videoMention(parseMentionCommand("skip"), session, false)?.restricted,
   ).toBeTrue();
-  for (const text of ["pause", "resume", "rewind", "now playing"])
+  for (const text of [
+    "pause",
+    "resume",
+    "rewind",
+    "volume up",
+    "volume down",
+    "volume 50",
+    "captions on",
+    "captions off",
+    "now playing",
+  ])
     expect(
       videoMention(parseMentionCommand(text), session, false),
     ).toBeUndefined();

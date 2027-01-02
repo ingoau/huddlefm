@@ -455,6 +455,14 @@ function displayTitle(track: Pick<Entry, "title" | "kind" | "canonicalUrl">) {
   return trackKind(track) === "video" ? shorten(track.title, 100) : track.title;
 }
 
+async function hasVideoCaptions(entry: Entry) {
+  if (entry.form !== "video" && entry.form !== "music_video") return false;
+  const file = entry.stream
+    ? entry.stream.subtitles
+    : entry.filePath && captionsPath(entry.filePath);
+  return file ? Bun.file(file).exists() : false;
+}
+
 // The player's word on a live stream: that it is live, and since when, in
 // each viewer's own time.
 function liveStatus(entry: Pick<Entry, "live" | "liveSince">) {
@@ -3360,15 +3368,10 @@ export class Coordinator {
         await this.render();
       }
       const current = this.current;
-      const available = Boolean(
-        current?.filePath &&
-        (current.form === "video" || current.form === "music_video") &&
-        (await Bun.file(captionsPath(current.filePath)).exists()),
-      );
       return {
         ok: true as const,
         captions: this.captions,
-        ...(enabled && current && !available
+        ...(enabled && current && !(await hasVideoCaptions(current))
           ? { note: "This video has no captions." }
           : {}),
       };
@@ -11206,17 +11209,7 @@ export class Coordinator {
       captions: this.captions,
     });
     const current = this.current;
-    if (
-      this.captions &&
-      current &&
-      !(
-        (current.form === "video" || current.form === "music_video") &&
-        (current.stream
-          ? Boolean(current.stream.subtitles)
-          : current.filePath &&
-            (await Bun.file(captionsPath(current.filePath)).exists()))
-      )
-    )
+    if (this.captions && current && !(await hasVideoCaptions(current)))
       await this.notice(interaction.userId, "This video has no captions.");
     await this.render();
   }

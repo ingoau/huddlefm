@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import type { AuditLog } from "./audit-log.ts";
 import { Coordinator } from "./coordinator.ts";
 import type { LyricsCatalog } from "./lyrics.ts";
+import { runMentionCommand } from "./mention-commands.ts";
 import type { SlackAppAdapter } from "./slack-app.ts";
 import { Store } from "./store.ts";
 import type { PreparedMedia, TrackCatalog, TrackMetadata } from "./tracks.ts";
@@ -48,6 +49,7 @@ async function setup(
     videoSessions?: number;
     sessionLimit?: number;
     singleVideo?: boolean;
+    streamed?: boolean;
     topic?: boolean;
     live?: boolean;
     shares?: number;
@@ -144,6 +146,14 @@ async function setup(
           filePath: await file("fallback.opus"),
         };
       if (track.kind === "video") {
+        if (options.streamed)
+          return {
+            form: "video",
+            stream: {
+              url: track.canonicalUrl,
+              subtitles: await file(`${id}.stream.srt`),
+            },
+          };
         const filePath = await file(`${id}.video.mkv`);
         await writeFile(
           captionsPath(filePath),
@@ -485,6 +495,22 @@ test("continuing a video adds track controls without changing the shared buttons
   await coordinator.endFromSlack();
 });
 
+test("a captions mention recognizes subtitles on a streamed one-off video", async () => {
+  const { coordinator, media } = await setup({
+    singleVideo: true,
+    streamed: true,
+  });
+  coordinator.mediaEvent("share_started");
+  expect(await coordinator.videoStarted).toBeTrue();
+  const reply = await runMentionCommand(coordinator, "host", {
+    type: "captions",
+    on: true,
+  });
+  expect(reply).toEqual({ ok: true, text: "Captions are on." });
+  expect(media.at(-1)).toEqual({ type: "captions", on: true });
+  await coordinator.endFromSlack();
+});
+
 test("one-off playback uses the linked upload even when YouTube classifies it as a song", async () => {
   const { coordinator, media } = await setup({
     singleVideo: true,
@@ -613,6 +639,7 @@ test("client mods regain full permissions on conversion and cannot save or chang
   await press(coordinator, "continue_session");
   await until(() => permissions()?.admin === true);
   expect(permissions().capabilities).toContain("add");
+  expect(permissions().capabilities).toContain("volume");
   await coordinator.endFromSlack();
 });
 

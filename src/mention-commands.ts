@@ -309,9 +309,16 @@ export function videoMention(
   if (
     session?.singleVideo &&
     (!command ||
-      !["pause", "resume", "seek", "now-playing", "end", "help"].includes(
-        command.type,
-      ))
+      ![
+        "pause",
+        "resume",
+        "seek",
+        "volume",
+        "captions",
+        "now-playing",
+        "end",
+        "help",
+      ].includes(command.type))
   )
     return { restricted: true };
 }
